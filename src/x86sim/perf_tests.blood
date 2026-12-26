@@ -426,3 +426,61 @@ test "test_perf_live_bloodapple_readonly_probe" {
     }
 }
 
+test "perf_parse_mtlvk_gpu_state" {
+    let gpu_js = "{\"want\":\"auto\",\"name\":\"llvmpipe (LLVM 23.1.8, 256 bits)\",\"type\":\"cpu\",\"driver\":\"llvmpipe Mesa 26.2.8\",\"pid\":269756}"
+    let state_js = "{\"gpu\":\"llvmpipe (LLVM 23.1.8, 256 bits)\",\"udmabuf\":\"unused\",\"direct\":1640,\"indices\":{\"sampler_used\":15,\"sampler_max\":3999,\"texture_used\":57,\"texture_max\":65535}}"
+    let g = parse_mtlvk_gpu_state(gpu_js, state_js)
+    std.test.assert_msg(g.found, "gpu found")
+    std.test.assert_eq("gpu_pid", g.pid, 269756u64)
+    std.test.assert_eq_str("gpu_name", g.name, "llvmpipe (LLVM 23.1.8, 256 bits)")
+    std.test.assert_eq("direct_bufs", g.direct_buffers, 1640u64)
+    std.test.assert_eq("tex_used", g.texture_used, 57u64)
+    std.test.assert_eq("tex_max", g.texture_max, 65535u64)
+}
+
+test "perf_parse_ps_guest_table_and_sorting" {
+    let ps_sample = "  100 737280  3.1  4700 Sl mtlvk /opt/mtlvk /tmp/mtlvk.sock\n  200 256000  4.2   125 Sl SpringBoard /Volumes/SystemRoot/iOS 27.2.simruntime/Contents/Resources/RuntimeRoot/System/Library/CoreServices/SpringBoard.app/SpringBoard\n  201 153600  1.5   126 Sl backboardd /Volumes/SystemRoot/RuntimeRoot/usr/libexec/backboardd\n  202  40960  0.2   130 Sl launchd_sim /Volumes/SystemRoot/RuntimeRoot/sbin/launchd_sim\n  203  20480  0.1   131 Sl fuse-overlayfs fuse-overlayfs /cache/a64prefix-bloodapple\n"
+    let gpu = GpuTelemetry { found: true, pid: 100u64, name: "RTX 5090" }
+    let summary = parse_ps_guest_table("bloodapple", ps_sample, [200u64, 201u64, 202u64], 203u64, gpu)
+    std.test.assert_msg(summary.ok, "summary ok")
+    std.test.assert_eq("proc_count", summary.process_count, 4u64)
+    std.test.assert_eq("uptime_sec", summary.uptime_sec, 130u64)
+    std.test.assert_eq_str("top_proc", summary.processes[0u64].name, "SpringBoard")
+    std.test.assert_eq_str("second_proc", summary.processes[1u64].name, "backboardd")
+    std.test.assert_msg(summary.gpu_helper_mb > 700.0 && summary.gpu_helper_mb < 740.0, "gpu helper rss ~720 MB")
+    std.test.assert_msg(!summary.paused, "not paused")
+}
+
+test "perf_parse_features_json" {
+    let fjs = "{\n  \"features\": {\n    \"arkit\": false,\n    \"keyboard\": true,\n    \"maps\": false,\n    \"safari\": false\n  }\n}\n"
+    let res = parse_features_json("bloodapple", fjs)
+    std.test.assert_msg(res.ok, "features parsed")
+    std.test.assert_eq("enabled", res.enabled_count, 1u64)
+    std.test.assert_eq("disabled", res.disabled_count, 3u64)
+    std.test.assert_eq("count", res.features.len(), 4u64)
+}
+
+test "perf_live_bloodapple_processes_and_gpu" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let devs = discover_devices()
+        for dev in devs {
+            if dev.name != "bloodapple" || !dev.running {
+                continue
+            }
+            let ps = sample_guest_processes(dev.clone())
+            std.test.assert_msg(ps.ok, "live bloodapple processes ok")
+            std.test.assert_msg(ps.process_count >= 10u64, "live bloodapple has >= 10 procs")
+            std.test.assert_msg(ps.total_rss_mb > 200.0, "live bloodapple RSS > 200 MB")
+            std.test.assert_msg(ps.gpu.found, "live mtlvk gpu telemetry found")
+            std.test.assert_msg(ps.gpu_helper_mb > 50.0, "live mtlvk helper RSS > 50 MB")
+
+            let feats = read_device_features(dev.clone())
+            std.test.assert_msg(feats.ok && feats.features.len() >= 20u64, "live features.json parsed")
+
+            let logs = tail_device_logs(dev, 20u64)
+            std.test.assert_msg(logs.ok && logs.lines.len() > 0u64, "live logs tailed")
+        }
+    }
+}
+
+

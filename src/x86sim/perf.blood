@@ -1178,3 +1178,574 @@ pub fn format_perf_report_json(
     }
     std.json.encode(report)
 }
+
+// ============================================================================
+// 6. Live Guest Process Profiler, Metal-to-Vulkan GPU Telemetry, Features & Logs
+// ============================================================================
+
+/// Live Metal-to-Vulkan (`mtlvk`) GPU bridge telemetry read from `mtlvk.gpu` and `mtlvk.sock.state`.
+@derive(Eq, Show, std.Json)
+pub struct GpuTelemetry {
+    pub found: bool = false
+    pub pid: u64 = 0u64
+    pub want: str = "auto"
+    pub name: str = "llvmpipe"
+    pub kind: str = "cpu"
+    pub driver: str = ""
+    pub udmabuf: str = "unused"
+    pub direct_buffers: u64 = 0u64
+    pub sampler_used: u64 = 0u64
+    pub sampler_max: u64 = 0u64
+    pub texture_used: u64 = 0u64
+    pub texture_max: u64 = 0u64
+    pub rss_mb: f64 = 0.0
+}
+
+/// Single live Apple iOS / Darling guest process telemetry row.
+@derive(Eq, Show, std.Json)
+pub struct GuestProcessInfo {
+    pub pid: u64 = 0u64
+    pub name: str = ""
+    pub rss_mb: f64 = 0.0
+    pub cpu_pct: f64 = 0.0
+    pub state: str = ""
+}
+
+/// Complete live process, memory, CPU, GPU helper, and uptime snapshot for a running Apple device.
+@derive(Eq, Show, std.Json)
+pub struct ProcessSummary {
+    pub ok: bool = false
+    pub device: str = ""
+    pub running: bool = false
+    pub paused: bool = false
+    pub total_rss_mb: f64 = 0.0
+    pub gpu_helper_mb: f64 = 0.0
+    pub gpu_name: str = ""
+    pub gpu: GpuTelemetry = GpuTelemetry {}
+    pub total_cpu_pct: f64 = 0.0
+    pub uptime_sec: u64 = 0u64
+    pub process_count: u64 = 0u64
+    pub max_rss_mb: f64 = 0.0
+    pub processes: Vec<GuestProcessInfo> = []
+}
+
+/// Single device feature toggle entry from `features.json`.
+@derive(Eq, Show, std.Json)
+pub struct FeatureItem {
+    pub id: str = ""
+    pub enabled: bool = false
+}
+
+/// Device feature toggle configuration read from `<dev.dir>/features.json`.
+@derive(Eq, Show, std.Json)
+pub struct DeviceFeaturesResponse {
+    pub ok: bool = false
+    pub device: str = ""
+    pub preset: str = "custom"
+    pub enabled_count: u64 = 0u64
+    pub disabled_count: u64 = 0u64
+    pub features: Vec<FeatureItem> = []
+}
+
+/// Live tail of real iOS `system.log` and `mtlvk.log` for the inspector Logs drawer.
+@derive(Eq, Show, std.Json)
+pub struct DeviceLogsResponse {
+    pub ok: bool = false
+    pub device: str = ""
+    pub source: str = ""
+    pub lines: Vec<str> = []
+}
+
+priv fn pf_parse_f64(s: str) -> f64 {
+    let t = s.trim()
+    let n = t.len()
+    if n == 0u64 {
+        return 0.0
+    }
+    let neg = t.byte(0u64) == 45u8
+    let i: u64 = if neg { 1u64 } else { 0u64 }
+    let int_p: f64 = 0.0f64
+    let frac_p: f64 = 0.0f64
+    let frac_d: f64 = 1.0f64
+    let in_frac = false
+    while i < n {
+        let b = t.byte(i)
+        if b == 46u8 && !in_frac {
+            in_frac = true
+        } else if pf_is_digit(b) {
+            let d = (b - 48u8).to_f64()
+            if in_frac {
+                frac_d = frac_d * 10.0f64
+                frac_p = frac_p + d / frac_d
+            } else {
+                int_p = int_p * 10.0f64 + d
+            }
+        } else {
+            break
+        }
+        i += 1u64
+    }
+    let v = int_p + frac_p
+    if neg { 0.0f64 - v } else { v }
+}
+
+priv fn pf_dirname(path: str) -> str {
+    let n = path.len()
+    let last: u64 = 0u64
+    let has = false
+    let i: u64 = 0u64
+    while i < n {
+        if path.byte(i) == 47u8 {
+            last = i
+            has = true
+        }
+        i += 1u64
+    }
+    if !has {
+        return "."
+    }
+    if last == 0u64 {
+        return "/"
+    }
+    path[0u64..last].clone()
+}
+
+priv fn pf_resolve_state_dir(dev: AppleDevice) -> str needs { std.sys.Fs } {
+    let sim_env = std.sys.Fs.read_text("${dev.dir}/sim.env") ?? ""
+    let pairs = parse_sim_env(sim_env)
+    if env_get(pairs, "X86SIM_AUDIO_SOCKET") is .Some(raw) {
+        let clean = if raw.starts_with(DARLING_VIEW) && raw.len() > DARLING_VIEW.len() {
+            raw[DARLING_VIEW.len()..raw.len()].clone()
+        } else {
+            raw
+        }
+        let dir = pf_dirname(clean)
+        if dir.len() > 1u64 {
+            return dir
+        }
+    }
+    if dev.ring_path.len() > 0u64 {
+        let rdir = pf_dirname(dev.ring_path)
+        let entries = try { std.sys.Fs.list(rdir)? } catch { std.sys.IoError { .. } => [] }
+        for e in entries {
+            if e.name.starts_with("x86sim-st-") {
+                return "${rdir}/${e.name}"
+            }
+        }
+    }
+    ""
+}
+
+/// Parse `mtlvk.gpu` and `mtlvk.sock.state` JSON files into structured `GpuTelemetry`.
+pub fn parse_mtlvk_gpu_state(gpu_json: str, state_json: str) -> GpuTelemetry {
+    let found = false
+    let pid: u64 = 0u64
+    let want = "auto"
+    let name = "llvmpipe"
+    let kind = "cpu"
+    let driver = ""
+    let udmabuf = "unused"
+    let direct_buffers: u64 = 0u64
+    let sampler_used: u64 = 0u64
+    let sampler_max: u64 = 0u64
+    let texture_used: u64 = 0u64
+    let texture_max: u64 = 0u64
+
+    if gpu_json.trim().starts_with("{") {
+        let raw = std.bytes.of_str(gpu_json)
+        let root = std.json.Cursor.new(raw.view_of())
+        found = true
+        pid = (root.i64_or("pid", 0i64) ?? 0i64).to_u64()
+        want = root.str_or("want", "auto") ?? "auto"
+        name = root.str_or("name", "llvmpipe") ?? "llvmpipe"
+        kind = root.str_or("type", "cpu") ?? "cpu"
+        driver = root.str_or("driver", "") ?? ""
+    }
+
+    if state_json.trim().starts_with("{") {
+        let raw = std.bytes.of_str(state_json)
+        let root = std.json.Cursor.new(raw.view_of())
+        found = true
+        let sgpu = root.str_or("gpu", "") ?? ""
+        if sgpu.len() > 0u64 && (name == "llvmpipe" || name.len() == 0u64) {
+            name = move sgpu
+        }
+        udmabuf = root.str_or("udmabuf", "unused") ?? "unused"
+        direct_buffers = (root.i64_or("direct", 0i64) ?? 0i64).to_u64()
+        let idx_opt = try { root.opt_field("indices")? } catch { std.json.Bad { .. } => .None }
+        if idx_opt is .Some(ic) {
+            sampler_used = (ic.i64_or("sampler_used", 0i64) ?? 0i64).to_u64()
+            sampler_max = (ic.i64_or("sampler_max", 0i64) ?? 0i64).to_u64()
+            texture_used = (ic.i64_or("texture_used", 0i64) ?? 0i64).to_u64()
+            texture_max = (ic.i64_or("texture_max", 0i64) ?? 0i64).to_u64()
+        }
+    }
+
+    GpuTelemetry {
+        found: found
+        pid: pid
+        want: move want
+        name: move name
+        kind: move kind
+        driver: move driver
+        udmabuf: move udmabuf
+        direct_buffers: direct_buffers
+        sampler_used: sampler_used
+        sampler_max: sampler_max
+        texture_used: texture_used
+        texture_max: texture_max
+        rss_mb: 0.0
+    }
+}
+
+/// Inspect live `mtlvk` Vulkan GPU bridge metadata for `dev`.
+pub fn inspect_gpu_telemetry(dev: AppleDevice) -> GpuTelemetry needs { std.sys.Fs } {
+    let st_dir = pf_resolve_state_dir(dev)
+    if st_dir.len() == 0u64 {
+        return GpuTelemetry {}
+    }
+    let gpu_json = std.sys.Fs.read_text("${st_dir}/mtlvk.gpu") ?? ""
+    let state_json = std.sys.Fs.read_text("${st_dir}/mtlvk.sock.state") ?? ""
+    parse_mtlvk_gpu_state(gpu_json, state_json)
+}
+
+priv fn pf_vec_contains_u64(xs: Vec<u64>, target: u64) -> bool {
+    for v in xs {
+        if v == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pf_extract_full_proc_name(comm: str, args_rest: str) -> str {
+    let trimmed = args_rest.trim()
+    if trimmed.len() == 0u64 {
+        return comm.clone()
+    }
+    // Extract argv[0] even when path contains spaces like "iOS 27.2.simruntime"
+    // Look for "RuntimeRoot/" or ".app/" or first token ending in executable name.
+    let best = ""
+    if pf_find_from(trimmed, ".app/", 0u64) is .Some(pos) {
+        let start = pos + 5u64
+        let end = start
+        while end < trimmed.len() && !pf_is_ws(trimmed.byte(end)) {
+            end += 1u64
+        }
+        if end > start {
+            best = pf_basename(trimmed[start..end].clone())
+        }
+    } else if pf_find_from(trimmed, ".appex/", 0u64) is .Some(pos) {
+        let start = pos + 7u64
+        let end = start
+        while end < trimmed.len() && !pf_is_ws(trimmed.byte(end)) {
+            end += 1u64
+        }
+        if end > start {
+            best = pf_basename(trimmed[start..end].clone())
+        }
+    } else if pf_find_from(trimmed, ".xpc/", 0u64) is .Some(pos) {
+        let start = pos + 5u64
+        let end = start
+        while end < trimmed.len() && !pf_is_ws(trimmed.byte(end)) {
+            end += 1u64
+        }
+        if end > start {
+            best = pf_basename(trimmed[start..end].clone())
+        }
+    } else if pf_find_from(trimmed, "RuntimeRoot/", 0u64) is .Some(pos) {
+        let start = pos + 12u64
+        let end = start
+        while end < trimmed.len() && !pf_is_ws(trimmed.byte(end)) {
+            end += 1u64
+        }
+        if end > start {
+            best = pf_basename(trimmed[start..end].clone())
+        }
+    }
+    if best.len() > 0u64 {
+        return best
+    }
+    let toks = pf_split_ws(trimmed)
+    if toks.len() > 0u64 {
+        let b0 = pf_basename(toks[0u64])
+        if b0.len() > 0u64 && !b0.starts_with("-") {
+            return b0
+        }
+    }
+    comm.clone()
+}
+
+/// Parse `ps -eo pid=,rss=,%cpu=,etimes=,stat=,comm=,args=` output into a sorted live `ProcessSummary`.
+pub fn parse_ps_guest_table(
+    dev_name: str,
+    ps_text: str,
+    guest_pids: Vec<u64>,
+    fuse_pid: u64,
+    gpu_in: GpuTelemetry,
+) -> ProcessSummary {
+    let gpu = gpu_in.clone()
+    let rows: Vec<GuestProcessInfo> = []
+    let total_rss_kb: u64 = 0u64
+    let total_cpu: f64 = 0.0
+    let uptime_sec: u64 = 0u64
+    let gpu_rss_mb: f64 = 0.0
+    let paused = false
+
+    let lines = ps_text.lines()
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line.len() == 0u64 {
+            continue
+        }
+        // Parse first 6 whitespace-delimited columns: pid rss cpu etimes stat comm, then remainder is args.
+        let n = line.len()
+        let cols: Vec<str> = []
+        let i: u64 = 0u64
+        while i < n && cols.len() < 6u64 {
+            while i < n && pf_is_ws(line.byte(i)) {
+                i += 1u64
+            }
+            let st = i
+            while i < n && !pf_is_ws(line.byte(i)) {
+                i += 1u64
+            }
+            if i > st {
+                cols.push(line[st..i].clone())
+            }
+        }
+        if cols.len() < 6u64 {
+            continue
+        }
+        let args_rest = if i < n { line[i..n].trim() } else { "" }
+        let .Some(pid) = pf_parse_u64(cols[0u64]) else { continue }
+        let rss_kb = pf_parse_u64(cols[1u64]) ?? 0u64
+        let cpu = pf_parse_f64(cols[2u64])
+        let etimes = pf_parse_u64(cols[3u64]) ?? 0u64
+        let state = cols[4u64].clone()
+        let comm = cols[5u64].clone()
+        let rss_mb = rss_kb.to_f64() / 1024.0
+
+        if (gpu.pid > 0u64 && pid == gpu.pid) || (gpu.pid == 0u64 && comm == "mtlvk") {
+            gpu_rss_mb = rss_mb
+            gpu.rss_mb = rss_mb
+            if gpu.pid == 0u64 {
+                gpu.pid = pid
+            }
+            continue
+        }
+
+        let is_guest = pf_vec_contains_u64(guest_pids, pid)
+        let is_fuse = fuse_pid > 0u64 && pid == fuse_pid
+        if !is_guest && !is_fuse {
+            continue
+        }
+
+        let full_name = if is_fuse {
+            "fuse-overlayfs"
+        } else {
+            pf_extract_full_proc_name(comm, args_rest)
+        }
+
+        if full_name == "launchd_sim" || full_name == "SpringBoard" {
+            if uptime_sec == 0u64 || (full_name == "launchd_sim" && etimes > 0u64) {
+                uptime_sec = etimes
+            }
+            if state.starts_with("T") {
+                paused = true
+            }
+        } else if full_name == "darlingserver" && uptime_sec == 0u64 {
+            uptime_sec = etimes
+        }
+
+        total_rss_kb += rss_kb
+        total_cpu += cpu
+        rows.push(GuestProcessInfo {
+            pid: pid
+            name: move full_name
+            rss_mb: rss_mb
+            cpu_pct: cpu
+            state: move state
+        })
+    }
+
+    // Sort descending by rss_mb (selection sort — small N ~70..120).
+    let count = rows.len()
+    let a: u64 = 0u64
+    while a < count {
+        let best = a
+        let b = a + 1u64
+        while b < count {
+            if rows[b].rss_mb > rows[best].rss_mb {
+                best = b
+            }
+            b += 1u64
+        }
+        if best != a {
+            let tmp = rows[a].clone()
+            rows[a] = rows[best].clone()
+            rows[best] = move tmp
+        }
+        a += 1u64
+    }
+
+    let max_rss = if count > 0u64 { rows[0u64].rss_mb } else { 0.0 }
+    let top: Vec<GuestProcessInfo> = []
+    let limit = if count < 32u64 { count } else { 32u64 }
+    let k: u64 = 0u64
+    while k < limit {
+        top.push(rows[k].clone())
+        k += 1u64
+    }
+
+    let gname = if gpu.name.len() > 0u64 { gpu.name.clone() } else { "llvmpipe" }
+    ProcessSummary {
+        ok: count > 0u64
+        device: dev_name.clone()
+        running: count > 0u64
+        paused: paused
+        total_rss_mb: total_rss_kb.to_f64() / 1024.0
+        gpu_helper_mb: gpu_rss_mb
+        gpu_name: move gname
+        gpu: move gpu
+        total_cpu_pct: total_cpu
+        uptime_sec: uptime_sec
+        process_count: count
+        max_rss_mb: max_rss
+        processes: move top
+    }
+}
+
+/// Sample real live per-process memory, CPU, uptime, and `mtlvk` Vulkan GPU stats for `dev`.
+pub fn sample_guest_processes(dev: AppleDevice) -> ProcessSummary needs { std.sys.Fs, std.sys.Process } {
+    let guest_pids = find_device_guest_pids(dev.name)
+    let fd_info = inspect_fd_headroom(dev.name)
+    let gpu = inspect_gpu_telemetry(dev)
+
+    let cmd = std.sys.Command {
+        program: "ps"
+        args: ["-eo", "pid=,rss=,%cpu=,etimes=,stat=,comm=,args="]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 4000000000u64
+    }
+    let ps_out = try {
+        let out = std.sys.Process.run(cmd)?
+        out.stdout
+    } catch {
+        std.sys.Nonzero { output } => output.stdout
+        std.sys.IoError { .. } => ""
+    }
+    parse_ps_guest_table(dev.name, ps_out, guest_pids, fd_info.fuse_pid, gpu)
+}
+
+/// Parse `<dev.dir>/features.json` into a structured `DeviceFeaturesResponse`.
+pub fn parse_features_json(dev_name: str, json_text: str) -> DeviceFeaturesResponse {
+    let items: Vec<FeatureItem> = []
+    let enabled_count: u64 = 0u64
+    let disabled_count: u64 = 0u64
+    let lines = json_text.lines()
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if !line.starts_with("\"") {
+            continue
+        }
+        // Look for `"id": true` or `"id": false`
+        let end_q: u64 = 1u64
+        let ln = line.len()
+        while end_q < ln && line.byte(end_q) != 34u8 {
+            end_q += 1u64
+        }
+        if end_q >= ln {
+            continue
+        }
+        let key = line[1u64..end_q].clone()
+        if key == "features" || key == "preset" {
+            continue
+        }
+        let rest = line[(end_q + 1u64)..ln].trim()
+        if !rest.starts_with(":") {
+            continue
+        }
+        let val = rest[1u64..rest.len()].trim()
+        if val.starts_with("true") {
+            items.push(FeatureItem { id: move key, enabled: true })
+            enabled_count += 1u64
+        } else if val.starts_with("false") {
+            items.push(FeatureItem { id: move key, enabled: false })
+            disabled_count += 1u64
+        }
+    }
+    let preset = if enabled_count <= 2u64 && disabled_count >= 15u64 {
+        "minimal"
+    } else if disabled_count <= 3u64 && enabled_count >= 15u64 {
+        "full"
+    } else {
+        "custom"
+    }
+    DeviceFeaturesResponse {
+        ok: items.len() > 0u64
+        device: dev_name.clone()
+        preset: move preset
+        enabled_count: enabled_count
+        disabled_count: disabled_count
+        features: move items
+    }
+}
+
+/// Read live feature toggles from `<dev.dir>/features.json`.
+pub fn read_device_features(dev: AppleDevice) -> DeviceFeaturesResponse needs { std.sys.Fs } {
+    let txt = std.sys.Fs.read_text("${dev.dir}/features.json") ?? ""
+    parse_features_json(dev.name, txt)
+}
+
+/// Tail the most recent `max_lines` entries from real iOS `system.log` and `mtlvk.log`.
+pub fn tail_device_logs(dev: AppleDevice, max_lines: u64) -> DeviceLogsResponse needs { std.sys.Fs } {
+    let cap = if max_lines == 0u64 { 60u64 } else if max_lines > 250u64 { 250u64 } else { max_lines }
+    let collected: Vec<str> = []
+    let sources = ""
+
+    let sys_path = "${dev.dir}/data/Library/Logs/system.log"
+    let sys_txt = std.sys.Fs.read_text(sys_path) ?? ""
+    if sys_txt.len() > 0u64 {
+        sources = "system.log"
+        let all = sys_txt.lines()
+        let start = if all.len() > cap / 2u64 { all.len() - cap / 2u64 } else { 0u64 }
+        let i = start
+        while i < all.len() {
+            let ln = all[i].trim()
+            if ln.len() > 0u64 {
+                collected.push("[ios] ${ln}")
+            }
+            i += 1u64
+        }
+    }
+
+    let st_dir = pf_resolve_state_dir(dev)
+    if st_dir.len() > 0u64 {
+        let gpu_log = std.sys.Fs.read_text("${st_dir}/mtlvk.log") ?? ""
+        if gpu_log.len() > 0u64 {
+            sources = if sources.len() > 0u64 { "${sources} + mtlvk.log" } else { "mtlvk.log" }
+            let all = gpu_log.lines()
+            let half = cap / 2u64
+            let start = if all.len() > half { all.len() - half } else { 0u64 }
+            let i = start
+            while i < all.len() {
+                let ln = all[i].trim()
+                if ln.len() > 0u64 {
+                    collected.push("[mtlvk] ${ln}")
+                }
+                i += 1u64
+            }
+        }
+    }
+
+    DeviceLogsResponse {
+        ok: collected.len() > 0u64
+        device: dev.name.clone()
+        source: move sources
+        lines: move collected
+    }
+}
+

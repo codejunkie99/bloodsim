@@ -157,6 +157,34 @@ priv struct AppleLaunchReq {
     pub bundle_id: str = ""
 }
 
+@derive(std.Json)
+priv struct AppleTouchReq {
+    pub device: str = ""
+    pub phase: str = ""
+    pub nx: f64 = -1.0f64
+    pub ny: f64 = -1.0f64
+    pub finger: u32 = 0u32
+}
+
+@derive(std.Json)
+priv struct AppleLocationReq {
+    pub device: str = ""
+    pub lat: f64 = 37.7955f64
+    pub lon: f64 = -122.3937f64
+}
+
+@derive(std.Json)
+priv struct AppleAppearanceReq {
+    pub device: str = ""
+    pub mode: str = "dark"
+}
+
+@derive(std.Json)
+priv struct AppleReloadReq {
+    pub device: str = ""
+    pub code: str = ""
+}
+
 priv struct HttpRequest {
     pub method: str = ""
     pub path: str = ""
@@ -1483,7 +1511,245 @@ priv fn handle_apple_launch(
     send_json_str(fd, "200 OK", std.json.encode(resp))
 }
 
-priv fn handle_request(mut s: HubSession, fd: std.os.Fd) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+priv fn handle_apple_frame_rgba(
+    mut s: HubSession,
+    fd: std.os.Fd,
+    req: HttpRequest,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let dev_q = query_param(req.query, "device") ?? ""
+    let .Some(adev) = resolve_apple_device_cached(mut s, dev_q, false) else {
+        send_json_str(fd, "503 Service Unavailable", "{\"ok\":false,\"error\":\"no Apple iOS runtime device found\"}")
+        return
+    }
+    let div_raw = match query_param(req.query, "div") {
+        .Some(v) => parse_u64_simple(v, 2u64).to_u32()
+        .None => 2u32
+    }
+    let div = if div_raw == 0u32 { 1u32 } else if div_raw > 4u32 { 4u32 } else { div_raw }
+    let rot = match query_param(req.query, "rot") {
+        .Some(v) => parse_u64_simple(v, s.apple_rot.to_u64()).to_u32() % 360u32
+        .None => s.apple_rot
+    }
+
+    let hdr_opt = bloodsim.x86sim.read_ring_header_file(adev.ring_path)
+    if hdr_opt.is_none() {
+        if resolve_apple_device_cached(mut s, dev_q, true) is .Some(refreshed) {
+            adev = move refreshed
+            hdr_opt = bloodsim.x86sim.read_ring_header_file(adev.ring_path)
+        }
+    }
+    if hdr_opt is .Some(hdr) {
+        if hdr.seq > 0u64 {
+            let seq_str = "${hdr.seq}"
+            let etag_tok = "r-${seq_str}-${div}-${rot}"
+            let extra = "ETag: \"${etag_tok}\"\r\nX-SFBR-Seq: ${seq_str}\r\nX-Frame-Width: ${hdr.width}\r\nX-Frame-Height: ${hdr.height}\r\nCache-Control: no-cache\r\n"
+            if etag_matches(req.if_none_match, etag_tok) {
+                let empty: Vec<u8> = []
+                send_http_with_headers(fd, "304 Not Modified", "", extra, empty.view_of(), false)
+                return
+            }
+        }
+    }
+
+    let t0 = std.sys.Clock.now()
+    let .Some(fr) = bloodsim.x86sim.capture_latest_frame(adev) else {
+        send_json_str(fd, "503 Service Unavailable", "{\"ok\":false,\"error\":\"no live SFBR frame available\"}")
+        return
+    }
+    let seq_str = "${fr.seq}"
+    let etag_tok = "r-${seq_str}-${div}-${rot}"
+    if fr.seq > 0u64 && etag_matches(req.if_none_match, etag_tok) {
+        let extra = "ETag: \"${etag_tok}\"\r\nX-SFBR-Seq: ${seq_str}\r\nX-Frame-Width: ${fr.width}\r\nX-Frame-Height: ${fr.height}\r\nCache-Control: no-cache\r\n"
+        let empty: Vec<u8> = []
+        send_http_with_headers(fd, "304 Not Modified", "", extra, empty.view_of(), false)
+        return
+    }
+
+    let (ow, oh, rgba) = bloodsim.x86sim.frame_to_rgba(fr, rot, div)
+    let enc_us = (std.sys.Clock.now() - t0) / 1000u64
+    if ow == 0u32 || oh == 0u32 || rgba.len() == 0u64 {
+        send_json_str(fd, "500 Internal Server Error", "{\"ok\":false,\"error\":\"rgba convert failed\"}")
+        return
+    }
+    let extra = "ETag: \"${etag_tok}\"\r\nX-SFBR-Seq: ${seq_str}\r\nX-Frame-Width: ${fr.width}\r\nX-Frame-Height: ${fr.height}\r\nX-Out-Width: ${ow}\r\nX-Out-Height: ${oh}\r\nX-Encode-Us: ${enc_us}\r\nCache-Control: no-cache\r\n"
+    send_http_with_headers(fd, "200 OK", "application/octet-stream", extra, rgba.view_of(), true)
+}
+
+priv fn handle_apple_touch(
+    mut s: HubSession,
+    fd: std.os.Fd,
+    req: HttpRequest,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let parsed = if req.body.trim().starts_with("{") {
+        try { std.json.decode<AppleTouchReq>(req.body)? } catch { _ => AppleTouchReq {} }
+    } else {
+        AppleTouchReq {}
+    }
+    let dev_q = query_param(req.query, "device") ?? parsed.device
+    let .Some(adev) = resolve_apple_device_cached(mut s, dev_q, false) else {
+        let resp = AppleActionResponse { ok: false, action: "touch", error: "no Apple iOS runtime device found" }
+        send_json_str(fd, "503 Service Unavailable", std.json.encode(resp))
+        return
+    }
+    let phase = query_param(req.query, "phase") ?? parsed.phase
+    if phase != "down" && phase != "move" && phase != "up" {
+        let resp = AppleActionResponse { ok: false, device: adev.name.clone(), action: "touch", error: "phase must be down, move, or up" }
+        send_json_str(fd, "400 Bad Request", std.json.encode(resp))
+        return
+    }
+    let nx = match query_param(req.query, "nx") {
+        .Some(v) => parse_f64_simple(v, -1.0f64)
+        .None => parsed.nx
+    }
+    let ny = match query_param(req.query, "ny") {
+        .Some(v) => parse_f64_simple(v, -1.0f64)
+        .None => parsed.ny
+    }
+    if nx < 0.0f64 || ny < 0.0f64 {
+        let resp = AppleActionResponse { ok: false, device: adev.name.clone(), action: "touch", error: "missing nx/ny" }
+        send_json_str(fd, "400 Bad Request", std.json.encode(resp))
+        return
+    }
+    let finger_opt: Option<u32> = if parsed.finger > 0u32 { .Some(parsed.finger) } else { .None }
+    let wire = bloodsim.x86sim.fmt_touch(finger_opt, s.apple_rot, phase, nx, ny, .None)
+    let (ok, reply) = bloodsim.x86sim.send_hid_lines(adev.hid_sock, [wire.clone()])
+    let resp = AppleActionResponse {
+        ok: ok
+        device: adev.name.clone()
+        action: "touch"
+        detail: "touch ${phase} (${nx}, ${ny})"
+        nx: nx
+        ny: ny
+        reply: move reply
+        wire: [move wire]
+        error: if ok { "" } else { "SIMHID touch failed" }
+    }
+    send_json_str(fd, "200 OK", std.json.encode(resp))
+}
+
+priv fn handle_apple_terminate(
+    mut s: HubSession,
+    fd: std.os.Fd,
+    req: HttpRequest,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let parsed = if req.body.trim().starts_with("{") {
+        try { std.json.decode<AppleLaunchReq>(req.body)? } catch { _ => AppleLaunchReq {} }
+    } else {
+        AppleLaunchReq {}
+    }
+    let dev_q = query_param(req.query, "device") ?? parsed.device
+    let .Some(adev) = resolve_apple_device_cached(mut s, dev_q, false) else {
+        let resp = AppleLaunchResponse { ok: false, error: "no Apple iOS runtime device found" }
+        send_json_str(fd, "503 Service Unavailable", std.json.encode(resp))
+        return
+    }
+    let bundle_id = query_param(req.query, "bundle_id") ?? parsed.bundle_id
+    if bundle_id == "" {
+        let resp = AppleLaunchResponse { ok: false, device: adev.name.clone(), error: "missing bundle_id" }
+        send_json_str(fd, "400 Bad Request", std.json.encode(resp))
+        return
+    }
+    let (ok, out, err) = bloodsim.x86sim.terminate_app(adev.name, bundle_id)
+    let resp = AppleLaunchResponse {
+        ok: ok
+        device: adev.name.clone()
+        bundle_id: move bundle_id
+        stdout: move out
+        stderr: err.clone()
+        error: if ok { "" } else { err }
+    }
+    send_json_str(fd, "200 OK", std.json.encode(resp))
+}
+
+priv fn handle_apple_location(
+    mut s: HubSession,
+    fd: std.os.Fd,
+    req: HttpRequest,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let parsed = if req.body.trim().starts_with("{") {
+        try { std.json.decode<AppleLocationReq>(req.body)? } catch { _ => AppleLocationReq {} }
+    } else {
+        AppleLocationReq {}
+    }
+    let dev_q = query_param(req.query, "device") ?? parsed.device
+    let .Some(adev) = resolve_apple_device_cached(mut s, dev_q, false) else {
+        send_json_str(fd, "503 Service Unavailable", "{\"ok\":false,\"error\":\"no Apple device\"}")
+        return
+    }
+    let lat = match query_param(req.query, "lat") { .Some(v) => parse_f64_simple(v, parsed.lat), .None => parsed.lat }
+    let lon = match query_param(req.query, "lon") { .Some(v) => parse_f64_simple(v, parsed.lon), .None => parsed.lon }
+    let coord = "${lat},${lon}"
+    let (ok, out, err) = bloodsim.x86sim.x86sim_ctl(["--phone", adev.name.clone(), "location", "set", coord.clone()], 10000u64)
+    let resp = AppleActionResponse {
+        ok: ok
+        device: adev.name.clone()
+        action: "location"
+        detail: move coord
+        reply: move out
+        error: if ok { "" } else { err }
+    }
+    send_json_str(fd, "200 OK", std.json.encode(resp))
+}
+
+priv fn handle_apple_appearance(
+    mut s: HubSession,
+    fd: std.os.Fd,
+    req: HttpRequest,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let parsed = if req.body.trim().starts_with("{") {
+        try { std.json.decode<AppleAppearanceReq>(req.body)? } catch { _ => AppleAppearanceReq {} }
+    } else {
+        AppleAppearanceReq {}
+    }
+    let dev_q = query_param(req.query, "device") ?? parsed.device
+    let .Some(adev) = resolve_apple_device_cached(mut s, dev_q, false) else {
+        send_json_str(fd, "503 Service Unavailable", "{\"ok\":false,\"error\":\"no Apple device\"}")
+        return
+    }
+    let mode = query_param(req.query, "mode") ?? parsed.mode
+    let canon = if mode == "light" { "light" } else { "dark" }
+    let (ok, out, err) = bloodsim.x86sim.x86sim_ctl(["ui", adev.name.clone(), "appearance", canon.clone()], 10000u64)
+    let resp = AppleActionResponse {
+        ok: ok
+        device: adev.name.clone()
+        action: "appearance"
+        detail: move canon
+        reply: move out
+        error: if ok { "" } else { err }
+    }
+    send_json_str(fd, "200 OK", std.json.encode(resp))
+}
+
+priv fn handle_apple_reload(
+    mut s: HubSession,
+    fd: std.os.Fd,
+    req: HttpRequest,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let parsed = if req.body.trim().starts_with("{") {
+        try { std.json.decode<AppleReloadReq>(req.body)? } catch { _ => AppleReloadReq {} }
+    } else {
+        AppleReloadReq {}
+    }
+    let dev_q = query_param(req.query, "device") ?? parsed.device
+    let .Some(adev) = resolve_apple_device_cached(mut s, dev_q, false) else {
+        send_json_str(fd, "503 Service Unavailable", "{\"ok\":false,\"error\":\"no Apple device\"}")
+        return
+    }
+    let code = if parsed.code.len() > 0u64 { parsed.code.clone() } else { req.body.clone() }
+    let patch_path = "/tmp/bloodsim_hub_patch.swift"
+    if code.trim().len() > 0u64 {
+        let cb = std.bytes.of_str(code)
+        let _ = std.sys.Fs.write(patch_path, cb) ?? ()
+    } else {
+        patch_path = "examples/HotReloadDemo.swift"
+    }
+    let marker = std.sys.Fs.read_text(bloodsim.reload.latest_marker_path(adev)) ?? ""
+    let next_rev = bloodsim.reload.parse_latest_revision(marker) + 1u32
+    let res = bloodsim.reload.compile_and_push_patch(adev, patch_path, next_rev)
+    send_json_str(fd, "200 OK", std.json.encode(res))
+}
+
+priv fn handle_request(mut s: HubSession, fd: std.os.Fd) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     let raw = read_full_http_request(fd)
     if raw.len() == 0u64 {
         return
@@ -1498,6 +1764,17 @@ priv fn handle_request(mut s: HubSession, fd: std.os.Fd) needs { std.sys.Env, st
         let html = hub_index_html()
         let hb = std.bytes.of_str(html)
         send_http_response(fd, "200 OK", "text/html; charset=utf-8", hb.view_of())
+        return
+    }
+
+    if path == "/favicon.ico" {
+        let empty: Vec<u8> = []
+        send_http_with_headers(fd, "204 No Content", "", "Cache-Control: max-age=86400\r\n", empty.view_of(), false)
+        return
+    }
+
+    if path == "/api/apple/frame.rgba" {
+        handle_apple_frame_rgba(mut s, fd, req)
         return
     }
 
@@ -1518,8 +1795,147 @@ priv fn handle_request(mut s: HubSession, fd: std.os.Fd) needs { std.sys.Env, st
         return
     }
 
+    if path == "/api/apple/processes" {
+        let dev_q = query_param(query, "device") ?? ""
+        let .Some(adev) = resolve_apple_device_cached(mut s, dev_q, false) else {
+            send_json_str(fd, "503 Service Unavailable", "{\"ok\":false,\"error\":\"no Apple device\"}")
+            return
+        }
+        let summary = bloodsim.x86sim.sample_guest_processes(adev)
+        send_json_str(fd, "200 OK", std.json.encode(summary))
+        return
+    }
+
+    if path == "/api/apple/perf" {
+        let dev_q = query_param(query, "device") ?? ""
+        let .Some(adev) = resolve_apple_device_cached(mut s, dev_q, false) else {
+            send_json_str(fd, "503 Service Unavailable", "{\"ok\":false,\"error\":\"no Apple device\"}")
+            return
+        }
+        let rep = bloodsim.x86sim.inspect_device_perf(adev)
+        send_json_str(fd, "200 OK", std.json.encode(rep))
+        return
+    }
+
+    if path == "/api/apple/logs" {
+        let dev_q = query_param(query, "device") ?? ""
+        let .Some(adev) = resolve_apple_device_cached(mut s, dev_q, false) else {
+            send_json_str(fd, "503 Service Unavailable", "{\"ok\":false,\"error\":\"no Apple device\"}")
+            return
+        }
+        let n = match query_param(query, "lines") { .Some(v) => parse_u64_simple(v, 80u64), .None => 80u64 }
+        let logs = bloodsim.x86sim.tail_device_logs(adev, n)
+        send_json_str(fd, "200 OK", std.json.encode(logs))
+        return
+    }
+
+    if path == "/api/apple/features" {
+        let dev_q = query_param(query, "device") ?? ""
+        let .Some(adev) = resolve_apple_device_cached(mut s, dev_q, false) else {
+            send_json_str(fd, "503 Service Unavailable", "{\"ok\":false,\"error\":\"no Apple device\"}")
+            return
+        }
+        let feats = bloodsim.x86sim.read_device_features(adev)
+        send_json_str(fd, "200 OK", std.json.encode(feats))
+        return
+    }
+
+    if path == "/api/apple/pause" {
+        let dev_q = query_param(query, "device") ?? ""
+        let .Some(adev) = resolve_apple_device_cached(mut s, dev_q, false) else {
+            send_json_str(fd, "503 Service Unavailable", "{\"ok\":false,\"error\":\"no Apple device\"}")
+            return
+        }
+        let res = bloodsim.x86sim.pause_device(adev.name)
+        send_json_str(fd, "200 OK", std.json.encode(res))
+        return
+    }
+
+    if path == "/api/apple/resume" {
+        let dev_q = query_param(query, "device") ?? ""
+        let .Some(adev) = resolve_apple_device_cached(mut s, dev_q, false) else {
+            send_json_str(fd, "503 Service Unavailable", "{\"ok\":false,\"error\":\"no Apple device\"}")
+            return
+        }
+        let res = bloodsim.x86sim.resume_device(adev.name)
+        send_json_str(fd, "200 OK", std.json.encode(res))
+        return
+    }
+
+    if path == "/api/apple/restart" {
+        let dev_q = query_param(query, "device") ?? ""
+        let .Some(adev) = resolve_apple_device_cached(mut s, dev_q, false) else {
+            send_json_str(fd, "503 Service Unavailable", "{\"ok\":false,\"error\":\"no Apple device\"}")
+            return
+        }
+        s.cached_apple_dev = .None
+        let (ok, out, err) = bloodsim.x86sim.x86sim_ctl(["restart", adev.name.clone()], 60000u64)
+        let resp = AppleActionResponse { ok: ok, device: adev.name.clone(), action: "restart", reply: move out, error: if ok { "" } else { err } }
+        send_json_str(fd, "200 OK", std.json.encode(resp))
+        return
+    }
+
+    if path == "/api/apple/stop" {
+        let dev_q = query_param(query, "device") ?? ""
+        let .Some(adev) = resolve_apple_device_cached(mut s, dev_q, false) else {
+            send_json_str(fd, "503 Service Unavailable", "{\"ok\":false,\"error\":\"no Apple device\"}")
+            return
+        }
+        s.cached_apple_dev = .None
+        let (ok, out, err) = bloodsim.x86sim.x86sim_ctl(["stop", adev.name.clone()], 20000u64)
+        let resp = AppleActionResponse { ok: ok, device: adev.name.clone(), action: "stop", reply: move out, error: if ok { "" } else { err } }
+        send_json_str(fd, "200 OK", std.json.encode(resp))
+        return
+    }
+
+    if path == "/api/apple/start" {
+        let dev_q = query_param(query, "device") ?? ""
+        let .Some(adev) = resolve_apple_device_cached(mut s, dev_q, true) else {
+            send_json_str(fd, "503 Service Unavailable", "{\"ok\":false,\"error\":\"no Apple device\"}")
+            return
+        }
+        s.cached_apple_dev = .None
+        let (ok, out, err) = bloodsim.x86sim.x86sim_ctl(["start", adev.name.clone()], 30000u64)
+        let resp = AppleActionResponse { ok: ok, device: adev.name.clone(), action: "start", reply: move out, error: if ok { "" } else { err } }
+        send_json_str(fd, "200 OK", std.json.encode(resp))
+        return
+    }
+
+    if path == "/api/apple/terminate" {
+        handle_apple_terminate(mut s, fd, req)
+        return
+    }
+
+    if path == "/api/apple/location" {
+        handle_apple_location(mut s, fd, req)
+        return
+    }
+
+    if path == "/api/apple/appearance" {
+        handle_apple_appearance(mut s, fd, req)
+        return
+    }
+
+    if path == "/api/apple/reload" {
+        handle_apple_reload(mut s, fd, req)
+        return
+    }
+
+    if path == "/api/sdk/status" {
+        let sdk_root = bloodsim.sdk.default_sdk_root()
+        let sw_path = bloodsim.sdk.expanded_swiftui_source_path()
+        let rep = bloodsim.sdk.audit_swiftui_symbols(sdk_root, sw_path)
+        send_json_str(fd, "200 OK", std.json.encode(rep))
+        return
+    }
+
     if path == "/api/apple/ax" {
         handle_apple_ax(mut s, fd, req)
+        return
+    }
+
+    if path == "/api/apple/touch" {
+        handle_apple_touch(mut s, fd, req)
         return
     }
 
@@ -1697,6 +2113,12 @@ priv fn handle_request(mut s: HubSession, fd: std.os.Fd) needs { std.sys.Env, st
 
 pub fn serve_hub(port: u16, device_name: str, initial_swift_path: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
     let session = HubSession.new(device_name, initial_swift_path)
+    // Auto-select live real Apple iOS runtime whenever a device is discovered on the host.
+    if find_apple_device(device_name) is .Some(adev) {
+        session.backend = "apple"
+        session.apple_device_name = adev.name.clone()
+        session.cached_apple_dev = .Some(move adev)
+    }
     let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001u32 }, port: port }
     let listener = try {
         std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 64i32 })?
@@ -1707,7 +2129,7 @@ pub fn serve_hub(port: u16, device_name: str, initial_swift_path: str) -> u8 nee
         }
     }
     defer std.sys.Net.close_quiet(move listener)
-    let banner = "BloodSim Web Hub listening on http://127.0.0.1:${port} (device=${device_name})\n"
+    let banner = "BloodSim Studio Hub listening on http://127.0.0.1:${port} (backend=${session.backend}, device=${session.apple_device_name})\n"
     std.sys.Stdio.write_out(std.bytes.of_str(banner).view_of()) ?? ()
 
     while true {

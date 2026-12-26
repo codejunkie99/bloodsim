@@ -353,6 +353,54 @@ pub fn frame_to_rgba(f: SimfbFrame, rot: u32, div: u32) -> (u32, u32, Vec<u8>) {
     }
 
     let bgra_len = f.bgra.len()
+
+    // Single-pass fast path for unrotated downscaled streaming (skips 12.6 MB full-res intermediate alloc).
+    if rmod == 0u32 && div >= 2u32 {
+        let d = div.to_u64()
+        let rw = (w + d - 1u64) / d
+        let rh = (h + d - 1u64) / d
+        let red = Vec.with_capacity<u8>(rw * rh * 4u64)
+        let by: u64 = 0u64
+        while by < rh {
+            let y0 = by * d
+            let y1_raw = y0 + d
+            let y1 = if y1_raw < h { y1_raw } else { h }
+            let bx: u64 = 0u64
+            while bx < rw {
+                let x0 = bx * d
+                let x1_raw = x0 + d
+                let x1 = if x1_raw < w { x1_raw } else { w }
+                let n = ((y1 - y0) * (x1 - x0)).to_u32()
+                let sr: u32 = 0u32
+                let sg: u32 = 0u32
+                let sb: u32 = 0u32
+                let y = y0
+                while y < y1 {
+                    let row = y * s
+                    let x = x0
+                    while x < x1 {
+                        let o = row + x * 4u64
+                        if o + 3u64 <= bgra_len {
+                            sb += f.bgra[o].to_u32()
+                            sg += f.bgra[o + 1u64].to_u32()
+                            sr += f.bgra[o + 2u64].to_u32()
+                        }
+                        x += 1u64
+                    }
+                    y += 1u64
+                }
+                let half = n / 2u32
+                red.push(((sr + half) / n).to_u8())
+                red.push(((sg + half) / n).to_u8())
+                red.push(((sb + half) / n).to_u8())
+                red.push(255u8)
+                bx += 1u64
+            }
+            by += 1u64
+        }
+        return (rw.to_u32(), rh.to_u32(), move red)
+    }
+
     let rgba = Vec.with_capacity<u8>(ow * oh * 4u64)
     let yo: u64 = 0u64
     while yo < oh {
