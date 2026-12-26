@@ -604,3 +604,104 @@ pub fn x86sim_ctl(args: Vec<str>, timeout_ms: u64) -> (bool, str, str) needs { s
         std.sys.IoError { .. } => (false, "", "failed to execute ~/.local/bin/x86sim")
     }
 }
+
+/// Install a simulator `.app` (or device `.app`/`.ipa`) onto a live Apple iOS runtime device.
+pub fn install_app(dev_name: str, app_path: str) -> (bool, str, str) needs { std.sys.Env, std.sys.Process } {
+    x86sim_ctl(["--phone", dev_name.clone(), "install", app_path.clone()], 90000u64)
+}
+
+/// Launch an installed app bundle identifier on a live Apple iOS runtime device.
+pub fn launch_app(dev_name: str, bundle_id: str) -> (bool, str, str) needs { std.sys.Env, std.sys.Process } {
+    x86sim_ctl(["--phone", dev_name.clone(), "launch", bundle_id.clone()], 60000u64)
+}
+
+/// Terminate a running app bundle identifier on a live Apple iOS runtime device.
+pub fn terminate_app(dev_name: str, bundle_id: str) -> (bool, str, str) needs { std.sys.Env, std.sys.Process } {
+    x86sim_ctl(["--phone", dev_name.clone(), "terminate", bundle_id.clone()], 30000u64)
+}
+
+priv fn br_ascii_lower_contains(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if hay.len() < needle.len() {
+        return false
+    }
+    let max_i = hay.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= max_i {
+        let j: u64 = 0u64
+        let matched = true
+        while j < needle.len() {
+            let bh = hay.byte(i + j)
+            let bn = needle.byte(j)
+            let lh = if bh >= 65u8 && bh <= 90u8 { bh + 32u8 } else { bh }
+            let ln = if bn >= 65u8 && bn <= 90u8 { bn + 32u8 } else { bn }
+            if lh != ln {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Resolve a live SIMAX target by `@eN` ref, exact label, or case-insensitive label substring,
+/// map its iOS point center to normalized `(nx, ny)` using the device framebuffer dimensions,
+/// and fire a live SIMHID touch. Returns `(ok, matched_desc, nx, ny)`.
+pub fn tap_ax_target(dev: AppleDevice, target: str) -> (bool, str, f64, f64) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let nodes = query_simax_tree(dev)
+    if nodes.len() == 0u64 {
+        return (false, "no SIMAX elements available", 0.0f64, 0.0f64)
+    }
+    let picked: Option<bloodsim.types.AxNode> = .None
+    // Pass 1: exact ref_id or exact label
+    for n in nodes {
+        if n.ref_id == target || n.label == target {
+            picked = .Some(n.clone())
+            break
+        }
+    }
+    // Pass 2: case-insensitive substring match (preferring interactive elements)
+    if picked.is_none() {
+        for n in nodes {
+            if n.interactive && br_ascii_lower_contains(n.label, target) {
+                picked = .Some(n.clone())
+                break
+            }
+        }
+    }
+    if picked.is_none() {
+        for n in nodes {
+            if br_ascii_lower_contains(n.label, target) {
+                picked = .Some(n.clone())
+                break
+            }
+        }
+    }
+    let .Some(node) = picked else {
+        return (false, "SIMAX target not found: ${target}", 0.0f64, 0.0f64)
+    }
+
+    // Derive logical point width/height from framebuffer pixel dimensions (iPhone @3x, iPad @2x)
+    let pt_w = 402.0f64
+    let pt_h = 874.0f64
+    if capture_latest_frame(dev) is .Some(fr) {
+        let scale = if fr.width >= 1000u32 && fr.height >= 2000u32 { 3.0f64 } else { 2.0f64 }
+        pt_w = fr.width.to_f64() / scale
+        pt_h = fr.height.to_f64() / scale
+    }
+    let cx = node.frame.center_x().to_f64()
+    let cy = node.frame.center_y().to_f64()
+    let nx = if pt_w > 0.0f64 { cx / pt_w } else { 0.5f64 }
+    let ny = if pt_h > 0.0f64 { cy / pt_h } else { 0.5f64 }
+    let ok = tap_normalized(dev, nx, ny)
+    let desc = "${node.ref_id} ${node.role} \"${node.label}\" (${node.frame.center_x()},${node.frame.center_y()})"
+    (ok, move desc, nx, ny)
+}
+

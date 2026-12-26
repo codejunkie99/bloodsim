@@ -59,10 +59,15 @@ priv fn print_usage() needs { std.sys.Stdio } {
     print_out("  bloodsim apple screenshot <name> <out.png> [--frame] [--div N]\n")
     print_out("                                                   Read live Apple SFBR shared-memory frame ring directly in pure Blood\n")
     print_out("  bloodsim apple tap <name> <nx> <ny>              Send SIMHID normalized touch over AF_UNIX directly from Blood\n")
+    print_out("  bloodsim apple tap <name> <@eN|label>            Resolve live Apple SIMAX target and tap over SIMHID\n")
     print_out("  bloodsim apple button <name> <btn>               Press hardware button (home|lock|volup|voldown|side|action)\n")
     print_out("  bloodsim apple type <name> <text>                Type US-ASCII text via Blood-ported HID Page 0x07 keymap\n")
     print_out("  bloodsim apple ax <name>                         Query live Apple UIKit/SwiftUI SIMAX accessibility tree\n")
-    print_out("  bloodsim apple start|stop <name>                 Start or stop a real Apple iOS 27.2 simulator device\n")
+    print_out("  bloodsim apple install <name> <App.app>          Install a built ARM64 simulator .app onto real Apple iOS 27.2\n")
+    print_out("  bloodsim apple launch|terminate <name> <bid>     Launch or terminate an app on real Apple iOS 27.2\n")
+    print_out("  bloodsim apple run <name> <file.swift> [--bundle-id ID] [--out DIR] [--tap TARGET] [--screenshot OUT.png] [--frame] [--div N]\n")
+    print_out("                                                   Build ARM64 SwiftUI Mach-O -> convert -> install -> launch -> tap -> screenshot on real iOS 27.2\n")
+    print_out("  bloodsim apple start|stop|restart <name>         Start, stop, or restart a real Apple iOS 27.2 simulator device\n")
     print_out("  bloodsim verify                                  Run exhaustive formal verification models (2,827 states / 34,971 transitions)\n")
     print_out("  bloodsim bench                                   Run live end-to-end performance benchmarks\n")
     print_out("  bloodsim serve [--port 7480] [--device D] [--swift FILE]\n")
@@ -122,6 +127,60 @@ priv fn find_apple_dev_by_name(name: str) -> Option<bloodsim.x86sim.AppleDevice>
     .None
 }
 
+priv fn sleep_seconds(secs: u32) needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "sleep"
+        args: ["${secs}"]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: (secs.to_u64() + 5u64) * 1000000000u64
+    }
+    let _ = try { std.sys.Process.run(cmd)? } catch { _ => return }
+}
+
+priv fn capture_apple_screenshot_to(
+    dev: bloodsim.x86sim.AppleDevice,
+    out_png: str,
+    framed: bool,
+    div: u32,
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let t0 = std.sys.Clock.now()
+    let .Some(fr) = bloodsim.x86sim.capture_latest_frame(dev) else {
+        std.sys.Stdio.eprintln("No live frame available in ${dev.ring_path} or ${dev.dump_path}")
+        return false
+    }
+    let png = if framed {
+        let (rw, rh, rgba) = bloodsim.x86sim.frame_to_rgba(fr, 0u32, div)
+        let cr = if rw >= 1000u32 { 165.0f32 } else { 82.0f32 }
+        let (fw, fh, fpixels) = bloodsim.render.wrap_in_iphone_frame(rgba.view_of(), rw, rh, cr)
+        let rf = bloodsim.render.RenderedFrame {
+            width_px: fw
+            height_px: fh
+            pixels: move fpixels
+            snapshot: bloodsim.types.FrameSnapshot {}
+        }
+        bloodsim.render.encode_png(rf) ?? []
+    } else {
+        bloodsim.x86sim.frame_to_png(fr, 0u32, div) ?? []
+    }
+    if png.len() == 0u64 {
+        std.sys.Stdio.eprintln("PNG encode failed")
+        return false
+    }
+    try {
+        std.sys.Fs.write(out_png, png)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("write failed: ${err}")
+            return false
+        }
+    }
+    let ms = (std.sys.Clock.now() - t0) / 1000000u64
+    print_out("Captured live Apple SIMFB frame (seq=${fr.seq}, ${fr.width}x${fr.height}, div=${div}, framed=${framed}) -> ${out_png} (${png.len()} bytes in ${ms} ms)\n")
+    true
+}
+
 priv fn cmd_apple(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     if args.len() < 2u64 || args[1u64] == "list" {
         let devs = bloodsim.x86sim.discover_devices()
@@ -170,51 +229,26 @@ priv fn cmd_apple(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.
             std.sys.Stdio.eprintln("Apple device not found: ${dev_name}")
             return 1u8
         }
-        let t0 = std.sys.Clock.now()
-        let .Some(fr) = bloodsim.x86sim.capture_latest_frame(dev) else {
-            std.sys.Stdio.eprintln("No live frame available in ${dev.ring_path} or ${dev.dump_path}")
-            return 1u8
-        }
-        let png = if framed {
-            let (rw, rh, rgba) = bloodsim.x86sim.frame_to_rgba(fr, 0u32, div)
-            let cr = if rw >= 1000u32 { 165.0f32 } else { 82.0f32 }
-            let (fw, fh, fpixels) = bloodsim.render.wrap_in_iphone_frame(rgba.view_of(), rw, rh, cr)
-            let rf = bloodsim.render.RenderedFrame {
-                width_px: fw
-                height_px: fh
-                pixels: move fpixels
-                snapshot: bloodsim.types.FrameSnapshot {}
-            }
-            bloodsim.render.encode_png(rf) ?? []
-        } else {
-            bloodsim.x86sim.frame_to_png(fr, 0u32, div) ?? []
-        }
-        if png.len() == 0u64 {
-            std.sys.Stdio.eprintln("PNG encode failed")
-            return 1u8
-        }
-        try {
-            std.sys.Fs.write(out_png, png)?
-        } catch {
-            err => {
-                std.sys.Stdio.eprintln("write failed: ${err}")
-                return 1u8
-            }
-        }
-        let ms = (std.sys.Clock.now() - t0) / 1000000u64
-        print_out("Captured live Apple SIMFB frame (seq=${fr.seq}, ${fr.width}x${fr.height}, div=${div}, framed=${framed}) -> ${out_png} (${png.len()} bytes in ${ms} ms)\n")
-        return 0u8
+        return if capture_apple_screenshot_to(dev, out_png, framed, div) { 0u8 } else { 1u8 }
     }
 
-    if sub == "tap" && args.len() >= 5u64 {
+    if sub == "tap" && args.len() >= 4u64 {
         let .Some(dev) = find_apple_dev_by_name(args[2u64]) else {
             std.sys.Stdio.eprintln("Apple device not found: ${args[2u64]}")
             return 1u8
         }
-        let nx = parse_f64_arg(args[3u64], 0.5f64)
-        let ny = parse_f64_arg(args[4u64], 0.5f64)
-        let ok = bloodsim.x86sim.tap_normalized(dev, nx, ny)
-        print_out("SIMHID tap (${nx}, ${ny}) on ${dev.name}: ok=${ok}\n")
+        if args.len() >= 5u64 {
+            let nx = parse_f64_arg(args[3u64], -1.0f64)
+            let ny = parse_f64_arg(args[4u64], -1.0f64)
+            if nx >= 0.0f64 && ny >= 0.0f64 {
+                let ok = bloodsim.x86sim.tap_normalized(dev, nx, ny)
+                print_out("SIMHID tap (${nx}, ${ny}) on ${dev.name}: ok=${ok}\n")
+                return if ok { 0u8 } else { 1u8 }
+            }
+        }
+        let target = args[3u64].clone()
+        let (ok, desc, nx, ny) = bloodsim.x86sim.tap_ax_target(dev, target)
+        print_out("SIMHID AX tap '${target}' -> ${desc} (${nx}, ${ny}) on ${dev.name}: ok=${ok}\n")
         return if ok { 0u8 } else { 1u8 }
     }
 
@@ -255,14 +289,113 @@ priv fn cmd_apple(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.
         return 0u8
     }
 
-    if (sub == "start" || sub == "stop") && args.len() >= 3u64 {
+    if sub == "install" && args.len() >= 4u64 {
+        let (ok, out, err) = bloodsim.x86sim.install_app(args[2u64], args[3u64])
+        if out != "" { print_out(out) }
+        if err != "" { std.sys.Stdio.eprintln(err) }
+        return if ok { 0u8 } else { 1u8 }
+    }
+
+    if sub == "launch" && args.len() >= 4u64 {
+        let (ok, out, err) = bloodsim.x86sim.launch_app(args[2u64], args[3u64])
+        if out != "" { print_out(out) }
+        if err != "" { std.sys.Stdio.eprintln(err) }
+        return if ok { 0u8 } else { 1u8 }
+    }
+
+    if sub == "terminate" && args.len() >= 4u64 {
+        let (ok, out, err) = bloodsim.x86sim.terminate_app(args[2u64], args[3u64])
+        if out != "" { print_out(out) }
+        if err != "" { std.sys.Stdio.eprintln(err) }
+        return if ok { 0u8 } else { 1u8 }
+    }
+
+    if sub == "run" && args.len() >= 4u64 {
+        let dev_name = args[2u64].clone()
+        let src = args[3u64].clone()
+        let out_dir = "/tmp/bloodsim-apple-build"
+        let bid = ""
+        let tap_targets: Vec<str> = []
+        let shot_path = ""
+        let framed = false
+        let div: u32 = 2u32
+        let i: u64 = 4u64
+        while i < args.len() {
+            if args[i] == "--out" && i + 1u64 < args.len() {
+                out_dir = args[i + 1u64].clone()
+                i += 2u64
+            } else if args[i] == "--bundle-id" && i + 1u64 < args.len() {
+                bid = args[i + 1u64].clone()
+                i += 2u64
+            } else if args[i] == "--tap" && i + 1u64 < args.len() {
+                tap_targets.push(args[i + 1u64].clone())
+                i += 2u64
+            } else if args[i] == "--screenshot" && i + 1u64 < args.len() {
+                shot_path = args[i + 1u64].clone()
+                i += 2u64
+            } else if args[i] == "--frame" {
+                framed = true
+                i += 1u64
+            } else if args[i] == "--div" && i + 1u64 < args.len() {
+                let d = parse_u16_arg(args[i + 1u64], 2u16).to_u32()
+                div = if d == 0u32 { 1u32 } else { d }
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        }
+        let .Some(dev) = find_apple_dev_by_name(dev_name) else {
+            std.sys.Stdio.eprintln("Apple device not found: ${dev_name}")
+            return 1u8
+        }
+        let bres = bloodsim.build.build_app(src, out_dir, "arm64", bid)
+        print_out("1. Build ${if bres.ok { "OK" } else { "FAILED" }} (${bres.kind}, ${bres.elapsed_ms} ms): ${bres.app_dir} (${bres.bundle_id})\n")
+        if !bres.ok {
+            if bres.stdout != "" { print_out(bres.stdout) }
+            if bres.stderr != "" { std.sys.Stdio.eprintln(bres.stderr) }
+            return 1u8
+        }
+        let (iok, iout, ierr) = bloodsim.x86sim.install_app(dev.name, bres.app_dir)
+        print_out("2. Install on ${dev.name}: ok=${iok}\n")
+        if iout != "" { print_out(iout) }
+        if !iok {
+            if ierr != "" { std.sys.Stdio.eprintln(ierr) }
+            return 1u8
+        }
+        let (lok, lout, lerr) = bloodsim.x86sim.launch_app(dev.name, bres.bundle_id)
+        print_out("3. Launch ${bres.bundle_id} on ${dev.name}: ok=${lok}\n")
+        if lout != "" { print_out(lout) }
+        if !lok {
+            if lerr != "" { std.sys.Stdio.eprintln(lerr) }
+            return 1u8
+        }
+        sleep_seconds(4u32)
+        for target in tap_targets {
+            let (tok, desc, nx, ny) = bloodsim.x86sim.tap_ax_target(dev, target)
+            print_out("4. SIMHID AX tap '${target}' -> ${desc} (${nx}, ${ny}): ok=${tok}\n")
+            sleep_seconds(2u32)
+        }
+        let nodes = bloodsim.x86sim.query_simax_tree(dev)
+        print_out("5. Live Apple SIMAX tree (${nodes.len()} elements):\n")
+        for n in nodes {
+            print_out("  ${n.ref_id} ${n.role} \"${n.label}\" (${n.frame.center_x()},${n.frame.center_y()})\n")
+        }
+        if shot_path != "" {
+            if !capture_apple_screenshot_to(dev, shot_path, framed, div) {
+                return 1u8
+            }
+        }
+        return 0u8
+    }
+
+    if (sub == "start" || sub == "stop" || sub == "restart") && args.len() >= 3u64 {
         let (ok, out, err) = bloodsim.x86sim.x86sim_ctl([sub.clone(), args[2u64].clone()], 60000u64)
         if out != "" { print_out(out) }
         if err != "" { std.sys.Stdio.eprintln(err) }
         return if ok { 0u8 } else { 1u8 }
     }
 
-    std.sys.Stdio.eprintln("usage: bloodsim apple list|screenshot|tap|button|type|ax|start|stop ...")
+    std.sys.Stdio.eprintln("usage: bloodsim apple list|screenshot|tap|button|type|ax|install|launch|terminate|run|start|stop|restart ...")
     2u8
 }
 

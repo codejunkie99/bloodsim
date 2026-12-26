@@ -1,0 +1,408 @@
+namespace bloodsim.build
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum BuildKind {
+    SwiftUI
+    SwiftNative
+    ObjC
+    Rust
+    SwiftPM
+    Blood
+    Unknown
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ToolchainStatus {
+    pub blood_ok: bool = false
+    pub blood_version: str = ""
+    pub swift_ok: bool = false
+    pub swift_version: str = ""
+    pub clang_ok: bool = false
+    pub ios_sdk_free_ok: bool = false
+    pub ios_swiftui_ok: bool = false
+    pub xtool_ok: bool = false
+    pub xtool_version: str = ""
+    pub rust_ios_ok: bool = false
+    pub x86sim_ok: bool = false
+    pub ios_runtime_ok: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BuildResult {
+    pub ok: bool = false
+    pub kind: BuildKind = .Unknown
+    pub mode: str = "fast"
+    pub bundle_id: str = ""
+    pub app_name: str = ""
+    pub app_dir: str = ""
+    pub binary_path: str = ""
+    pub elapsed_ms: u64 = 0u64
+    pub stdout: str = ""
+    pub stderr: str = ""
+    pub message: str = ""
+}
+
+priv fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? "/home/antigravity"
+}
+
+priv fn run_cmd(program: str, move args: Vec<str>, cwd: str, timeout_ms: u64) -> (bool, str, str, u64) needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone()
+        args: move args
+        cwd: cwd.clone()
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: timeout_ms * 1000000u64
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        (true, out.stdout, out.stderr, out.elapsed_ms)
+    } catch {
+        std.sys.Nonzero { output } => (false, output.stdout, output.stderr, output.elapsed_ms)
+        err => (false, "", "${err}", 0u64)
+    }
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn first_line(s: str) -> str {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 10u8 || b == 13u8 {
+            break
+        }
+        i += 1u64
+    }
+    if i == 0u64 {
+        return ""
+    }
+    s[0u64..i].clone()
+}
+
+pub fn detect_toolchains() -> ToolchainStatus needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let home = home_dir()
+    let st = ToolchainStatus {}
+
+    let (b_ok, b_out, _, _) = run_cmd("${home}/.local/blood/blood", ["--version"], "", 5000u64)
+    st.blood_ok = b_ok
+    st.blood_version = first_line(b_out)
+
+    let (s_ok, s_out, _, _) = run_cmd("${home}/.local/share/x86sim-dev/swift/usr/bin/swift", ["--version"], "", 5000u64)
+    st.swift_ok = s_ok
+    st.swift_version = first_line(s_out)
+
+    let (c_ok, _, _, _) = run_cmd("clang", ["--version"], "", 5000u64)
+    st.clang_ok = c_ok
+
+    let sdk_free = "${home}/.local/share/omarchy-apple-dev/sdk-free"
+    st.ios_sdk_free_ok = file_exists("${sdk_free}/swiftc.sh") && file_exists("${sdk_free}/cc.sh") && file_exists("${sdk_free}/iPhoneOS.sdk/SDKSettings.json")
+    st.ios_swiftui_ok = file_exists("${sdk_free}/swiftui/swiftui-build.sh")
+
+    let (xt_ok, xt_out, _, _) = run_cmd("${home}/.local/bin/xtool", ["--version"], "", 5000u64)
+    st.xtool_ok = xt_ok
+    st.xtool_version = first_line(xt_out)
+
+    let (r_ok, r_out, _, _) = run_cmd("rustup", ["target", "list", "--installed"], "", 5000u64)
+    st.rust_ios_ok = r_ok && r_out.contains("aarch64-apple-ios-sim")
+
+    st.x86sim_ok = file_exists("${home}/.local/bin/x86sim")
+    let rt_direct = "${home}/.local/share/x86sim/runtimes/ios-27.2-24B8117-arm64/RuntimeRoot/bin/launchctl"
+    let rt_extracted = "${home}/.local/share/x86sim/runtimes/ios-27.2-24B8117-arm64/extracted/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 27.2.simruntime/Contents/Resources/RuntimeRoot/bin/launchctl"
+    st.ios_runtime_ok = file_exists(rt_direct) || file_exists(rt_extracted)
+    st
+}
+
+pub fn format_toolchains(st: ToolchainStatus) -> str {
+    let out = "BloodSim Toolchain Audit:\n"
+    let b = if st.blood_ok { "OK (${st.blood_version})" } else { "MISSING" }
+    let s = if st.swift_ok { "OK (${st.swift_version})" } else { "MISSING" }
+    let c = if st.clang_ok { "OK" } else { "MISSING" }
+    let sdk = if st.ios_sdk_free_ok { "OK (arm64-apple-ios17.0 overlays + ld64.lld)" } else { "NOT BUILT" }
+    let sui = if st.ios_swiftui_ok { "OK (swiftui-build.sh)" } else { "NOT BUILT" }
+    let xt = if st.xtool_ok { "OK (${st.xtool_version})" } else { "NOT READY" }
+    let rst = if st.rust_ios_ok { "OK (aarch64-apple-ios-sim)" } else { "NOT INSTALLED" }
+    let x86 = if st.x86sim_ok { "OK (~/.local/bin/x86sim)" } else { "NOT INSTALLED" }
+    let rt = if st.ios_runtime_ok { "OK (iOS 27.2 24B8117 RuntimeRoot)" } else { "NOT FETCHED" }
+    "${out}  blood          : ${b}\n  swift          : ${s}\n  clang          : ${c}\n  iOS no-Xcode   : ${sdk}\n  SwiftUI ARM64  : ${sui}\n  xtool          : ${xt}\n  Rust iOS target: ${rst}\n  x86Sim bridge  : ${x86}\n  iOS 27.2 root  : ${rt}\n"
+}
+
+pub fn detect_kind(path: str) -> BuildKind needs { std.sys.Fs } {
+    if path.ends_with(".swift") {
+        let src = std.sys.Fs.read_text(path) ?? ""
+        if src.contains("import SwiftUI") || src.contains(": View") || src.contains("some View") {
+            return .SwiftUI
+        }
+        return .SwiftNative
+    }
+    if path.ends_with(".m") || path.ends_with(".mm") || path.ends_with(".c") {
+        return .ObjC
+    }
+    if path.ends_with(".blood") {
+        return .Blood
+    }
+    if file_exists("${path}/Package.swift") {
+        return .SwiftPM
+    }
+    if file_exists("${path}/Cargo.toml") {
+        return .Rust
+    }
+    if file_exists("${path}/package.blood") {
+        return .Blood
+    }
+    .Unknown
+}
+
+priv fn stem_name(path: str) -> str {
+    let n = path.len()
+    let last_slash: u64 = 0u64
+    let has_slash = false
+    let i: u64 = 0u64
+    while i < n {
+        if path.byte(i) == 47u8 {
+            last_slash = i + 1u64
+            has_slash = true
+        }
+        i += 1u64
+    }
+    let start = if has_slash { last_slash } else { 0u64 }
+    let base = path[start..n]
+    let bn = base.len()
+    let dot = bn
+    let j: u64 = 0u64
+    while j < bn {
+        if base.byte(j) == 46u8 {
+            dot = j
+        }
+        j += 1u64
+    }
+    if dot == 0u64 {
+        return "App"
+    }
+    base[0u64..dot].clone()
+}
+
+pub fn write_info_plist(app_dir: str, app_name: str, bundle_id: str, executable: str, platform: str) -> bool needs { std.sys.Fs } {
+    let plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>CFBundleIdentifier</key>\n\t<string>${bundle_id}</string>\n\t<key>CFBundleDisplayName</key>\n\t<string>${app_name}</string>\n\t<key>CFBundleName</key>\n\t<string>${app_name}</string>\n\t<key>CFBundleExecutable</key>\n\t<string>${executable}</string>\n\t<key>CFBundlePackageType</key>\n\t<string>APPL</string>\n\t<key>CFBundleShortVersionString</key>\n\t<string>1.0.0</string>\n\t<key>CFBundleVersion</key>\n\t<string>1</string>\n\t<key>MinimumOSVersion</key>\n\t<string>17.0</string>\n\t<key>DTPlatformName</key>\n\t<string>${platform}</string>\n\t<key>LSRequiresIPhoneOS</key>\n\t<true/>\n\t<key>UIDeviceFamily</key>\n\t<array>\n\t\t<integer>1</integer>\n\t\t<integer>2</integer>\n\t</array>\n\t<key>UILaunchScreen</key>\n\t<dict/>\n\t<key>UIApplicationSupportsIndirectInputEvents</key>\n\t<true/>\n</dict>\n</plist>\n"
+    let bytes = std.bytes.of_str(plist)
+    try {
+        std.sys.Fs.make_dir_all(app_dir)?
+        std.sys.Fs.write("${app_dir}/Info.plist", bytes)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn convert_to_sim_app(home: str, app_dir: str, app_name: str, out_dir: str) -> (bool, str, str, str) needs { std.sys.Process } {
+    let work_dir = "${out_dir}/.${app_name}.simwork"
+    let script = "rm -rf \"${work_dir}\" && \"${home}/.local/bin/x86sim\" devapp convert \"${app_dir}\" --work \"${work_dir}\" && rm -rf \"${app_dir}\" && mv \"${work_dir}/${app_name}.app\" \"${app_dir}\" && rm -rf \"${work_dir}\""
+    let (ok, so, se, _) = run_cmd("bash", ["-c", move script], "", 60000u64)
+    (ok, app_dir.clone(), so, se)
+}
+
+pub fn build_app(source_path: str, out_dir: str, mode: str, bundle_id_opt: str) -> BuildResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let t0 = std.sys.Clock.now()
+    let kind = detect_kind(source_path)
+    let name = stem_name(source_path)
+    let bid = if bundle_id_opt == "" { "com.bloodsim.${name}" } else { bundle_id_opt.clone() }
+    let app_dir = "${out_dir}/${name}.app"
+    let home = home_dir()
+    let sdk_free = "${home}/.local/share/omarchy-apple-dev/sdk-free"
+    let env_prelude = "eval \"$$(\"${home}/.local/bin/x86sim\" dev env 2>/dev/null || true)\"; export PATH=\"${home}/.local/share/x86sim-dev/swift/usr/bin:${home}/.local/bin:$$PATH\"; export SWIFT_DRIVER_SWIFT_FRONTEND_EXEC=\"${home}/.local/share/x86sim-dev/swift-frontend/usr/bin/swift-frontend\""
+
+    try {
+        std.sys.Fs.make_dir_all(app_dir)?
+    } catch {
+        err => {
+            return BuildResult { ok: false, kind: kind, mode: mode.clone(), message: "mkdir failed: ${err}" }
+        }
+    }
+
+    // Fast path for SwiftUI: bundle .swift directly for instant BloodSim live execution (<5ms)
+    if kind == .SwiftUI && mode == "fast" {
+        let src_bytes = std.sys.Fs.read(source_path) ?? []
+        if src_bytes.len() == 0u64 {
+            return BuildResult { ok: false, kind: kind, mode: mode.clone(), message: "cannot read ${source_path}" }
+        }
+        let ok_plist = write_info_plist(app_dir, name, bid, name, "iphonesimulator")
+        try {
+            std.sys.Fs.write("${app_dir}/App.swift", src_bytes)?
+        } catch {
+            err => {
+                return BuildResult { ok: false, kind: kind, mode: mode.clone(), message: "${err}" }
+            }
+        }
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
+        return BuildResult {
+            ok: ok_plist
+            kind: .SwiftUI
+            mode: "fast"
+            bundle_id: bid
+            app_name: name
+            app_dir: app_dir.clone()
+            binary_path: "${app_dir}/App.swift"
+            elapsed_ms: elapsed_ms
+            message: "Bundled SwiftUI app for instant BloodSim runtime"
+        }
+    }
+
+    // Real ARM64 iOS Mach-O SwiftUI build via sdk-free/swiftui/swiftui-build.sh + simulator conversion
+    if kind == .SwiftUI && (mode == "arm64" || mode == "macho" || mode == "apple" || mode == "sim") {
+        let bin_out = "${app_dir}/${name}"
+        let (ok, so, se, _) = run_cmd(
+            "bash",
+            ["-c", "${env_prelude}; \"${sdk_free}/swiftui/swiftui-build.sh\" -o \"${bin_out}\" \"${source_path}\""],
+            "",
+            120000u64,
+        )
+        let _ = write_info_plist(app_dir, name, bid, name, "iphoneos")
+        let final_ok = ok
+        let final_so = so
+        let final_se = se
+        let msg = if ok { "Compiled ARM64 iOS SwiftUI Mach-O binary" } else { "SwiftUI ARM64 compile failed" }
+        if ok && file_exists("${home}/.local/bin/x86sim") {
+            let (cok, _, cso, cse) = convert_to_sim_app(home, app_dir, name, out_dir)
+            if cok {
+                final_so = "${final_so}\n${cso}"
+                msg = "Compiled & ad-hoc signed ARM64 iOS Simulator SwiftUI .app (zero-Xcode)"
+            } else {
+                final_se = "${final_se}\n${cse}"
+                final_ok = false
+                msg = "ARM64 compile succeeded but simulator .app conversion failed"
+            }
+        }
+        let src_bytes = std.sys.Fs.read(source_path) ?? []
+        if src_bytes.len() > 0u64 {
+            try { std.sys.Fs.write("${app_dir}/App.swift", src_bytes)? } catch { _ => () }
+        }
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
+        return BuildResult {
+            ok: final_ok
+            kind: .SwiftUI
+            mode: "arm64"
+            bundle_id: bid
+            app_name: name
+            app_dir: app_dir
+            binary_path: bin_out
+            elapsed_ms: elapsed_ms
+            stdout: final_so
+            stderr: final_se
+            message: msg
+        }
+    }
+
+    // Real ARM64 iOS Mach-O Swift build via sdk-free/swiftc.sh
+    if kind == .SwiftNative || kind == .SwiftUI {
+        let bin_out = "${app_dir}/${name}"
+        let (ok, so, se, _) = run_cmd(
+            "bash",
+            ["-c", "${env_prelude}; \"${sdk_free}/swiftc.sh\" -o \"${bin_out}\" \"${source_path}\""],
+            "",
+            120000u64,
+        )
+        let _ = write_info_plist(app_dir, name, bid, name, "iphoneos")
+        let final_ok = ok
+        let final_so = so
+        let final_se = se
+        let msg = if ok { "Compiled ARM64 iOS Swift Mach-O binary" } else { "Swift ARM64 compile failed" }
+        if ok && file_exists("${home}/.local/bin/x86sim") {
+            let (cok, _, cso, cse) = convert_to_sim_app(home, app_dir, name, out_dir)
+            if cok {
+                final_so = "${final_so}\n${cso}"
+                msg = "Compiled & ad-hoc signed ARM64 iOS Simulator Swift .app (zero-Xcode)"
+            } else {
+                final_se = "${final_se}\n${cse}"
+            }
+        }
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
+        return BuildResult {
+            ok: final_ok
+            kind: .SwiftNative
+            mode: "arm64"
+            bundle_id: bid
+            app_name: name
+            app_dir: app_dir
+            binary_path: bin_out
+            elapsed_ms: elapsed_ms
+            stdout: final_so
+            stderr: final_se
+            message: msg
+        }
+    }
+
+    // Real ARM64 iOS Mach-O Objective-C / C build via sdk-free/cc.sh + ld64.lld
+    if kind == .ObjC {
+        let obj_out = "${app_dir}/${name}.o"
+        let bin_out = "${app_dir}/${name}"
+        let script = "${env_prelude}; \"${sdk_free}/cc.sh\" -c \"${source_path}\" -o \"${obj_out}\" && \"${sdk_free}/toolset/ld64.lld\" -arch arm64 -platform_version ios 17.0 26.0 -syslibroot \"${sdk_free}/iPhoneOS.sdk\" -lSystem -lobjc -framework Foundation -framework UIKit -o \"${bin_out}\" \"${obj_out}\""
+        let (ok, so, se, _) = run_cmd("bash", ["-c", move script], "", 120000u64)
+        let _ = write_info_plist(app_dir, name, bid, name, "iphoneos")
+        if ok && file_exists("${home}/.local/bin/x86sim") {
+            let _ = convert_to_sim_app(home, app_dir, name, out_dir)
+        }
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
+        return BuildResult {
+            ok: ok
+            kind: .ObjC
+            mode: "arm64"
+            bundle_id: bid
+            app_name: name
+            app_dir: app_dir
+            binary_path: bin_out
+            elapsed_ms: elapsed_ms
+            stdout: so
+            stderr: se
+            message: if ok { "Compiled & signed ARM64 iOS Objective-C/C Simulator .app" } else { "ObjC/C ARM64 compile failed" }
+        }
+    }
+
+    // Rust cross-compile for aarch64-apple-ios-sim
+    if kind == .Rust {
+        let (ok, so, se, ms) = run_cmd("cargo", ["build", "--target", "aarch64-apple-ios-sim"], source_path, 180000u64)
+        return BuildResult {
+            ok: ok
+            kind: .Rust
+            mode: "arm64-sim"
+            bundle_id: bid
+            app_name: name
+            app_dir: app_dir
+            binary_path: "${source_path}/target/aarch64-apple-ios-sim/debug"
+            elapsed_ms: ms
+            stdout: so
+            stderr: se
+            message: if ok { "Compiled Rust crate for aarch64-apple-ios-sim" } else { "Rust iOS build failed" }
+        }
+    }
+
+    // Blood build
+    if kind == .Blood {
+        let bin_out = "${app_dir}/${name}"
+        let (ok, so, se, ms) = run_cmd("${home}/.local/blood/blood", ["build", source_path.clone(), "-o", bin_out.clone()], "", 120000u64)
+        let _ = write_info_plist(app_dir, name, bid, name, "iphonesimulator")
+        return BuildResult {
+            ok: ok
+            kind: .Blood
+            mode: "native"
+            bundle_id: bid
+            app_name: name
+            app_dir: app_dir
+            binary_path: bin_out
+            elapsed_ms: ms
+            stdout: so
+            stderr: se
+            message: if ok { "Compiled Blood native app" } else { "Blood build failed" }
+        }
+    }
+
+    BuildResult {
+        ok: false
+        kind: .Unknown
+        mode: mode.clone()
+        message: "Unrecognized source/project type: ${source_path}"
+    }
+}

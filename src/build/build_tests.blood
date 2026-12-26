@@ -1,0 +1,42 @@
+namespace bloodsim.build
+
+test "detect_toolchains_and_swiftui_fast_build" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let st = detect_toolchains()
+        std.test.assert_msg(st.blood_ok, "blood toolchain available")
+        std.test.assert_msg(st.swift_ok, "swift toolchain available")
+        std.test.assert_msg(st.clang_ok, "clang available")
+        std.test.assert_msg(st.ios_sdk_free_ok, "no-xcode ios sdk available")
+        std.test.assert_msg(st.xtool_ok, "xtool available with zero env setup")
+        std.test.assert_msg(st.ios_runtime_ok, "iOS 27.2 RuntimeRoot detected")
+
+        let kind = detect_kind("examples/SwiftPulse.swift")
+        std.test.assert_eq("kind_swiftui", kind, .SwiftUI)
+
+        let res = build_app("examples/SwiftPulse.swift", "/tmp/bloodsim_test_build", "fast", "com.bloodsim.swiftpulse")
+        std.test.assert_msg(res.ok, "fast swiftui bundle ok")
+        std.test.assert_eq_str("bundle_id", res.bundle_id, "com.bloodsim.swiftpulse")
+        std.test.assert_msg(res.elapsed_ms < 500u64, "fast build under 500ms")
+    }
+}
+
+test "zero_xcode_arm64_swiftui_simulator_app_build" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let res = build_app("examples/BloodPulseApple.swift", "/tmp/bloodsim_test_arm64", "arm64", "com.bloodsim.bloodpulse.test")
+        std.test.assert_msg(res.ok, "arm64 swiftui build ok: ${res.message} ${res.stderr}")
+        let raw = std.sys.Fs.read(res.binary_path) ?? []
+        std.test.assert_msg(raw.len() > 16384u64, "compiled Mach-O binary non-trivial size")
+        let info = try {
+            bloodsim.macho.parse_macho(raw.view_of())?
+        } catch {
+            err => {
+                std.test.assert_msg(false, "parse_macho failed: ${err}")
+                return
+            }
+        }
+        std.test.assert_eq_str("arm64_arch", info.arch_name, "arm64")
+        std.test.assert_eq("sim_platform", info.platform, bloodsim.macho.BuildPlatform.IOSSimulator)
+        std.test.assert_msg(info.has_code_signature, "converted simulator binary is ad-hoc signed")
+    }
+}
+
