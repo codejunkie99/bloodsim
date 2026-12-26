@@ -1,0 +1,1529 @@
+namespace bloodsim.verify
+
+/// Summary of one formal runtime invariant verification suite.
+@derive(Eq, Show, std.Json)
+pub struct VerifyReport {
+    pub suite: str
+    pub states_explored: u64
+    pub properties_checked: u64
+    pub passed: bool
+    pub summary: str
+}
+
+/// Formats a slice of verification reports for CLI and diagnostic output.
+pub fn format_verify_report(reports: [VerifyReport]) -> str {
+    let b: std.text.Builder = std.text.Builder.new()
+    b.push_line("BloodSim Formal Verification & Runtime Invariant Report")
+    b.push_line("=======================================================")
+    let passed_suites: u64 = 0u64
+    let total_states: u64 = 0u64
+    let total_props: u64 = 0u64
+    for i in 0..reports.len() {
+        let r = reports[i]
+        let tag: str = if r.passed { "PASS" } else { "FAIL" }
+        if r.passed {
+            passed_suites = passed_suites + 1u64
+        }
+        total_states = total_states + r.states_explored
+        total_props = total_props + r.properties_checked
+        b.push_str("[${tag}] ${r.suite}: states=${r.states_explored}, checks=${r.properties_checked} -- ${r.summary}\n")
+    }
+    b.push_str("Total: ${passed_suites}/${reports.len()} suites passed, ${total_states} states explored, ${total_props} property checks\n")
+    b.finish()
+}
+
+// ============================================================================
+// 1. Device Lifecycle State Machine
+// ============================================================================
+
+/// Maximum installed apps tracked by the bounded device lifecycle model.
+pub const DEVICE_MAX_APPS: u8 = 3u8
+
+@derive(Copy, Eq, Hash, Show)
+pub struct DeviceLifecycleState {
+    pub state: bloodsim.types.DeviceState
+    pub installed_count: u8
+    pub front_app_running: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DeviceAction {
+    Boot
+    BootDone
+    Shutdown
+    Suspend
+    Resume
+    InstallApp
+    LaunchApp
+    TerminateApp
+    Crash
+    Erase
+}
+
+pub fn device_action_name(a: DeviceAction) -> str {
+    match a {
+        .Boot => "Boot"
+        .BootDone => "BootDone"
+        .Shutdown => "Shutdown"
+        .Suspend => "Suspend"
+        .Resume => "Resume"
+        .InstallApp => "InstallApp"
+        .LaunchApp => "LaunchApp"
+        .TerminateApp => "TerminateApp"
+        .Crash => "Crash"
+        .Erase => "Erase"
+    }
+}
+
+pub fn device_init() -> DeviceLifecycleState {
+    DeviceLifecycleState {
+        state: .Shutdown
+        installed_count: 0u8
+        front_app_running: false
+    }
+}
+
+pub fn device_actions(s: DeviceLifecycleState, mut out: Vec<DeviceAction>) {
+    match s.state {
+        .Shutdown => {
+            out.push(.Boot)
+            out.push(.Erase)
+        }
+        .Booting => {
+            out.push(.BootDone)
+            out.push(.Shutdown)
+            out.push(.Crash)
+        }
+        .Booted => {
+            out.push(.Shutdown)
+            out.push(.Suspend)
+            if s.installed_count < DEVICE_MAX_APPS {
+                out.push(.InstallApp)
+            }
+            if s.installed_count > 0u8 && !s.front_app_running {
+                out.push(.LaunchApp)
+            }
+            if s.front_app_running {
+                out.push(.TerminateApp)
+            }
+            out.push(.Crash)
+        }
+        .Suspended => {
+            out.push(.Resume)
+            out.push(.Shutdown)
+            out.push(.Crash)
+        }
+        .Crashed => {
+            out.push(.Boot)
+            out.push(.Shutdown)
+            out.push(.Erase)
+        }
+        .Erased => {
+            out.push(.Boot)
+        }
+    }
+}
+
+pub fn device_step(s: DeviceLifecycleState, a: DeviceAction) -> Option<DeviceLifecycleState> {
+    match a {
+        .Boot => {
+            match s.state {
+                .Shutdown => Option.Some {
+                    value: DeviceLifecycleState {
+                        state: .Booting
+                        installed_count: s.installed_count
+                        front_app_running: false
+                    }
+                }
+                .Crashed => Option.Some {
+                    value: DeviceLifecycleState {
+                        state: .Booting
+                        installed_count: s.installed_count
+                        front_app_running: false
+                    }
+                }
+                .Erased => Option.Some {
+                    value: DeviceLifecycleState {
+                        state: .Booting
+                        installed_count: 0u8
+                        front_app_running: false
+                    }
+                }
+                _ => Option.None
+            }
+        }
+        .BootDone => {
+            if s.state is .Booting {
+                Option.Some {
+                    value: DeviceLifecycleState {
+                        state: .Booted
+                        installed_count: s.installed_count
+                        front_app_running: false
+                    }
+                }
+            } else {
+                Option.None
+            }
+        }
+        .Shutdown => {
+            match s.state {
+                .Booting => Option.Some {
+                    value: DeviceLifecycleState {
+                        state: .Shutdown
+                        installed_count: s.installed_count
+                        front_app_running: false
+                    }
+                }
+                .Booted => Option.Some {
+                    value: DeviceLifecycleState {
+                        state: .Shutdown
+                        installed_count: s.installed_count
+                        front_app_running: false
+                    }
+                }
+                .Suspended => Option.Some {
+                    value: DeviceLifecycleState {
+                        state: .Shutdown
+                        installed_count: s.installed_count
+                        front_app_running: false
+                    }
+                }
+                .Crashed => Option.Some {
+                    value: DeviceLifecycleState {
+                        state: .Shutdown
+                        installed_count: s.installed_count
+                        front_app_running: false
+                    }
+                }
+                _ => Option.None
+            }
+        }
+        .Suspend => {
+            if s.state is .Booted {
+                Option.Some {
+                    value: DeviceLifecycleState {
+                        state: .Suspended
+                        installed_count: s.installed_count
+                        front_app_running: s.front_app_running
+                    }
+                }
+            } else {
+                Option.None
+            }
+        }
+        .Resume => {
+            if s.state is .Suspended {
+                Option.Some {
+                    value: DeviceLifecycleState {
+                        state: .Booted
+                        installed_count: s.installed_count
+                        front_app_running: s.front_app_running
+                    }
+                }
+            } else {
+                Option.None
+            }
+        }
+        .InstallApp => {
+            if s.state is .Booted && s.installed_count < DEVICE_MAX_APPS {
+                Option.Some {
+                    value: DeviceLifecycleState {
+                        state: .Booted
+                        installed_count: s.installed_count + 1u8
+                        front_app_running: s.front_app_running
+                    }
+                }
+            } else {
+                Option.None
+            }
+        }
+        .LaunchApp => {
+            if s.state is .Booted && s.installed_count > 0u8 && !s.front_app_running {
+                Option.Some {
+                    value: DeviceLifecycleState {
+                        state: .Booted
+                        installed_count: s.installed_count
+                        front_app_running: true
+                    }
+                }
+            } else {
+                Option.None
+            }
+        }
+        .TerminateApp => {
+            if s.state is .Booted && s.front_app_running {
+                Option.Some {
+                    value: DeviceLifecycleState {
+                        state: .Booted
+                        installed_count: s.installed_count
+                        front_app_running: false
+                    }
+                }
+            } else {
+                Option.None
+            }
+        }
+        .Crash => {
+            match s.state {
+                .Booting => Option.Some {
+                    value: DeviceLifecycleState {
+                        state: .Crashed
+                        installed_count: s.installed_count
+                        front_app_running: false
+                    }
+                }
+                .Booted => Option.Some {
+                    value: DeviceLifecycleState {
+                        state: .Crashed
+                        installed_count: s.installed_count
+                        front_app_running: false
+                    }
+                }
+                .Suspended => Option.Some {
+                    value: DeviceLifecycleState {
+                        state: .Crashed
+                        installed_count: s.installed_count
+                        front_app_running: false
+                    }
+                }
+                _ => Option.None
+            }
+        }
+        .Erase => {
+            match s.state {
+                .Shutdown => Option.Some {
+                    value: DeviceLifecycleState {
+                        state: .Erased
+                        installed_count: 0u8
+                        front_app_running: false
+                    }
+                }
+                .Crashed => Option.Some {
+                    value: DeviceLifecycleState {
+                        state: .Erased
+                        installed_count: 0u8
+                        front_app_running: false
+                    }
+                }
+                _ => Option.None
+            }
+        }
+    }
+}
+
+/// Checks all safety invariants on a device lifecycle state. Returns `Some(reason)` on breach.
+pub fn device_check_invariants(s: DeviceLifecycleState) -> Option<str> {
+    if s.front_app_running {
+        let valid_state: bool = (s.state is .Booted) || (s.state is .Suspended)
+        if !valid_state {
+            return Option.Some { value: "front-app-outside-booted-or-suspended" }
+        }
+        if s.installed_count == 0u8 {
+            return Option.Some { value: "front-app-without-installed-app" }
+        }
+    }
+    if s.state is .Erased {
+        if s.installed_count != 0u8 || s.front_app_running {
+            return Option.Some { value: "erased-dirty-state" }
+        }
+    }
+    if s.installed_count > DEVICE_MAX_APPS {
+        return Option.Some { value: "installed-count-exceeds-bound" }
+    }
+    Option.None
+}
+
+priv fn device_state_bit(st: bloodsim.types.DeviceState) -> u8 {
+    match st {
+        .Shutdown => 1u8
+        .Booting => 2u8
+        .Booted => 4u8
+        .Suspended => 8u8
+        .Crashed => 16u8
+        .Erased => 32u8
+    }
+}
+
+/// Exhaustively explores the Device Lifecycle State Machine via BFS and proves safety & clean recovery.
+pub fn verify_device_lifecycle() -> VerifyReport {
+    let seen: std.Map<DeviceLifecycleState, u64> = std.Map.new()
+    let states: Vec<DeviceLifecycleState> = []
+    let rev_edges: Vec<Vec<u64>> = []
+    let out_deg: Vec<u64> = []
+
+    let init = device_init()
+    seen.insert(init, 0u64)
+    states.push(init)
+    rev_edges.push([])
+    out_deg.push(0u64)
+
+    let acts: Vec<DeviceAction> = []
+    let props_checked: u64 = 0u64
+    let passed: bool = true
+    let failure_msg: str = ""
+    let seen_mask: u8 = 0u8
+    let edges_total: u64 = 0u64
+
+    loop (head: u64 = 0u64) {
+        if head >= states.len() { break () }
+        let s = states[head]
+        seen_mask = seen_mask | device_state_bit(s.state)
+
+        // 4 safety invariants per reachable state.
+        props_checked = props_checked + 4u64
+        if device_check_invariants(s) is .Some(reason) {
+            if passed {
+                passed = false
+                failure_msg = "safety invariant violated: ${reason}"
+            }
+        }
+
+        acts.clear()
+        device_actions(s, mut acts)
+        let valid_out: u64 = 0u64
+        for i in 0..acts.len() {
+            if device_step(s, acts[i]) is .Some(next) {
+                valid_out = valid_out + 1u64
+                edges_total = edges_total + 1u64
+                let dst_id: u64 = match seen.lookup(next) {
+                    .Some(id) => id
+                    .None => {
+                        let new_id = states.len()
+                        seen.insert(next, new_id)
+                        states.push(next)
+                        rev_edges.push([])
+                        out_deg.push(0u64)
+                        new_id
+                    }
+                }
+                rev_edges[dst_id].push(head)
+            } else {
+                if passed {
+                    passed = false
+                    failure_msg = "enabled action returned None: ${device_action_name(acts[i])}"
+                }
+            }
+        }
+        out_deg[head] = valid_out
+        props_checked = props_checked + 1u64
+        if valid_out == 0u64 {
+            if passed {
+                passed = false
+                failure_msg = "deadlock state reached with zero outgoing actions"
+            }
+        }
+        continue(head + 1u64)
+    }
+
+    // Reverse BFS from all Shutdown and Erased states to prove zero trap states.
+    let n: u64 = states.len()
+    let can_clean: Vec<bool> = []
+    let rev_q: Vec<u64> = []
+    for i in 0..n {
+        let is_clean: bool = (states[i].state is .Shutdown) || (states[i].state is .Erased)
+        can_clean.push(is_clean)
+        if is_clean {
+            rev_q.push(i)
+        }
+    }
+    loop (rhead: u64 = 0u64) {
+        if rhead >= rev_q.len() { break () }
+        let cur = rev_q[rhead]
+        let preds = rev_edges[cur]
+        for j in 0..preds.len() {
+            let p = preds[j]
+            if !can_clean[p] {
+                can_clean[p] = true
+                rev_q.push(p)
+            }
+        }
+        continue(rhead + 1u64)
+    }
+    for i in 0..n {
+        props_checked = props_checked + 1u64
+        if !can_clean[i] {
+            if passed {
+                passed = false
+                failure_msg = "trap state cannot reach Shutdown or Erased"
+            }
+        }
+    }
+
+    // Coverage check: all 6 DeviceState variants must be reachable.
+    props_checked = props_checked + 1u64
+    if seen_mask != 63u8 {
+        if passed {
+            passed = false
+            failure_msg = "incomplete DeviceState coverage mask=${seen_mask}"
+        }
+    }
+
+    let summary: str = if passed {
+        "proved front_app gating, clean Erased reset, deadlock-freedom, and Shutdown/Erased reachability across ${n} states / ${edges_total} transitions"
+    } else {
+        failure_msg
+    }
+    VerifyReport {
+        suite: "device_lifecycle"
+        states_explored: n
+        properties_checked: props_checked
+        passed: passed
+        summary: summary
+    }
+}
+
+// ============================================================================
+// 2. Mach IPC Port Queue Model
+// ============================================================================
+
+/// Bounded per-port message queue capacity.
+pub const MACH_PORT_CAP: u8 = 4u8
+/// Number of concurrent Mach ports modeled.
+pub const MACH_NUM_PORTS: u8 = 2u8
+/// Maximum distinct message IDs allocated per exhaustive run (exceeds CAP to exercise full-queue & shift).
+pub const MACH_MAX_MSG_ID: u8 = 5u8
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MachPortStatus {
+    Unused
+    Alive
+    Dead
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MachStatus {
+    Ok
+    QueueFull
+    Empty
+    DeadName
+    InvalidPort
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct MachPort {
+    pub status: MachPortStatus
+    pub len: u8
+    pub q0: u8
+    pub q1: u8
+    pub q2: u8
+    pub q3: u8
+    pub last_recv_id: u8
+    pub dead_name_notified: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct MachIpcState {
+    pub p0: MachPort
+    pub p1: MachPort
+    pub next_msg_id: u8
+    pub overflow_violation: bool
+    pub fifo_violation: bool
+    pub dead_send_violation: bool
+    pub phantom_read_violation: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MachAction {
+    CreatePort { port: u8 }
+    SendMsg { port: u8 }
+    RecvMsg { port: u8 }
+    DestroyPort { port: u8 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct MachStepOutcome {
+    pub next: MachIpcState
+    pub status: MachStatus
+    pub delivered_id: u8
+}
+
+pub fn mach_action_name(a: MachAction) -> str {
+    match a {
+        .CreatePort { port } => "CreatePort(${port})"
+        .SendMsg { port } => "SendMsg(${port})"
+        .RecvMsg { port } => "RecvMsg(${port})"
+        .DestroyPort { port } => "DestroyPort(${port})"
+    }
+}
+
+pub fn mach_empty_port() -> MachPort {
+    MachPort {
+        status: .Unused
+        len: 0u8
+        q0: 0u8
+        q1: 0u8
+        q2: 0u8
+        q3: 0u8
+        last_recv_id: 0u8
+        dead_name_notified: false
+    }
+}
+
+pub fn mach_init() -> MachIpcState {
+    MachIpcState {
+        p0: mach_empty_port()
+        p1: mach_empty_port()
+        next_msg_id: 1u8
+        overflow_violation: false
+        fifo_violation: false
+        dead_send_violation: false
+        phantom_read_violation: false
+    }
+}
+
+pub fn mach_get_port(s: MachIpcState, port: u8) -> MachPort {
+    if port == 0u8 { s.p0 } else { s.p1 }
+}
+
+pub fn mach_set_port(s: MachIpcState, port: u8, p: MachPort) -> MachIpcState {
+    if port == 0u8 {
+        MachIpcState {
+            p0: p
+            p1: s.p1
+            next_msg_id: s.next_msg_id
+            overflow_violation: s.overflow_violation
+            fifo_violation: s.fifo_violation
+            dead_send_violation: s.dead_send_violation
+            phantom_read_violation: s.phantom_read_violation
+        }
+    } else {
+        MachIpcState {
+            p0: s.p0
+            p1: p
+            next_msg_id: s.next_msg_id
+            overflow_violation: s.overflow_violation
+            fifo_violation: s.fifo_violation
+            dead_send_violation: s.dead_send_violation
+            phantom_read_violation: s.phantom_read_violation
+        }
+    }
+}
+
+pub fn mach_slot(p: MachPort, idx: u8) -> u8 {
+    if idx == 0u8 { p.q0 }
+    else if idx == 1u8 { p.q1 }
+    else if idx == 2u8 { p.q2 }
+    else { p.q3 }
+}
+
+priv fn mach_port_enqueue(p: MachPort, msg_id: u8) -> MachPort {
+    let q0 = if p.len == 0u8 { msg_id } else { p.q0 }
+    let q1 = if p.len == 1u8 { msg_id } else { p.q1 }
+    let q2 = if p.len == 2u8 { msg_id } else { p.q2 }
+    let q3 = if p.len == 3u8 { msg_id } else { p.q3 }
+    MachPort {
+        status: p.status
+        len: p.len + 1u8
+        q0: q0
+        q1: q1
+        q2: q2
+        q3: q3
+        last_recv_id: p.last_recv_id
+        dead_name_notified: p.dead_name_notified
+    }
+}
+
+priv fn mach_port_dequeue(p: MachPort) -> (MachPort, u8) {
+    let head = p.q0
+    let np = MachPort {
+        status: p.status
+        len: p.len - 1u8
+        q0: p.q1
+        q1: p.q2
+        q2: p.q3
+        q3: 0u8
+        last_recv_id: head
+        dead_name_notified: p.dead_name_notified
+    }
+    (np, head)
+}
+
+pub fn mach_actions(s: MachIpcState, mut out: Vec<MachAction>) {
+    for p: u8 in 0..MACH_NUM_PORTS {
+        let port = mach_get_port(s, p)
+        match port.status {
+            .Unused => {
+                out.push(.CreatePort { port: p })
+            }
+            .Alive => {
+                // Offer SendMsg whenever we still have message IDs OR when full (to exercise capacity rejection).
+                if s.next_msg_id <= MACH_MAX_MSG_ID || port.len >= MACH_PORT_CAP {
+                    out.push(.SendMsg { port: p })
+                }
+                // Always offer RecvMsg on Alive ports (both non-empty FIFO and empty zero-phantom-read).
+                out.push(.RecvMsg { port: p })
+                out.push(.DestroyPort { port: p })
+            }
+            .Dead => {
+                // Always offer SendMsg (dead-name rejection) and RecvMsg (zero phantom read) on Dead ports.
+                out.push(.SendMsg { port: p })
+                out.push(.RecvMsg { port: p })
+            }
+        }
+    }
+}
+
+pub fn mach_step_outcome(s: MachIpcState, a: MachAction) -> Option<MachStepOutcome> {
+    match a {
+        .CreatePort { port } => {
+            if port >= MACH_NUM_PORTS { return Option.None }
+            let cur = mach_get_port(s, port)
+            if !(cur.status is .Unused) { return Option.None }
+            let alive = MachPort {
+                status: .Alive
+                len: 0u8
+                q0: 0u8
+                q1: 0u8
+                q2: 0u8
+                q3: 0u8
+                last_recv_id: 0u8
+                dead_name_notified: false
+            }
+            Option.Some {
+                value: MachStepOutcome {
+                    next: mach_set_port(s, port, alive)
+                    status: .Ok
+                    delivered_id: 0u8
+                }
+            }
+        }
+        .SendMsg { port } => {
+            if port >= MACH_NUM_PORTS { return Option.None }
+            let cur = mach_get_port(s, port)
+            match cur.status {
+                .Unused => Option.None
+                .Dead => {
+                    let noted = MachPort {
+                        status: .Dead
+                        len: 0u8
+                        q0: 0u8
+                        q1: 0u8
+                        q2: 0u8
+                        q3: 0u8
+                        last_recv_id: cur.last_recv_id
+                        dead_name_notified: true
+                    }
+                    Option.Some {
+                        value: MachStepOutcome {
+                            next: mach_set_port(s, port, noted)
+                            status: .DeadName
+                            delivered_id: 0u8
+                        }
+                    }
+                }
+                .Alive => {
+                    if cur.len >= MACH_PORT_CAP {
+                        Option.Some {
+                            value: MachStepOutcome {
+                                next: s
+                                status: .QueueFull
+                                delivered_id: 0u8
+                            }
+                        }
+                    } else if s.next_msg_id > MACH_MAX_MSG_ID {
+                        Option.None
+                    } else {
+                        let enq = mach_port_enqueue(cur, s.next_msg_id)
+                        let next_base = mach_set_port(s, port, enq)
+                        let next_state = MachIpcState {
+                            p0: next_base.p0
+                            p1: next_base.p1
+                            next_msg_id: s.next_msg_id + 1u8
+                            overflow_violation: next_base.overflow_violation
+                            fifo_violation: next_base.fifo_violation
+                            dead_send_violation: next_base.dead_send_violation
+                            phantom_read_violation: next_base.phantom_read_violation
+                        }
+                        Option.Some {
+                            value: MachStepOutcome {
+                                next: next_state
+                                status: .Ok
+                                delivered_id: 0u8
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .RecvMsg { port } => {
+            if port >= MACH_NUM_PORTS { return Option.None }
+            let cur = mach_get_port(s, port)
+            match cur.status {
+                .Unused => Option.None
+                .Dead => Option.Some {
+                    value: MachStepOutcome {
+                        next: s
+                        status: .DeadName
+                        delivered_id: 0u8
+                    }
+                }
+                .Alive => {
+                    if cur.len == 0u8 {
+                        Option.Some {
+                            value: MachStepOutcome {
+                                next: s
+                                status: .Empty
+                                delivered_id: 0u8
+                            }
+                        }
+                    } else {
+                        let (deq, msg_id) = mach_port_dequeue(cur)
+                        let bad_fifo: bool = msg_id == 0u8 || msg_id <= cur.last_recv_id
+                        let next_base = mach_set_port(s, port, deq)
+                        let next_state = MachIpcState {
+                            p0: next_base.p0
+                            p1: next_base.p1
+                            next_msg_id: next_base.next_msg_id
+                            overflow_violation: next_base.overflow_violation
+                            fifo_violation: next_base.fifo_violation || bad_fifo
+                            dead_send_violation: next_base.dead_send_violation
+                            phantom_read_violation: next_base.phantom_read_violation
+                        }
+                        Option.Some {
+                            value: MachStepOutcome {
+                                next: next_state
+                                status: .Ok
+                                delivered_id: msg_id
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .DestroyPort { port } => {
+            if port >= MACH_NUM_PORTS { return Option.None }
+            let cur = mach_get_port(s, port)
+            if !(cur.status is .Alive) { return Option.None }
+            let dead = MachPort {
+                status: .Dead
+                len: 0u8
+                q0: 0u8
+                q1: 0u8
+                q2: 0u8
+                q3: 0u8
+                last_recv_id: cur.last_recv_id
+                dead_name_notified: false
+            }
+            Option.Some {
+                value: MachStepOutcome {
+                    next: mach_set_port(s, port, dead)
+                    status: .Ok
+                    delivered_id: 0u8
+                }
+            }
+        }
+    }
+}
+
+pub fn mach_step(s: MachIpcState, a: MachAction) -> Option<MachIpcState> {
+    match mach_step_outcome(s, a) {
+        .Some(out) => Option.Some { value: out.next }
+        .None => Option.None
+    }
+}
+
+priv fn mach_check_port(p: MachPort, next_msg_id: u8) -> Option<str> {
+    if p.len > MACH_PORT_CAP {
+        return Option.Some { value: "queue-exceeds-capacity" }
+    }
+    if !(p.status is .Alive) {
+        if p.len != 0u8 || p.q0 != 0u8 || p.q1 != 0u8 || p.q2 != 0u8 || p.q3 != 0u8 {
+            return Option.Some { value: "non-alive-port-holds-messages" }
+        }
+    }
+    if !(p.status is .Dead) && p.dead_name_notified {
+        return Option.Some { value: "dead-name-notified-on-live-port" }
+    }
+    // Check active slots are strictly increasing and > last_recv_id and < next_msg_id.
+    let prev: u8 = p.last_recv_id
+    for i: u8 in 0..MACH_PORT_CAP {
+        let v = mach_slot(p, i)
+        if i < p.len {
+            if v == 0u8 || v <= prev || v >= next_msg_id {
+                return Option.Some { value: "fifo-ordering-violated" }
+            }
+            prev = v
+        } else {
+            if v != 0u8 {
+                return Option.Some { value: "trailing-phantom-slot" }
+            }
+        }
+    }
+    Option.None
+}
+
+/// Checks all safety invariants on a Mach IPC state. Returns `Some(reason)` on breach.
+pub fn mach_check_invariants(s: MachIpcState) -> Option<str> {
+    if s.overflow_violation {
+        return Option.Some { value: "queue-overflow-flag" }
+    }
+    if s.fifo_violation {
+        return Option.Some { value: "fifo-violation-flag" }
+    }
+    if s.dead_send_violation {
+        return Option.Some { value: "dead-send-accepted" }
+    }
+    if s.phantom_read_violation {
+        return Option.Some { value: "phantom-read-detected" }
+    }
+    if mach_check_port(s.p0, s.next_msg_id) is .Some(err) {
+        return Option.Some { value: err }
+    }
+    if mach_check_port(s.p1, s.next_msg_id) is .Some(err) {
+        return Option.Some { value: err }
+    }
+    // Cross-port uniqueness: no message ID may appear in both queues.
+    for i: u8 in 0..s.p0.len {
+        let a = mach_slot(s.p0, i)
+        for j: u8 in 0..s.p1.len {
+            if a == mach_slot(s.p1, j) {
+                return Option.Some { value: "duplicate-msg-across-ports" }
+            }
+        }
+    }
+    Option.None
+}
+
+/// Exhaustively explores the Mach IPC Port Queue Model via BFS and proves capacity, FIFO, and dead-port safety.
+pub fn verify_mach_ipc() -> VerifyReport {
+    let seen: std.Map<MachIpcState, u64> = std.Map.new()
+    let states: Vec<MachIpcState> = []
+    let init = mach_init()
+    seen.insert(init, 0u64)
+    states.push(init)
+
+    let acts: Vec<MachAction> = []
+    let props_checked: u64 = 0u64
+    let passed: bool = true
+    let failure_msg: str = ""
+    let edges_total: u64 = 0u64
+    let full_rejects: u64 = 0u64
+    let dead_name_hits: u64 = 0u64
+    let fifo_recvs: u64 = 0u64
+    let empty_or_dead_recvs: u64 = 0u64
+
+    loop (head: u64 = 0u64) {
+        if head >= states.len() { break () }
+        let s = states[head]
+
+        // 5 structural safety properties per state (cap, FIFO, hygiene, dead-port, cross-port uniqueness).
+        props_checked = props_checked + 5u64
+        if mach_check_invariants(s) is .Some(reason) {
+            if passed {
+                passed = false
+                failure_msg = "Mach IPC state invariant violated: ${reason}"
+            }
+        }
+
+        acts.clear()
+        mach_actions(s, mut acts)
+        for i in 0..acts.len() {
+            let act = acts[i]
+            if mach_step_outcome(s, act) is .Some(out) {
+                edges_total = edges_total + 1u64
+                props_checked = props_checked + 1u64
+
+                // Transition-level audit for capacity, FIFO head, dead-name, and zero phantom reads.
+                match act {
+                    .SendMsg { port } => {
+                        let before = mach_get_port(s, port)
+                        let after = mach_get_port(out.next, port)
+                        if before.status is .Dead {
+                            dead_name_hits = dead_name_hits + 1u64
+                            if !(out.status is .DeadName) || after.len != 0u8 || !after.dead_name_notified || out.next.next_msg_id != s.next_msg_id {
+                                if passed {
+                                    passed = false
+                                    failure_msg = "dead port send did not reject with DeadName"
+                                }
+                            }
+                        } else if before.status is .Alive && before.len >= MACH_PORT_CAP {
+                            full_rejects = full_rejects + 1u64
+                            if !(out.status is .QueueFull) || after.len != MACH_PORT_CAP || out.next.next_msg_id != s.next_msg_id {
+                                if passed {
+                                    passed = false
+                                    failure_msg = "full port accepted message beyond capacity"
+                                }
+                            }
+                        }
+                    }
+                    .RecvMsg { port } => {
+                        let before = mach_get_port(s, port)
+                        if (before.status is .Dead) || before.len == 0u8 {
+                            empty_or_dead_recvs = empty_or_dead_recvs + 1u64
+                            if (out.status is .Ok) || out.delivered_id != 0u8 {
+                                if passed {
+                                    passed = false
+                                    failure_msg = "phantom read on empty or dead port"
+                                }
+                            }
+                        } else {
+                            fifo_recvs = fifo_recvs + 1u64
+                            if !(out.status is .Ok) || out.delivered_id != before.q0 {
+                                if passed {
+                                    passed = false
+                                    failure_msg = "RecvMsg broke FIFO head order"
+                                }
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+
+                if !seen.contains(out.next) {
+                    let new_id = states.len()
+                    seen.insert(out.next, new_id)
+                    states.push(out.next)
+                }
+            }
+        }
+        continue(head + 1u64)
+    }
+
+    // Ensure all critical edge cases were exercised during exhaustive search.
+    props_checked = props_checked + 4u64
+    if full_rejects == 0u64 || dead_name_hits == 0u64 || fifo_recvs == 0u64 || empty_or_dead_recvs == 0u64 {
+        if passed {
+            passed = false
+            failure_msg = "incomplete Mach IPC scenario coverage"
+        }
+    }
+
+    let n = states.len()
+    let summary: str = if passed {
+        "proved cap<=4 (${full_rejects} full-rejects), strict FIFO (${fifo_recvs} recvs), dead-name rejection (${dead_name_hits} hits), zero phantom reads (${empty_or_dead_recvs} empty/dead recvs) across ${n} states / ${edges_total} transitions"
+    } else {
+        failure_msg
+    }
+    VerifyReport {
+        suite: "mach_ipc"
+        states_explored: n
+        properties_checked: props_checked
+        passed: passed
+        summary: summary
+    }
+}
+
+// ============================================================================
+// 3. Guest Virtual Memory W^X & Bounds Model
+// ============================================================================
+
+/// Total virtual pages in the bounded guest VM address space (pages 0..5).
+pub const VM_NUM_PAGES: u8 = 6u8
+/// First heap page index (page 0 is guest code/.text).
+pub const VM_HEAP_START: u8 = 1u8
+/// Unmapped stack guard page separating heap (pages 1..2) from stack (pages 4..5).
+pub const VM_GUARD_PAGE: u8 = 3u8
+/// Initial top stack page (stack grows downward from 5 -> 4, blocked by guard page 3).
+pub const VM_STACK_BASE: u8 = 5u8
+
+pub const PERM_NONE: u8 = 0u8
+pub const PERM_R: u8 = 1u8
+pub const PERM_W: u8 = 2u8
+pub const PERM_X: u8 = 4u8
+pub const PERM_RW: u8 = 3u8
+pub const PERM_RX: u8 = 5u8
+pub const PERM_RWX: u8 = 7u8
+
+@derive(Copy, Eq, Hash, Show)
+pub enum VmFault {
+    None
+    ProtectionFault
+    BoundsFault
+    WxViolation
+    GuardPageFault
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct VmMemState {
+    pub p0: u8
+    pub p1: u8
+    pub p2: u8
+    pub p3: u8
+    pub p4: u8
+    pub p5: u8
+    pub heap_ptr: u8
+    pub stack_ptr: u8
+    pub wx_bug: bool
+    pub oob_bug: bool
+    pub guard_bug: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum VmMemAction {
+    HeapAlloc
+    HeapFree
+    StackPush
+    StackPop
+    Mprotect { page: u8, perm: u8 }
+    MemRead { page: u8 }
+    MemWrite { page: u8 }
+    MemExec { page: u8 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct VmStepOutcome {
+    pub next: VmMemState
+    pub fault: VmFault
+    pub allowed: bool
+}
+
+pub fn vm_action_name(a: VmMemAction) -> str {
+    match a {
+        .HeapAlloc => "HeapAlloc"
+        .HeapFree => "HeapFree"
+        .StackPush => "StackPush"
+        .StackPop => "StackPop"
+        .Mprotect { page, perm } => "Mprotect(p=${page},perm=${perm})"
+        .MemRead { page } => "MemRead(p=${page})"
+        .MemWrite { page } => "MemWrite(p=${page})"
+        .MemExec { page } => "MemExec(p=${page})"
+    }
+}
+
+pub fn vm_init() -> VmMemState {
+    VmMemState {
+        p0: PERM_RX
+        p1: PERM_NONE
+        p2: PERM_NONE
+        p3: PERM_NONE
+        p4: PERM_NONE
+        p5: PERM_RW
+        heap_ptr: VM_HEAP_START
+        stack_ptr: VM_STACK_BASE
+        wx_bug: false
+        oob_bug: false
+        guard_bug: false
+    }
+}
+
+pub fn vm_get_perm(s: VmMemState, page: u8) -> u8 {
+    if page == 0u8 { s.p0 }
+    else if page == 1u8 { s.p1 }
+    else if page == 2u8 { s.p2 }
+    else if page == 3u8 { s.p3 }
+    else if page == 4u8 { s.p4 }
+    else if page == 5u8 { s.p5 }
+    else { PERM_NONE }
+}
+
+pub fn vm_set_perm(s: VmMemState, page: u8, perm: u8) -> VmMemState {
+    VmMemState {
+        p0: if page == 0u8 { perm } else { s.p0 }
+        p1: if page == 1u8 { perm } else { s.p1 }
+        p2: if page == 2u8 { perm } else { s.p2 }
+        p3: if page == 3u8 { perm } else { s.p3 }
+        p4: if page == 4u8 { perm } else { s.p4 }
+        p5: if page == 5u8 { perm } else { s.p5 }
+        heap_ptr: s.heap_ptr
+        stack_ptr: s.stack_ptr
+        wx_bug: s.wx_bug
+        oob_bug: s.oob_bug
+        guard_bug: s.guard_bug
+    }
+}
+
+pub fn vm_is_mapped(s: VmMemState, page: u8) -> bool {
+    if page >= VM_NUM_PAGES { return false }
+    if page == 0u8 { return true }
+    if page >= VM_HEAP_START && page < s.heap_ptr { return true }
+    if page >= s.stack_ptr && page < VM_NUM_PAGES { return true }
+    false
+}
+
+pub fn vm_is_wx(perm: u8) -> bool {
+    (perm & PERM_W) != 0u8 && (perm & PERM_X) != 0u8
+}
+
+pub fn vm_actions(s: VmMemState, mut out: Vec<VmMemAction>) {
+    // Always offer HeapAlloc & StackPush so guard-page collision attempts are exhaustively audited.
+    out.push(.HeapAlloc)
+    if s.heap_ptr > VM_HEAP_START {
+        out.push(.HeapFree)
+    }
+    out.push(.StackPush)
+    if s.stack_ptr < VM_STACK_BASE {
+        out.push(.StackPop)
+    }
+    // Offer Mprotect across all valid pages plus guard page and OOB page 6, including adversarial RWX.
+    for p: u8 in 0..(VM_NUM_PAGES + 1u8) {
+        out.push(.Mprotect { page: p, perm: PERM_R })
+        out.push(.Mprotect { page: p, perm: PERM_RW })
+        out.push(.Mprotect { page: p, perm: PERM_RX })
+        out.push(.Mprotect { page: p, perm: PERM_RWX })
+    }
+    // Offer Read, Write, Exec across all pages including guard page (3) and OOB page (6).
+    for p: u8 in 0..(VM_NUM_PAGES + 1u8) {
+        out.push(.MemRead { page: p })
+        out.push(.MemWrite { page: p })
+        out.push(.MemExec { page: p })
+    }
+}
+
+pub fn vm_step_outcome(s: VmMemState, a: VmMemAction) -> Option<VmStepOutcome> {
+    match a {
+        .HeapAlloc => {
+            if s.heap_ptr >= VM_GUARD_PAGE {
+                Option.Some {
+                    value: VmStepOutcome { next: s, fault: .GuardPageFault, allowed: false }
+                }
+            } else {
+                let mapped = vm_set_perm(s, s.heap_ptr, PERM_RW)
+                let next = VmMemState {
+                    p0: mapped.p0
+                    p1: mapped.p1
+                    p2: mapped.p2
+                    p3: mapped.p3
+                    p4: mapped.p4
+                    p5: mapped.p5
+                    heap_ptr: s.heap_ptr + 1u8
+                    stack_ptr: s.stack_ptr
+                    wx_bug: s.wx_bug
+                    oob_bug: s.oob_bug
+                    guard_bug: s.guard_bug
+                }
+                Option.Some {
+                    value: VmStepOutcome { next: next, fault: .None, allowed: true }
+                }
+            }
+        }
+        .HeapFree => {
+            if s.heap_ptr <= VM_HEAP_START {
+                Option.None
+            } else {
+                let target = s.heap_ptr - 1u8
+                let unmapped = vm_set_perm(s, target, PERM_NONE)
+                let next = VmMemState {
+                    p0: unmapped.p0
+                    p1: unmapped.p1
+                    p2: unmapped.p2
+                    p3: unmapped.p3
+                    p4: unmapped.p4
+                    p5: unmapped.p5
+                    heap_ptr: target
+                    stack_ptr: s.stack_ptr
+                    wx_bug: s.wx_bug
+                    oob_bug: s.oob_bug
+                    guard_bug: s.guard_bug
+                }
+                Option.Some {
+                    value: VmStepOutcome { next: next, fault: .None, allowed: true }
+                }
+            }
+        }
+        .StackPush => {
+            if s.stack_ptr <= VM_GUARD_PAGE + 1u8 {
+                Option.Some {
+                    value: VmStepOutcome { next: s, fault: .GuardPageFault, allowed: false }
+                }
+            } else {
+                let target = s.stack_ptr - 1u8
+                let mapped = vm_set_perm(s, target, PERM_RW)
+                let next = VmMemState {
+                    p0: mapped.p0
+                    p1: mapped.p1
+                    p2: mapped.p2
+                    p3: mapped.p3
+                    p4: mapped.p4
+                    p5: mapped.p5
+                    heap_ptr: s.heap_ptr
+                    stack_ptr: target
+                    wx_bug: s.wx_bug
+                    oob_bug: s.oob_bug
+                    guard_bug: s.guard_bug
+                }
+                Option.Some {
+                    value: VmStepOutcome { next: next, fault: .None, allowed: true }
+                }
+            }
+        }
+        .StackPop => {
+            if s.stack_ptr >= VM_STACK_BASE {
+                Option.None
+            } else {
+                let unmapped = vm_set_perm(s, s.stack_ptr, PERM_NONE)
+                let next = VmMemState {
+                    p0: unmapped.p0
+                    p1: unmapped.p1
+                    p2: unmapped.p2
+                    p3: unmapped.p3
+                    p4: unmapped.p4
+                    p5: unmapped.p5
+                    heap_ptr: s.heap_ptr
+                    stack_ptr: s.stack_ptr + 1u8
+                    wx_bug: s.wx_bug
+                    oob_bug: s.oob_bug
+                    guard_bug: s.guard_bug
+                }
+                Option.Some {
+                    value: VmStepOutcome { next: next, fault: .None, allowed: true }
+                }
+            }
+        }
+        .Mprotect { page, perm } => {
+            if page >= VM_NUM_PAGES {
+                Option.Some { value: VmStepOutcome { next: s, fault: .BoundsFault, allowed: false } }
+            } else if page == VM_GUARD_PAGE {
+                Option.Some { value: VmStepOutcome { next: s, fault: .GuardPageFault, allowed: false } }
+            } else if vm_is_wx(perm) {
+                Option.Some { value: VmStepOutcome { next: s, fault: .WxViolation, allowed: false } }
+            } else if !vm_is_mapped(s, page) {
+                Option.Some { value: VmStepOutcome { next: s, fault: .ProtectionFault, allowed: false } }
+            } else {
+                let next = vm_set_perm(s, page, perm)
+                Option.Some { value: VmStepOutcome { next: next, fault: .None, allowed: true } }
+            }
+        }
+        .MemRead { page } => {
+            if page >= VM_NUM_PAGES {
+                Option.Some { value: VmStepOutcome { next: s, fault: .BoundsFault, allowed: false } }
+            } else if page == VM_GUARD_PAGE {
+                Option.Some { value: VmStepOutcome { next: s, fault: .GuardPageFault, allowed: false } }
+            } else if (vm_get_perm(s, page) & PERM_R) == 0u8 {
+                Option.Some { value: VmStepOutcome { next: s, fault: .ProtectionFault, allowed: false } }
+            } else {
+                Option.Some { value: VmStepOutcome { next: s, fault: .None, allowed: true } }
+            }
+        }
+        .MemWrite { page } => {
+            if page >= VM_NUM_PAGES {
+                Option.Some { value: VmStepOutcome { next: s, fault: .BoundsFault, allowed: false } }
+            } else if page == VM_GUARD_PAGE {
+                Option.Some { value: VmStepOutcome { next: s, fault: .GuardPageFault, allowed: false } }
+            } else if (vm_get_perm(s, page) & PERM_W) == 0u8 {
+                Option.Some { value: VmStepOutcome { next: s, fault: .ProtectionFault, allowed: false } }
+            } else {
+                Option.Some { value: VmStepOutcome { next: s, fault: .None, allowed: true } }
+            }
+        }
+        .MemExec { page } => {
+            if page >= VM_NUM_PAGES {
+                Option.Some { value: VmStepOutcome { next: s, fault: .BoundsFault, allowed: false } }
+            } else if page == VM_GUARD_PAGE {
+                Option.Some { value: VmStepOutcome { next: s, fault: .GuardPageFault, allowed: false } }
+            } else if (vm_get_perm(s, page) & PERM_X) == 0u8 || (vm_get_perm(s, page) & PERM_W) != 0u8 {
+                Option.Some { value: VmStepOutcome { next: s, fault: .ProtectionFault, allowed: false } }
+            } else {
+                Option.Some { value: VmStepOutcome { next: s, fault: .None, allowed: true } }
+            }
+        }
+    }
+}
+
+pub fn vm_step(s: VmMemState, a: VmMemAction) -> Option<VmMemState> {
+    match vm_step_outcome(s, a) {
+        .Some(out) => Option.Some { value: out.next }
+        .None => Option.None
+    }
+}
+
+/// Checks all W^X, guard page, and bounds invariants on a guest VM state.
+pub fn vm_check_invariants(s: VmMemState) -> Option<str> {
+    if s.wx_bug {
+        return Option.Some { value: "wx-violation-flag" }
+    }
+    if s.oob_bug {
+        return Option.Some { value: "oob-access-flag" }
+    }
+    if s.guard_bug {
+        return Option.Some { value: "guard-page-breach-flag" }
+    }
+    if s.heap_ptr < VM_HEAP_START || s.heap_ptr > VM_GUARD_PAGE {
+        return Option.Some { value: "heap-ptr-crossed-guard" }
+    }
+    if s.stack_ptr <= VM_GUARD_PAGE || s.stack_ptr > VM_STACK_BASE {
+        return Option.Some { value: "stack-ptr-crossed-guard" }
+    }
+    if s.heap_ptr >= s.stack_ptr {
+        return Option.Some { value: "stack-heap-collision" }
+    }
+    if vm_get_perm(s, VM_GUARD_PAGE) != PERM_NONE {
+        return Option.Some { value: "guard-page-mapped" }
+    }
+    for p: u8 in 0..VM_NUM_PAGES {
+        let perm = vm_get_perm(s, p)
+        if vm_is_wx(perm) {
+            return Option.Some { value: "wx-page-writable-and-executable" }
+        }
+        if !vm_is_mapped(s, p) && perm != PERM_NONE {
+            return Option.Some { value: "unmapped-page-nonzero-perm" }
+        }
+    }
+    Option.None
+}
+
+/// Exhaustively explores the Guest VM Memory W^X & Bounds model via BFS.
+pub fn verify_guest_vm_memory() -> VerifyReport {
+    let seen: std.Map<VmMemState, u64> = std.Map.new()
+    let states: Vec<VmMemState> = []
+    let init = vm_init()
+    seen.insert(init, 0u64)
+    states.push(init)
+
+    let acts: Vec<VmMemAction> = []
+    let props_checked: u64 = 0u64
+    let passed: bool = true
+    let failure_msg: str = ""
+    let edges_total: u64 = 0u64
+    let wx_rejects: u64 = 0u64
+    let oob_rejects: u64 = 0u64
+    let guard_rejects: u64 = 0u64
+
+    loop (head: u64 = 0u64) {
+        if head >= states.len() { break () }
+        let s = states[head]
+
+        // 5 safety properties per state (W^X, guard unmapped, heap/stack disjoint, unmapped zero perm, no bug flags).
+        props_checked = props_checked + 5u64
+        if vm_check_invariants(s) is .Some(reason) {
+            if passed {
+                passed = false
+                failure_msg = "Guest VM invariant violated: ${reason}"
+            }
+        }
+
+        acts.clear()
+        vm_actions(s, mut acts)
+        for i in 0..acts.len() {
+            let act = acts[i]
+            if vm_step_outcome(s, act) is .Some(out) {
+                edges_total = edges_total + 1u64
+                props_checked = props_checked + 1u64
+
+                match act {
+                    .Mprotect { page, perm } => {
+                        if page >= VM_NUM_PAGES {
+                            oob_rejects = oob_rejects + 1u64
+                            if out.allowed && passed {
+                                passed = false
+                                failure_msg = "OOB Mprotect succeeded"
+                            }
+                        } else if page == VM_GUARD_PAGE {
+                            guard_rejects = guard_rejects + 1u64
+                            if out.allowed && passed {
+                                passed = false
+                                failure_msg = "guard page Mprotect succeeded"
+                            }
+                        } else if vm_is_wx(perm) {
+                            wx_rejects = wx_rejects + 1u64
+                            if out.allowed && passed {
+                                passed = false
+                                failure_msg = "W^X RWX Mprotect succeeded"
+                            }
+                        }
+                    }
+                    .MemRead { page } => {
+                        if page >= VM_NUM_PAGES {
+                            oob_rejects = oob_rejects + 1u64
+                            if out.allowed && passed {
+                                passed = false
+                                failure_msg = "OOB MemRead succeeded"
+                            }
+                        } else if page == VM_GUARD_PAGE {
+                            guard_rejects = guard_rejects + 1u64
+                            if out.allowed && passed {
+                                passed = false
+                                failure_msg = "guard page MemRead succeeded"
+                            }
+                        } else if (vm_get_perm(s, page) & PERM_R) == 0u8 && out.allowed && passed {
+                            passed = false
+                            failure_msg = "unreadable page MemRead succeeded"
+                        }
+                    }
+                    .MemWrite { page } => {
+                        if page >= VM_NUM_PAGES {
+                            oob_rejects = oob_rejects + 1u64
+                            if out.allowed && passed {
+                                passed = false
+                                failure_msg = "OOB MemWrite succeeded"
+                            }
+                        } else if page == VM_GUARD_PAGE {
+                            guard_rejects = guard_rejects + 1u64
+                            if out.allowed && passed {
+                                passed = false
+                                failure_msg = "guard page MemWrite succeeded"
+                            }
+                        } else if (vm_get_perm(s, page) & PERM_W) == 0u8 && out.allowed && passed {
+                            passed = false
+                            failure_msg = "non-writable page MemWrite succeeded"
+                        }
+                    }
+                    .MemExec { page } => {
+                        if page >= VM_NUM_PAGES {
+                            oob_rejects = oob_rejects + 1u64
+                            if out.allowed && passed {
+                                passed = false
+                                failure_msg = "OOB MemExec succeeded"
+                            }
+                        } else if page == VM_GUARD_PAGE {
+                            guard_rejects = guard_rejects + 1u64
+                            if out.allowed && passed {
+                                passed = false
+                                failure_msg = "guard page MemExec succeeded"
+                            }
+                        } else if (vm_get_perm(s, page) & PERM_X) == 0u8 && out.allowed && passed {
+                            passed = false
+                            failure_msg = "non-executable page MemExec succeeded"
+                        }
+                    }
+                    .HeapAlloc => {
+                        if s.heap_ptr >= VM_GUARD_PAGE {
+                            guard_rejects = guard_rejects + 1u64
+                            if out.allowed && passed {
+                                passed = false
+                                failure_msg = "HeapAlloc crossed guard page"
+                            }
+                        }
+                    }
+                    .StackPush => {
+                        if s.stack_ptr <= VM_GUARD_PAGE + 1u8 {
+                            guard_rejects = guard_rejects + 1u64
+                            if out.allowed && passed {
+                                passed = false
+                                failure_msg = "StackPush crossed guard page"
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+
+                if !seen.contains(out.next) {
+                    let new_id = states.len()
+                    seen.insert(out.next, new_id)
+                    states.push(out.next)
+                }
+            }
+        }
+        continue(head + 1u64)
+    }
+
+    props_checked = props_checked + 3u64
+    if wx_rejects == 0u64 || oob_rejects == 0u64 || guard_rejects == 0u64 {
+        if passed {
+            passed = false
+            failure_msg = "incomplete VM security fault coverage"
+        }
+    }
+
+    let n = states.len()
+    let summary: str = if passed {
+        "proved W^X (${wx_rejects} RWX rejects), bounds safety (${oob_rejects} OOB rejects), and guard-page stack/heap isolation (${guard_rejects} guard faults) across ${n} states / ${edges_total} transitions"
+    } else {
+        failure_msg
+    }
+    VerifyReport {
+        suite: "guest_vm_memory"
+        states_explored: n
+        properties_checked: props_checked
+        passed: passed
+        summary: summary
+    }
+}
+
+/// Runs all pure-Blood runtime formal proofs and returns their structured reports.
+pub fn run_all_runtime_proofs() -> Vec<VerifyReport> {
+    let reports: Vec<VerifyReport> = []
+    reports.push(verify_device_lifecycle())
+    reports.push(verify_mach_ipc())
+    reports.push(verify_guest_vm_memory())
+    reports
+}

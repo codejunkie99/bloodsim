@@ -1,0 +1,886 @@
+namespace bloodsim.verify
+
+// ============================================================================
+// 1. Official pkg/verify Model: Device Lifecycle State Machine
+// ============================================================================
+
+@derive(Copy)
+priv struct DeviceLifecycleModel {}
+
+impl verify.Named<DeviceAction> for DeviceLifecycleModel {
+    fn action_name(_m: Self, a: DeviceAction) -> str {
+        device_action_name(a)
+    }
+}
+
+impl verify.Model<DeviceLifecycleState, DeviceAction> for DeviceLifecycleModel {
+    fn init(_m: Self, mut out: Vec<DeviceLifecycleState>) {
+        out.push(device_init())
+    }
+    fn actions(_m: Self, s: DeviceLifecycleState, mut out: Vec<DeviceAction>) {
+        device_actions(s, mut out)
+    }
+    fn step(_m: Self, s: DeviceLifecycleState, a: DeviceAction) -> Option<DeviceLifecycleState> {
+        device_step(s, a)
+    }
+    fn check(_m: Self, s: DeviceLifecycleState, mut broken: Vec<verify.FailureId>) {
+        if device_check_invariants(s) is .Some(reason) {
+            broken.push(verify.FailureId.invariant("device_lifecycle", verify.FailureKind.Custom(reason)))
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum DevicePred {
+    Active
+    CleanRest
+}
+
+@derive(Copy, Eq, Hash)
+priv enum DeviceLaw {
+    Shutdown
+}
+
+impl verify.Temporal<DeviceLifecycleState, DeviceAction, DevicePred, DeviceLaw> for DeviceLifecycleModel {
+    fn holds(_m: Self, p: DevicePred, s: DeviceLifecycleState) -> bool {
+        match p {
+            .Active => !(s.state is .Shutdown) && !(s.state is .Erased)
+            .CleanRest => (s.state is .Shutdown) || (s.state is .Erased)
+        }
+    }
+    fn law(_m: Self, a: DeviceAction) -> Option<DeviceLaw> {
+        match a {
+            .Shutdown => Option.Some { value: .Shutdown }
+            _ => Option.None
+        }
+    }
+    fn law_bit(_m: Self, _law: DeviceLaw) -> u8 {
+        0u8
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<DevicePred>>, mut fair: Vec<verify.Fairness<DeviceLaw>>) {
+        props.push(verify.Property.LeadsTo { trigger: .Active, response: .CleanRest })
+        props.push(verify.Property.AlwaysEventually { pred: .CleanRest })
+        fair.push(verify.Fairness.Weak { law: .Shutdown })
+    }
+}
+
+/// Broken device lifecycle mutant for mutation-gate verification.
+@derive(Copy)
+priv struct BrokenDeviceModel {
+    priv keep_apps_on_erase: bool
+    priv keep_front_on_shutdown: bool
+}
+
+impl verify.Named<DeviceAction> for BrokenDeviceModel {
+    fn action_name(_m: Self, a: DeviceAction) -> str {
+        device_action_name(a)
+    }
+}
+
+impl verify.Model<DeviceLifecycleState, DeviceAction> for BrokenDeviceModel {
+    fn init(_m: Self, mut out: Vec<DeviceLifecycleState>) {
+        out.push(device_init())
+    }
+    fn actions(_m: Self, s: DeviceLifecycleState, mut out: Vec<DeviceAction>) {
+        device_actions(s, mut out)
+    }
+    fn step(m: Self, s: DeviceLifecycleState, a: DeviceAction) -> Option<DeviceLifecycleState> {
+        if m.keep_apps_on_erase && (a is .Erase) {
+            if (s.state is .Shutdown) || (s.state is .Crashed) {
+                return Option.Some {
+                    value: DeviceLifecycleState {
+                        state: .Erased
+                        installed_count: s.installed_count
+                        front_app_running: false
+                    }
+                }
+            }
+        }
+        if m.keep_front_on_shutdown && (a is .Shutdown) {
+            if (s.state is .Booted) || (s.state is .Suspended) {
+                return Option.Some {
+                    value: DeviceLifecycleState {
+                        state: .Shutdown
+                        installed_count: s.installed_count
+                        front_app_running: s.front_app_running
+                    }
+                }
+            }
+        }
+        device_step(s, a)
+    }
+    fn check(_m: Self, s: DeviceLifecycleState, mut broken: Vec<verify.FailureId>) {
+        if device_check_invariants(s) is .Some(reason) {
+            broken.push(verify.FailureId.invariant("device_lifecycle", verify.FailureKind.Custom(reason)))
+        }
+    }
+}
+
+// ============================================================================
+// 2. Official pkg/verify Model: Mach IPC Port Queue
+// ============================================================================
+
+@derive(Copy)
+priv struct MachIpcModel {}
+
+impl verify.Named<MachAction> for MachIpcModel {
+    fn action_name(_m: Self, a: MachAction) -> str {
+        mach_action_name(a)
+    }
+}
+
+impl verify.Model<MachIpcState, MachAction> for MachIpcModel {
+    fn init(_m: Self, mut out: Vec<MachIpcState>) {
+        out.push(mach_init())
+    }
+    fn actions(_m: Self, s: MachIpcState, mut out: Vec<MachAction>) {
+        mach_actions(s, mut out)
+    }
+    fn step(_m: Self, s: MachIpcState, a: MachAction) -> Option<MachIpcState> {
+        mach_step(s, a)
+    }
+    fn check(_m: Self, s: MachIpcState, mut broken: Vec<verify.FailureId>) {
+        if mach_check_invariants(s) is .Some(reason) {
+            broken.push(verify.FailureId.invariant("mach_ipc", verify.FailureKind.Custom(reason)))
+        }
+    }
+}
+
+priv fn mach_status_ord(st: MachPortStatus) -> u8 {
+    match st {
+        .Unused => 0u8
+        .Alive => 1u8
+        .Dead => 2u8
+    }
+}
+
+priv fn mach_port_lt(a: MachPort, b: MachPort) -> bool {
+    let sa = mach_status_ord(a.status)
+    let sb = mach_status_ord(b.status)
+    if sa != sb { return sa < sb }
+    if a.len != b.len { return a.len < b.len }
+    if a.q0 != b.q0 { return a.q0 < b.q0 }
+    if a.q1 != b.q1 { return a.q1 < b.q1 }
+    if a.q2 != b.q2 { return a.q2 < b.q2 }
+    if a.q3 != b.q3 { return a.q3 < b.q3 }
+    if a.last_recv_id != b.last_recv_id { return a.last_recv_id < b.last_recv_id }
+    !a.dead_name_notified && b.dead_name_notified
+}
+
+impl verify.Symmetric<MachIpcState> for MachIpcModel {
+    fn canonical(_m: Self, s: MachIpcState) -> MachIpcState {
+        if mach_port_lt(s.p1, s.p0) {
+            MachIpcState {
+                p0: s.p1
+                p1: s.p0
+                next_msg_id: s.next_msg_id
+                overflow_violation: s.overflow_violation
+                fifo_violation: s.fifo_violation
+                dead_send_violation: s.dead_send_violation
+                phantom_read_violation: s.phantom_read_violation
+            }
+        } else {
+            s
+        }
+    }
+}
+
+/// Broken Mach IPC mutant to ensure pkg/verify catches dead-port send and LIFO order bugs.
+@derive(Copy)
+priv struct BrokenMachModel {
+    priv accept_dead_send: bool
+    priv lifo_recv: bool
+}
+
+impl verify.Named<MachAction> for BrokenMachModel {
+    fn action_name(_m: Self, a: MachAction) -> str {
+        mach_action_name(a)
+    }
+}
+
+impl verify.Model<MachIpcState, MachAction> for BrokenMachModel {
+    fn init(_m: Self, mut out: Vec<MachIpcState>) {
+        out.push(mach_init())
+    }
+    fn actions(_m: Self, s: MachIpcState, mut out: Vec<MachAction>) {
+        mach_actions(s, mut out)
+    }
+    fn step(m: Self, s: MachIpcState, a: MachAction) -> Option<MachIpcState> {
+        if m.accept_dead_send {
+            if a is .SendMsg { port } {
+                let cur = mach_get_port(s, port)
+                if cur.status is .Dead {
+                    let bad_port = MachPort {
+                        status: .Dead
+                        len: 1u8
+                        q0: s.next_msg_id
+                        q1: 0u8
+                        q2: 0u8
+                        q3: 0u8
+                        last_recv_id: cur.last_recv_id
+                        dead_name_notified: false
+                    }
+                    return Option.Some { value: mach_set_port(s, port, bad_port) }
+                }
+            }
+        }
+        if m.lifo_recv {
+            if a is .RecvMsg { port } {
+                let cur = mach_get_port(s, port)
+                if (cur.status is .Alive) && cur.len >= 2u8 {
+                    let newest = mach_slot(cur, cur.len - 1u8)
+                    let bad_port = MachPort {
+                        status: .Alive
+                        len: cur.len - 1u8
+                        q0: cur.q0
+                        q1: if cur.len == 2u8 { 0u8 } else { cur.q1 }
+                        q2: if cur.len == 3u8 { 0u8 } else { cur.q2 }
+                        q3: 0u8
+                        last_recv_id: newest
+                        dead_name_notified: false
+                    }
+                    return Option.Some { value: mach_set_port(s, port, bad_port) }
+                }
+            }
+        }
+        mach_step(s, a)
+    }
+    fn check(_m: Self, s: MachIpcState, mut broken: Vec<verify.FailureId>) {
+        if mach_check_invariants(s) is .Some(reason) {
+            broken.push(verify.FailureId.invariant("mach_ipc", verify.FailureKind.Custom(reason)))
+        }
+    }
+}
+
+// ============================================================================
+// 3. Official pkg/verify Model: Guest Virtual Memory W^X & Bounds
+// ============================================================================
+
+@derive(Copy)
+priv struct VmMemModel {}
+
+impl verify.Named<VmMemAction> for VmMemModel {
+    fn action_name(_m: Self, a: VmMemAction) -> str {
+        vm_action_name(a)
+    }
+}
+
+impl verify.Model<VmMemState, VmMemAction> for VmMemModel {
+    fn init(_m: Self, mut out: Vec<VmMemState>) {
+        out.push(vm_init())
+    }
+    fn actions(_m: Self, s: VmMemState, mut out: Vec<VmMemAction>) {
+        vm_actions(s, mut out)
+    }
+    fn step(_m: Self, s: VmMemState, a: VmMemAction) -> Option<VmMemState> {
+        vm_step(s, a)
+    }
+    fn check(_m: Self, s: VmMemState, mut broken: Vec<verify.FailureId>) {
+        if vm_check_invariants(s) is .Some(reason) {
+            broken.push(verify.FailureId.invariant("guest_vm_memory", verify.FailureKind.Custom(reason)))
+        }
+    }
+}
+
+/// Broken Guest VM mutant to confirm pkg/verify catches W^X, OOB write, and guard-page violations.
+@derive(Copy)
+priv struct BrokenVmModel {
+    priv allow_rwx: bool
+    priv ignore_guard_on_heap: bool
+    priv allow_oob_write: bool
+}
+
+impl verify.Named<VmMemAction> for BrokenVmModel {
+    fn action_name(_m: Self, a: VmMemAction) -> str {
+        vm_action_name(a)
+    }
+}
+
+impl verify.Model<VmMemState, VmMemAction> for BrokenVmModel {
+    fn init(_m: Self, mut out: Vec<VmMemState>) {
+        out.push(vm_init())
+    }
+    fn actions(_m: Self, s: VmMemState, mut out: Vec<VmMemAction>) {
+        vm_actions(s, mut out)
+    }
+    fn step(m: Self, s: VmMemState, a: VmMemAction) -> Option<VmMemState> {
+        if m.allow_rwx {
+            if a is .Mprotect { page, perm } {
+                if page == 0u8 && vm_is_wx(perm) {
+                    return Option.Some { value: vm_set_perm(s, page, perm) }
+                }
+            }
+        }
+        if m.ignore_guard_on_heap && (a is .HeapAlloc) && s.heap_ptr == VM_GUARD_PAGE {
+            let mapped = vm_set_perm(s, VM_GUARD_PAGE, PERM_RW)
+            return Option.Some {
+                value: VmMemState {
+                    p0: mapped.p0
+                    p1: mapped.p1
+                    p2: mapped.p2
+                    p3: mapped.p3
+                    p4: mapped.p4
+                    p5: mapped.p5
+                    heap_ptr: s.heap_ptr + 1u8
+                    stack_ptr: s.stack_ptr
+                    wx_bug: false
+                    oob_bug: false
+                    guard_bug: false
+                }
+            }
+        }
+        if m.allow_oob_write {
+            if a is .MemWrite { page } {
+                if page >= VM_NUM_PAGES {
+                    return Option.Some {
+                        value: VmMemState {
+                            p0: s.p0
+                            p1: s.p1
+                            p2: s.p2
+                            p3: s.p3
+                            p4: s.p4
+                            p5: s.p5
+                            heap_ptr: s.heap_ptr
+                            stack_ptr: s.stack_ptr
+                            wx_bug: s.wx_bug
+                            oob_bug: true
+                            guard_bug: s.guard_bug
+                        }
+                    }
+                }
+            }
+        }
+        vm_step(s, a)
+    }
+    fn check(_m: Self, s: VmMemState, mut broken: Vec<verify.FailureId>) {
+        if vm_check_invariants(s) is .Some(reason) {
+            broken.push(verify.FailureId.invariant("guest_vm_memory", verify.FailureKind.Custom(reason)))
+        }
+    }
+}
+
+// ============================================================================
+// Helper generators for PBT tests over bloodsim.types
+// ============================================================================
+
+priv fn device_model_from_idx(idx: u64) -> bloodsim.types.DeviceModel {
+    match idx {
+        0u64 => .IPhone17Pro
+        1u64 => .IPhone17ProMax
+        2u64 => .IPhone16
+        3u64 => .IPhoneSE
+        4u64 => .IPadPro13
+        5u64 => .AppleWatchUltra3
+        _ => .AppleTV4K
+    }
+}
+
+priv fn device_model_alias(m: bloodsim.types.DeviceModel) -> str {
+    match m {
+        .IPhone17Pro => "iphone17pro"
+        .IPhone17ProMax => "iphone17promax"
+        .IPhone16 => "iphone16"
+        .IPhoneSE => "iphonese"
+        .IPadPro13 => "ipadpro"
+        .AppleWatchUltra3 => "watchultra"
+        .AppleTV4K => "appletv"
+    }
+}
+
+priv fn ui_kind_from_idx(idx: u64) -> bloodsim.types.UiKind {
+    match idx {
+        0u64 => .Root
+        1u64 => .VStack
+        2u64 => .HStack
+        3u64 => .ZStack
+        4u64 => .ScrollView
+        5u64 => .List
+        6u64 => .NavigationStack
+        7u64 => .Text
+        8u64 => .Button
+        9u64 => .TextField
+        10u64 => .Toggle
+        11u64 => .Slider
+        12u64 => .ProgressView
+        13u64 => .Image
+        14u64 => .Spacer
+        15u64 => .Divider
+        16u64 => .Card
+        17u64 => .RoundedRect
+        18u64 => .Circle
+        19u64 => .Badge
+        _ => .Canvas
+    }
+}
+
+// ============================================================================
+// Formal Model Checking Proofs (pkg/verify)
+// ============================================================================
+
+test "formal_proof_device_lifecycle_safety_and_liveness" {
+    let sp = verify.spec<DeviceLifecycleModel, DeviceLifecycleState, DeviceAction>(DeviceLifecycleModel {})
+    let found = sp.try_explore(.{ name: "device_lifecycle", deadlock: true })
+    found.verdict.assert_proved()
+
+    // Cross-validate state count with runtime BFS explorer.
+    let rt = verify_device_lifecycle()
+    assert rt.passed
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states == rt.states_explored
+        assert states == 27u64
+        assert edges > states
+    } else {
+        assert false
+    }
+
+    // Prove temporal liveness: every Active state cleanly reaches Shutdown/Erased under weak Shutdown fairness.
+    let live = sp.try_liveness(found.space, .{ name: "device_lifecycle_liveness" })
+    live.assert_proved()
+}
+
+test "formal_mutation_gate_device_lifecycle_catches_bugs" {
+    let m_erase = verify.spec<BrokenDeviceModel, DeviceLifecycleState, DeviceAction>(
+        BrokenDeviceModel { keep_apps_on_erase: true, keep_front_on_shutdown: false }
+    ).try_explore(.{ name: "device_erase_bug", deadlock: true }).verdict
+
+    let m_shut = verify.spec<BrokenDeviceModel, DeviceLifecycleState, DeviceAction>(
+        BrokenDeviceModel { keep_apps_on_erase: false, keep_front_on_shutdown: true }
+    ).try_explore(.{ name: "device_shutdown_bug", deadlock: true }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("dirty_erase", m_erase, op: .Some("device_lifecycle"), kind: .Some(.Custom("erased-dirty-state")))
+        verify.breaks("dangling_front_app", m_shut, op: .Some("device_lifecycle"), kind: .Some(.Custom("front-app-outside-booted-or-suspended")))
+    ])
+}
+
+test "formal_proof_mach_ipc_port_queue_model_and_symmetry" {
+    let sp = verify.spec<MachIpcModel, MachIpcState, MachAction>(MachIpcModel {})
+    let found = sp.try_explore(.{ name: "mach_ipc", deadlock: true })
+    found.verdict.assert_proved()
+
+    let folded = sp.fold().try_explore(.{ name: "mach_ipc_folded", deadlock: true })
+    folded.verdict.assert_proved()
+
+    let rt = verify_mach_ipc()
+    assert rt.passed
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states: exact_states, edges, .. } } {
+        assert exact_states == rt.states_explored
+        assert exact_states > 100u64
+        assert edges > exact_states
+        if folded.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states: folded_states, folded: cut, .. } } {
+            assert folded_states > 0u64 && folded_states < exact_states
+            assert cut > 0u64
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "formal_mutation_gate_mach_ipc_catches_dead_send_and_lifo" {
+    let m_dead = verify.spec<BrokenMachModel, MachIpcState, MachAction>(
+        BrokenMachModel { accept_dead_send: true, lifo_recv: false }
+    ).try_explore(.{ name: "mach_dead_send_bug" }).verdict
+
+    let m_lifo = verify.spec<BrokenMachModel, MachIpcState, MachAction>(
+        BrokenMachModel { accept_dead_send: false, lifo_recv: true }
+    ).try_explore(.{ name: "mach_lifo_bug" }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("dead_port_send_accepted", m_dead, op: .Some("mach_ipc"), kind: .Some(.Custom("non-alive-port-holds-messages")))
+        verify.breaks("lifo_breaks_fifo", m_lifo, op: .Some("mach_ipc"), kind: .Some(.Custom("fifo-ordering-violated")))
+    ])
+}
+
+test "formal_proof_guest_vm_memory_wx_and_bounds" {
+    let sp = verify.spec<VmMemModel, VmMemState, VmMemAction>(VmMemModel {})
+    let found = sp.try_explore(.{ name: "guest_vm_memory", deadlock: true })
+    found.verdict.assert_proved()
+
+    let rt = verify_guest_vm_memory()
+    assert rt.passed
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states == rt.states_explored
+        assert states > 100u64
+        assert edges > states
+    } else {
+        assert false
+    }
+}
+
+test "formal_mutation_gate_guest_vm_catches_rwx_oob_and_guard_breach" {
+    let m_rwx = verify.spec<BrokenVmModel, VmMemState, VmMemAction>(
+        BrokenVmModel { allow_rwx: true, ignore_guard_on_heap: false, allow_oob_write: false }
+    ).try_explore(.{ name: "vm_rwx_bug" }).verdict
+
+    let m_guard = verify.spec<BrokenVmModel, VmMemState, VmMemAction>(
+        BrokenVmModel { allow_rwx: false, ignore_guard_on_heap: true, allow_oob_write: false }
+    ).try_explore(.{ name: "vm_guard_bug" }).verdict
+
+    let m_oob = verify.spec<BrokenVmModel, VmMemState, VmMemAction>(
+        BrokenVmModel { allow_rwx: false, ignore_guard_on_heap: false, allow_oob_write: true }
+    ).try_explore(.{ name: "vm_oob_bug" }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("rwx_mprotect_allowed", m_rwx, op: .Some("guest_vm_memory"), kind: .Some(.Custom("wx-page-writable-and-executable")))
+        verify.breaks("heap_crosses_guard", m_guard, op: .Some("guest_vm_memory"), kind: .Some(.Custom("heap-ptr-crossed-guard")))
+        verify.breaks("oob_write_allowed", m_oob, op: .Some("guest_vm_memory"), kind: .Some(.Custom("oob-access-flag")))
+    ])
+}
+
+// ============================================================================
+// Direct Edge-Case & Fault-Semantics Verification Tests
+// ============================================================================
+
+test "device_lifecycle_rejects_illegal_transitions" {
+    let s0 = device_init()
+    assert device_step(s0, .BootDone) is .None
+    assert device_step(s0, .LaunchApp) is .None
+    assert device_step(s0, .Suspend) is .None
+    assert device_step(s0, .Resume) is .None
+    assert device_step(s0, .InstallApp) is .None
+    assert device_step(s0, .TerminateApp) is .None
+
+    let Option.Some(s_booting) = device_step(s0, .Boot) else {
+        assert false
+        return ()
+    }
+    assert device_step(s_booting, .LaunchApp) is .None
+    let Option.Some(s_booted) = device_step(s_booting, .BootDone) else {
+        assert false
+        return ()
+    }
+    assert device_step(s_booted, .Erase) is .None
+    assert device_step(s_booted, .LaunchApp) is .None
+    assert device_step(s_booted, .Resume) is .None
+}
+
+test "mach_ipc_fifo_interleaving_full_and_dead_name_semantics" {
+    let s = mach_init()
+    let Option.Some(c0) = mach_step_outcome(s, .CreatePort { port: 0u8 }) else {
+        assert false
+        return ()
+    }
+    let Option.Some(c1) = mach_step_outcome(c0.next, .CreatePort { port: 1u8 }) else {
+        assert false
+        return ()
+    }
+    s = c1.next
+
+    // Empty receive returns Empty with zero phantom delivery.
+    let Option.Some(e0) = mach_step_outcome(s, .RecvMsg { port: 0u8 }) else {
+        assert false
+        return ()
+    }
+    assert e0.status is .Empty && e0.delivered_id == 0u8
+
+    // Interleave sends: p0 gets [1, 3, 4, 5], p1 gets [2].
+    let Option.Some(s1) = mach_step_outcome(s, .SendMsg { port: 0u8 }) else {
+        assert false
+        return ()
+    }
+    let Option.Some(s2) = mach_step_outcome(s1.next, .SendMsg { port: 1u8 }) else {
+        assert false
+        return ()
+    }
+    let Option.Some(s3) = mach_step_outcome(s2.next, .SendMsg { port: 0u8 }) else {
+        assert false
+        return ()
+    }
+    let Option.Some(s4) = mach_step_outcome(s3.next, .SendMsg { port: 0u8 }) else {
+        assert false
+        return ()
+    }
+    let Option.Some(s5) = mach_step_outcome(s4.next, .SendMsg { port: 0u8 }) else {
+        assert false
+        return ()
+    }
+    s = s5.next
+    assert s.p0.len == MACH_PORT_CAP
+    assert s.p1.len == 1u8
+
+    // 5th send to full port 0 must reject with QueueFull.
+    let Option.Some(full) = mach_step_outcome(s, .SendMsg { port: 0u8 }) else {
+        assert false
+        return ()
+    }
+    assert full.status is .QueueFull && full.next.p0.len == MACH_PORT_CAP
+
+    // Strict FIFO receives on port 0: 1, 3, 4, 5.
+    let Option.Some(r1) = mach_step_outcome(s, .RecvMsg { port: 0u8 }) else {
+        assert false
+        return ()
+    }
+    let Option.Some(r2) = mach_step_outcome(r1.next, .RecvMsg { port: 0u8 }) else {
+        assert false
+        return ()
+    }
+    let Option.Some(r3) = mach_step_outcome(r2.next, .RecvMsg { port: 0u8 }) else {
+        assert false
+        return ()
+    }
+    let Option.Some(r4) = mach_step_outcome(r3.next, .RecvMsg { port: 0u8 }) else {
+        assert false
+        return ()
+    }
+    assert r1.delivered_id == 1u8 && r2.delivered_id == 3u8 && r3.delivered_id == 4u8 && r4.delivered_id == 5u8
+
+    // Destroy port 1 (flushes unread msg 2), then verify dead-name rejection & zero phantom reads.
+    let Option.Some(d1) = mach_step_outcome(r4.next, .DestroyPort { port: 1u8 }) else {
+        assert false
+        return ()
+    }
+    assert d1.next.p1.len == 0u8 && (d1.next.p1.status is .Dead)
+    let Option.Some(ds) = mach_step_outcome(d1.next, .SendMsg { port: 1u8 }) else {
+        assert false
+        return ()
+    }
+    assert ds.status is .DeadName && ds.next.p1.dead_name_notified && ds.next.p1.len == 0u8
+    let Option.Some(dr) = mach_step_outcome(ds.next, .RecvMsg { port: 1u8 }) else {
+        assert false
+        return ()
+    }
+    assert dr.status is .DeadName && dr.delivered_id == 0u8
+}
+
+test "guest_vm_memory_fault_taxonomy_wx_bounds_and_guard" {
+    let s = vm_init()
+    // RWX mprotect denied with WxViolation.
+    let Option.Some(wx) = vm_step_outcome(s, .Mprotect { page: 0u8, perm: PERM_RWX }) else {
+        assert false
+        return ()
+    }
+    assert !wx.allowed && (wx.fault is .WxViolation)
+
+    // OOB accesses denied with BoundsFault.
+    let Option.Some(oob_r) = vm_step_outcome(s, .MemRead { page: VM_NUM_PAGES }) else {
+        assert false
+        return ()
+    }
+    let Option.Some(oob_w) = vm_step_outcome(s, .MemWrite { page: VM_NUM_PAGES }) else {
+        assert false
+        return ()
+    }
+    assert !oob_r.allowed && (oob_r.fault is .BoundsFault)
+    assert !oob_w.allowed && (oob_w.fault is .BoundsFault)
+
+    // Write to RX code page and Exec on RW stack page denied with ProtectionFault.
+    let Option.Some(w_code) = vm_step_outcome(s, .MemWrite { page: 0u8 }) else {
+        assert false
+        return ()
+    }
+    let Option.Some(x_stack) = vm_step_outcome(s, .MemExec { page: VM_STACK_BASE }) else {
+        assert false
+        return ()
+    }
+    assert !w_code.allowed && (w_code.fault is .ProtectionFault)
+    assert !x_stack.allowed && (x_stack.fault is .ProtectionFault)
+
+    // Grow heap and stack right up to guard page; both further growths hit GuardPageFault.
+    let Option.Some(h1) = vm_step_outcome(s, .HeapAlloc) else {
+        assert false
+        return ()
+    }
+    let Option.Some(h2) = vm_step_outcome(h1.next, .HeapAlloc) else {
+        assert false
+        return ()
+    }
+    let Option.Some(h_guard) = vm_step_outcome(h2.next, .HeapAlloc) else {
+        assert false
+        return ()
+    }
+    assert h1.allowed && h2.allowed && !h_guard.allowed && (h_guard.fault is .GuardPageFault)
+
+    let Option.Some(st1) = vm_step_outcome(h2.next, .StackPush) else {
+        assert false
+        return ()
+    }
+    let Option.Some(st_guard) = vm_step_outcome(st1.next, .StackPush) else {
+        assert false
+        return ()
+    }
+    assert st1.allowed && !st_guard.allowed && (st_guard.fault is .GuardPageFault)
+    assert st1.next.heap_ptr == VM_GUARD_PAGE && st1.next.stack_ptr == VM_GUARD_PAGE + 1u8
+}
+
+// ============================================================================
+// Property-Based Tests (verify.property / std.Tape)
+// ============================================================================
+
+test "pbt_sim_rect_contains_geometry_and_translation_invariants" {
+    verify.property(name: "sim_rect_contains", seed: 0xB100D511u64, trials: 250u64, shrink_replays: 256u64) { mut t =>
+        let x: i32 = t.int_span(-10000i64, 10000i64).to_i32()
+        let y: i32 = t.int_span(-10000i64, 10000i64).to_i32()
+        let w: i32 = t.int_span(-500i64, 500i64).to_i32()
+        let h: i32 = t.int_span(-500i64, 500i64).to_i32()
+        let px: i32 = t.int_span(-10500i64, 10500i64).to_i32()
+        let py: i32 = t.int_span(-10500i64, 10500i64).to_i32()
+        let dx: i32 = t.int_span(-1000i64, 1000i64).to_i32()
+        let dy: i32 = t.int_span(-1000i64, 1000i64).to_i32()
+
+        let r = bloodsim.types.SimRect { x: x, y: y, w: w, h: h }
+        let expected: bool = px >= x && py >= y && px < x + w && py < y + h
+        if r.contains(px, py) != expected { return false }
+
+        // Non-positive width or height never contains any point.
+        if w <= 0i32 || h <= 0i32 {
+            if r.contains(px, py) { return false }
+            if r.contains(x, y) { return false }
+        } else {
+            // Positive-area rect contains corners, interior, and center; excludes right/bottom boundaries.
+            if !r.contains(x, y) { return false }
+            if !r.contains(x + w - 1i32, y + h - 1i32) { return false }
+            if !r.contains(r.center_x(), r.center_y()) { return false }
+            if r.contains(x - 1i32, y) { return false }
+            if r.contains(x, y - 1i32) { return false }
+            if r.contains(x + w, y) { return false }
+            if r.contains(x, y + h) { return false }
+        }
+
+        // Translation invariance.
+        let shifted = bloodsim.types.SimRect { x: x + dx, y: y + dy, w: w, h: h }
+        shifted.contains(px + dx, py + dy) == r.contains(px, py)
+    }
+}
+
+test "pbt_device_spec_invariants_all_7_models" {
+    // Property-based random sampling across all 7 models.
+    verify.property(name: "device_spec_invariants", seed: 0x10527001u64, trials: 200u64, shrink_replays: 256u64) { mut t =>
+        let idx: u64 = t.pick(7u64)
+        let model = device_model_from_idx(idx)
+        let spec = bloodsim.types.device_spec(model)
+
+        if spec.model != model { return false }
+        if spec.width_pt == 0u32 || spec.height_pt == 0u32 { return false }
+        if spec.scale < 1u32 || spec.scale > 3u32 { return false }
+        if spec.safe_top_pt + spec.safe_bottom_pt >= spec.height_pt { return false }
+        if spec.corner_radius_pt * 2u32 > spec.width_pt { return false }
+        if spec.corner_radius_pt * 2u32 > spec.height_pt { return false }
+
+        // Form factor flags are mutually exclusive.
+        let ff_count: u32 = (if spec.is_tablet { 1u32 } else { 0u32 })
+            + (if spec.is_watch { 1u32 } else { 0u32 })
+            + (if spec.is_tv { 1u32 } else { 0u32 })
+        if ff_count > 1u32 { return false }
+
+        // Dynamic Island is phone-only and requires sufficient top safe inset.
+        if spec.has_dynamic_island {
+            if ff_count != 0u32 || spec.safe_top_pt < 50u32 { return false }
+        }
+
+        // Display name non-empty and canonical alias round-trips through parse_device_model.
+        let label = bloodsim.types.device_model_name(model)
+        if label.len() == 0u64 { return false }
+        let parsed = bloodsim.types.parse_device_model(device_model_alias(model))
+        parsed == model
+    }
+
+    // Exhaustive check ensuring all 7 DeviceModel names are distinct.
+    let names: std.Set<str> = std.Set.new()
+    for i in 0..7u64 {
+        let m = device_model_from_idx(i)
+        let nm = bloodsim.types.device_model_name(m)
+        assert !names.contains(nm)
+        names.insert(nm)
+    }
+    assert names.len() == 7u64
+}
+
+test "pbt_ui_tree_structural_invariants" {
+    verify.property(name: "ui_tree_invariants", seed: 0x72EE0001u64, trials: 200u64, shrink_replays: 256u64) { mut t =>
+        let count: u64 = t.uint_span(1u64, 24u64)
+        let tree = bloodsim.types.UiTree.new("VerifyApp", "com.bloodsim.verify")
+
+        let root_node = bloodsim.types.UiNode { kind: .Root, label: "root" }
+        let root_id = tree.add(move root_node)
+        if root_id != 0u32 { return false }
+
+        for i in 1..count {
+            let k = ui_kind_from_idx(t.pick(21u64))
+            let node = bloodsim.types.UiNode { kind: k, label: "n${i}" }
+            let cid = tree.add(move node)
+            if cid != i.to_u32() { return false }
+            let parent_id = t.pick(i).to_u32()
+            tree.attach(parent_id, cid)
+        }
+
+        // Out-of-bounds attach attempts must be safe no-ops.
+        let oob_parent = (count + t.uint_span(0u64, 16u64)).to_u32()
+        tree.attach(oob_parent, 0u32)
+
+        if tree.nodes.len() != count { return false }
+        if tree.root != 0u32 { return false }
+
+        // Check node ID consistency, child bounds, strict acyclicity (parent < child), and in-degrees.
+        let in_deg: Vec<u64> = []
+        for _ in 0..count { in_deg.push(0u64) }
+        let total_edges: u64 = 0u64
+
+        for i in 0..count {
+            if tree.nodes[i].id != i.to_u32() { return false }
+            let kids = tree.nodes[i].children
+            for j in 0..kids.len() {
+                let c = kids[j].to_u64()
+                if c >= count { return false }
+                if c <= i { return false }
+                in_deg[c] = in_deg[c] + 1u64
+                total_edges = total_edges + 1u64
+            }
+        }
+
+        if total_edges != count - 1u64 { return false }
+        if in_deg[0] != 0u64 { return false }
+        for i in 1..count {
+            if in_deg[i] != 1u64 { return false }
+        }
+
+        // BFS from root must reach every node exactly once.
+        let visited: Vec<bool> = []
+        for _ in 0..count { visited.push(false) }
+        let q: Vec<u64> = []
+        visited[0] = true
+        q.push(0u64)
+        loop (head: u64 = 0u64) {
+            if head >= q.len() { break () }
+            let u = q[head]
+            let kids = tree.nodes[u].children
+            for j in 0..kids.len() {
+                let c = kids[j].to_u64()
+                if visited[c] { return false }
+                visited[c] = true
+                q.push(c)
+            }
+            continue(head + 1u64)
+        }
+        q.len() == count
+    }
+}
+
+// ============================================================================
+// Runtime Proof Suite & Report Formatting Test
+// ============================================================================
+
+test "runtime_proofs_all_pass_and_format_report" {
+    let reports = run_all_runtime_proofs()
+    assert reports.len() == 3u64
+    for i in 0..reports.len() {
+        assert reports[i].passed
+        assert reports[i].states_explored > 0u64
+        assert reports[i].properties_checked > 0u64
+        assert reports[i].summary.len() > 0u64
+    }
+    assert reports[0].suite == "device_lifecycle"
+    assert reports[0].states_explored == 27u64
+    assert reports[1].suite == "mach_ipc"
+    assert reports[1].states_explored == 2332u64
+    assert reports[2].suite == "guest_vm_memory"
+    assert reports[2].states_explored == 468u64
+
+    let text = format_verify_report(reports.view_of())
+    assert std.text.contains(text, "[PASS] device_lifecycle")
+    assert std.text.contains(text, "[PASS] mach_ipc")
+    assert std.text.contains(text, "[PASS] guest_vm_memory")
+    assert std.text.contains(text, "3/3 suites passed")
+    assert std.text.contains(text, "2827 states explored")
+}

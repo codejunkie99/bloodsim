@@ -1,0 +1,272 @@
+namespace bloodsim.sim
+
+@derive(Eq, Show)
+pub enum SimError {
+    NotFound { name: str }
+    InvalidState { message: str }
+    Io { message: str }
+    BadData { message: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PushMessage {
+    pub bundle_id: str = ""
+    pub title: str = ""
+    pub body: str = ""
+    pub timestamp_ms: u64 = 0u64
+}
+
+pub fn store_root() -> str needs { std.sys.Env } {
+    let custom = std.sys.Env.var("BLOODSIM_HOME")
+    match custom {
+        .Some(p) => {
+            if p != "" {
+                return p
+            }
+        }
+        .None => ()
+    }
+    let home = std.sys.Env.var("HOME") ?? "/home/antigravity"
+    "${home}/.bloodsim"
+}
+
+pub fn device_dir(name: str) -> str needs { std.sys.Env } {
+    "${store_root()}/devices/${name}"
+}
+
+priv fn make_udid(name: str, salt: u64) -> str {
+    let h1: u64 = 0xcbf29ce484222325u64 ^ salt
+    let n = name.len()
+    let i: u64 = 0u64
+    while i < n {
+        h1 = (h1 ^ name.byte(i).to_u64()).wrapping_mul(0x100000001b3u64)
+        i += 1u64
+    }
+    let h2 = (h1 ^ 0x9e3779b97f4a7c15u64).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    let hex_digits = "0123456789ABCDEF"
+    let out: Vec<u8> = []
+    let k: u64 = 0u64
+    while k < 32u64 {
+        if k == 8u64 || k == 12u64 || k == 16u64 || k == 20u64 {
+            out.push(45u8)
+        }
+        let word = if k < 16u64 { h1 } else { h2 }
+        let shift = (k % 16u64) * 4u64
+        let nib = ((word >> shift) & 15u64)
+        let v = if k == 12u64 { 4u64 } else if k == 16u64 { (nib & 3u64) | 8u64 } else { nib }
+        out.push(hex_digits.byte(v))
+        k += 1u64
+    }
+    std.bytes.to_str(out.view_of()) ?? "00000000-0000-4000-8000-000000000000"
+}
+
+pub fn save_device(dev: bloodsim.types.SimDeviceRecord) needs { std.sys.Env, std.sys.Fs } fails { SimError } {
+    let dir = device_dir(dev.name)
+    try {
+        std.sys.Fs.make_dir_all("${dir}/data/Documents")?
+        std.sys.Fs.make_dir_all("${dir}/data/Library/Preferences")?
+        std.sys.Fs.make_dir_all("${dir}/data/tmp")?
+        std.sys.Fs.make_dir_all("${dir}/apps")?
+        let json_str = std.json.encode(dev)
+        let raw = std.bytes.of_str(json_str)
+        std.sys.Fs.write_atomic("${dir}/device.json", raw.view_of())?
+    } catch {
+        err => fail SimError.Io { message: "${err}" }
+    }
+}
+
+pub fn load_device(name: str) -> bloodsim.types.SimDeviceRecord needs { std.sys.Env, std.sys.Fs } fails { SimError } {
+    let path = "${device_dir(name)}/device.json"
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists {
+        fail SimError.NotFound { name: name.clone() }
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail SimError.Io { message: "failed to read ${path}" }
+        std.Malformed { .. } => fail SimError.BadData { message: "corrupt utf8 in ${path}" }
+    }
+    try {
+        std.json.decode<bloodsim.types.SimDeviceRecord>(text)?
+    } catch {
+        _ => fail SimError.BadData { message: "invalid device.json" }
+    }
+}
+
+pub fn create_device(name: str, model: bloodsim.types.DeviceModel) -> bloodsim.types.SimDeviceRecord needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { SimError } {
+    let now = std.sys.Clock.now()
+    let dev = bloodsim.types.SimDeviceRecord {
+        name: name.clone()
+        udid: make_udid(name, now)
+        model: model
+        os_version: "iOS 27.2"
+        state: .Shutdown
+        appearance: .Dark
+        orientation: .Portrait
+        status_bar: bloodsim.types.StatusBar {}
+        front_bundle_id: "com.apple.springboard"
+        installed_apps: []
+    }
+    save_device(dev)?
+    dev
+}
+
+pub fn ensure_device(name: str, model: bloodsim.types.DeviceModel) -> bloodsim.types.SimDeviceRecord needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { SimError } {
+    try {
+        load_device(name)?
+    } catch {
+        SimError.NotFound { .. } => create_device(name, model)?
+        e => fail e
+    }
+}
+
+pub fn list_devices() -> Vec<bloodsim.types.SimDeviceRecord> needs { std.sys.Env, std.sys.Fs } {
+    let root = "${store_root()}/devices"
+    let exists = std.sys.Fs.exists(root) ?? false
+    if !exists {
+        return []
+    }
+    let entries = std.sys.Fs.list(root) ?? []
+    let out: Vec<bloodsim.types.SimDeviceRecord> = []
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let entry_name = entries[i].name.clone()
+        try {
+            let dev = load_device(entry_name)?
+            out.push(move dev)
+        } catch {
+            _ => ()
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn boot_device(name: str) -> bloodsim.types.SimDeviceRecord needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { SimError } {
+    let dev = ensure_device(name, .IPhone17Pro)?
+    dev.state = .Booted
+    if dev.front_bundle_id == "" {
+        dev.front_bundle_id = "com.apple.springboard"
+    }
+    save_device(dev)?
+    append_log(name, "[launchd_sim] Booted ${bloodsim.types.device_model_name(dev.model)} (${dev.os_version}) UDID=${dev.udid}")
+    dev
+}
+
+pub fn shutdown_device(name: str) -> bloodsim.types.SimDeviceRecord needs { std.sys.Env, std.sys.Fs } fails { SimError } {
+    let dev = load_device(name)?
+    dev.state = .Shutdown
+    dev.front_bundle_id = "com.apple.springboard"
+    save_device(dev)?
+    append_log(name, "[launchd_sim] Device shut down cleanly")
+    dev
+}
+
+pub fn erase_device(name: str) -> bloodsim.types.SimDeviceRecord needs { std.sys.Env, std.sys.Fs } fails { SimError } {
+    let dev = load_device(name)?
+    if dev.state == .Booted {
+        fail SimError.InvalidState { message: "shutdown device '${name}' before erasing" }
+    }
+    dev.state = .Erased
+    dev.installed_apps = []
+    dev.front_bundle_id = "com.apple.springboard"
+    dev.appearance = .Dark
+    dev.orientation = .Portrait
+    save_device(dev)?
+    dev
+}
+
+pub fn delete_device(name: str) needs { std.sys.Env, std.sys.Fs } fails { SimError } {
+    let dir = device_dir(name)
+    let exists = std.sys.Fs.exists(dir) ?? false
+    if !exists {
+        fail SimError.NotFound { name: name.clone() }
+    }
+    try {
+        std.sys.Fs.remove_tree(dir)?
+    } catch {
+        err => fail SimError.Io { message: "${err}" }
+    }
+}
+
+pub fn install_app(name: str, move app: bloodsim.types.AppBundleInfo) -> bloodsim.types.SimDeviceRecord needs { std.sys.Env, std.sys.Fs } fails { SimError } {
+    let dev = load_device(name)?
+    let next: Vec<bloodsim.types.AppBundleInfo> = []
+    let i: u64 = 0u64
+    while i < dev.installed_apps.len() {
+        if dev.installed_apps[i].bundle_id != app.bundle_id {
+            next.push(dev.installed_apps[i].clone())
+        }
+        i += 1u64
+    }
+    let bid = app.bundle_id.clone()
+    next.push(move app)
+    dev.installed_apps = move next
+    save_device(dev)?
+    append_log(name, "[installd] Installed ${bid}")
+    dev
+}
+
+pub fn launch_app(name: str, bundle_id: str) -> bloodsim.types.SimDeviceRecord needs { std.sys.Env, std.sys.Fs } fails { SimError } {
+    let dev = load_device(name)?
+    if dev.state != .Booted {
+        fail SimError.InvalidState { message: "device '${name}' is not booted (state: ${dev.state})" }
+    }
+    dev.front_bundle_id = bundle_id.clone()
+    save_device(dev)?
+    append_log(name, "[FrontBoard] Launched ${bundle_id}")
+    dev
+}
+
+pub fn set_appearance(name: str, appearance: bloodsim.types.Appearance) -> bloodsim.types.SimDeviceRecord needs { std.sys.Env, std.sys.Fs } fails { SimError } {
+    let dev = load_device(name)?
+    dev.appearance = appearance
+    save_device(dev)?
+    dev
+}
+
+pub fn set_location(name: str, lat_e6: i64, lon_e6: i64) -> bloodsim.types.SimDeviceRecord needs { std.sys.Env, std.sys.Fs } fails { SimError } {
+    let dev = load_device(name)?
+    dev.location_lat_e6 = lat_e6
+    dev.location_lon_e6 = lon_e6
+    save_device(dev)?
+    append_log(name, "[locationd] Simulated location lat_e6=${lat_e6} lon_e6=${lon_e6}")
+    dev
+}
+
+pub fn push_notification(name: str, bundle_id: str, title: str, body: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { SimError } {
+    let _ = load_device(name)?
+    let msg = PushMessage {
+        bundle_id: bundle_id.clone()
+        title: title.clone()
+        body: body.clone()
+        timestamp_ms: std.sys.Clock.now() / 1000000u64
+    }
+    let path = "${device_dir(name)}/data/tmp/last_push.json"
+    let encoded = std.json.encode(msg)
+    let raw = std.bytes.of_str(encoded)
+    try {
+        std.sys.Fs.write_atomic(path, raw.view_of())?
+    } catch {
+        err => fail SimError.Io { message: "${err}" }
+    }
+    append_log(name, "[UserNotifications] Push to ${bundle_id}: ${title} - ${body}")
+}
+
+pub fn append_log(name: str, line: str) needs { std.sys.Env, std.sys.Fs } {
+    let path = "${device_dir(name)}/data/tmp/os_log.txt"
+    let prev = std.sys.Fs.read_text(path) ?? ""
+    let next = "${prev}${line}\n"
+    let raw = std.bytes.of_str(next)
+    try {
+        std.sys.Fs.write_atomic(path, raw.view_of())?
+    } catch {
+        _ => ()
+    }
+}
+
+pub fn read_logs(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let path = "${device_dir(name)}/data/tmp/os_log.txt"
+    std.sys.Fs.read_text(path) ?? ""
+}

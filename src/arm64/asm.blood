@@ -1,0 +1,445 @@
+namespace bloodsim.arm64
+
+// AArch64 register indices
+pub const REG_FP: u32 = 29u32
+pub const REG_LR: u32 = 30u32
+pub const REG_SP: u32 = 31u32
+pub const REG_XZR: u32 = 31u32
+
+// AArch64 condition codes (4-bit)
+pub const COND_EQ: u32 = 0u32
+pub const COND_NE: u32 = 1u32
+pub const COND_CS: u32 = 2u32
+pub const COND_HS: u32 = 2u32
+pub const COND_CC: u32 = 3u32
+pub const COND_LO: u32 = 3u32
+pub const COND_MI: u32 = 4u32
+pub const COND_PL: u32 = 5u32
+pub const COND_VS: u32 = 6u32
+pub const COND_VC: u32 = 7u32
+pub const COND_HI: u32 = 8u32
+pub const COND_LS: u32 = 9u32
+pub const COND_GE: u32 = 10u32
+pub const COND_LT: u32 = 11u32
+pub const COND_GT: u32 = 12u32
+pub const COND_LE: u32 = 13u32
+pub const COND_AL: u32 = 14u32
+pub const COND_NV: u32 = 15u32
+
+// Shift types for shifted-register instructions
+pub const SHIFT_LSL: u32 = 0u32
+pub const SHIFT_LSR: u32 = 1u32
+pub const SHIFT_ASR: u32 = 2u32
+pub const SHIFT_ROR: u32 = 3u32
+
+// Normalize hw shift selector: accepts either halfword index (0..3) or bit shift (0, 16, 32, 48).
+priv fn norm_hw(hw: u32) -> u32 {
+    if hw >= 16u32 {
+        (hw >> 4u32) & 3u32
+    } else {
+        hw & 3u32
+    }
+}
+
+// Move Wide (64-bit)
+
+pub fn enc_movz(rd: u32, imm16: u32, hw: u32) -> u32 {
+    let h = norm_hw(hw)
+    0xD2800000u32 | (h << 21u32) | ((imm16 & 0xFFFFu32) << 5u32) | (rd & 31u32)
+}
+
+pub fn enc_movk(rd: u32, imm16: u32, hw: u32) -> u32 {
+    let h = norm_hw(hw)
+    0xF2800000u32 | (h << 21u32) | ((imm16 & 0xFFFFu32) << 5u32) | (rd & 31u32)
+}
+
+pub fn enc_movn(rd: u32, imm16: u32, hw: u32) -> u32 {
+    let h = norm_hw(hw)
+    0x92800000u32 | (h << 21u32) | ((imm16 & 0xFFFFu32) << 5u32) | (rd & 31u32)
+}
+
+// MOV Xd, Xm (alias of ORR Xd, XZR, Xm)
+pub fn enc_mov_reg(rd: u32, rm: u32) -> u32 {
+    enc_orr_reg(rd, REG_XZR, rm)
+}
+
+// MOV Xd, Xn where either operand may be SP (alias of ADD Xd, Xn, #0)
+pub fn enc_mov_sp(rd: u32, rn: u32) -> u32 {
+    enc_add_imm(rd, rn, 0u32)
+}
+
+// Add / Subtract (Immediate, 64-bit)
+
+pub fn enc_add_imm(rd: u32, rn: u32, imm12: u32) -> u32 {
+    0x91000000u32 | ((imm12 & 0xFFFu32) << 10u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+pub fn enc_adds_imm(rd: u32, rn: u32, imm12: u32) -> u32 {
+    0xB1000000u32 | ((imm12 & 0xFFFu32) << 10u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+pub fn enc_sub_imm(rd: u32, rn: u32, imm12: u32) -> u32 {
+    0xD1000000u32 | ((imm12 & 0xFFFu32) << 10u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+pub fn enc_subs_imm(rd: u32, rn: u32, imm12: u32) -> u32 {
+    0xF1000000u32 | ((imm12 & 0xFFFu32) << 10u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+// CMP Xn, #imm12 (alias of SUBS XZR, Xn, #imm12)
+pub fn enc_cmp_imm(rn: u32, imm12: u32) -> u32 {
+    enc_subs_imm(REG_XZR, rn, imm12)
+}
+
+// Add / Subtract (Shifted Register, 64-bit)
+
+pub fn enc_add_reg(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x8B000000u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+pub fn enc_adds_reg(rd: u32, rn: u32, rm: u32) -> u32 {
+    0xAB000000u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+pub fn enc_sub_reg(rd: u32, rn: u32, rm: u32) -> u32 {
+    0xCB000000u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+pub fn enc_subs_reg(rd: u32, rn: u32, rm: u32) -> u32 {
+    0xEB000000u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+pub fn enc_add_reg_shift(rd: u32, rn: u32, rm: u32, shift_type: u32, imm6: u32) -> u32 {
+    0x8B000000u32
+        | ((shift_type & 3u32) << 22u32)
+        | ((rm & 31u32) << 16u32)
+        | ((imm6 & 63u32) << 10u32)
+        | ((rn & 31u32) << 5u32)
+        | (rd & 31u32)
+}
+
+// CMP Xn, Xm (alias of SUBS XZR, Xn, Xm)
+pub fn enc_cmp_reg(rn: u32, rm: u32) -> u32 {
+    enc_subs_reg(REG_XZR, rn, rm)
+}
+
+// Multiply / Divide / Variable Shifts (64-bit)
+
+pub fn enc_madd(rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
+    0x9B000000u32
+        | ((rm & 31u32) << 16u32)
+        | ((ra & 31u32) << 10u32)
+        | ((rn & 31u32) << 5u32)
+        | (rd & 31u32)
+}
+
+// MUL Xd, Xn, Xm (alias of MADD Xd, Xn, Xm, XZR)
+pub fn enc_mul(rd: u32, rn: u32, rm: u32) -> u32 {
+    enc_madd(rd, rn, rm, REG_XZR)
+}
+
+pub fn enc_udiv(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9AC00800u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+pub fn enc_sdiv(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9AC00C00u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+pub fn enc_lslv(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9AC02000u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+pub fn enc_lsrv(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9AC02400u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+pub fn enc_asrv(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9AC02800u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+// Logical (Shifted Register, 64-bit)
+
+pub fn enc_and_reg(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x8A000000u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+pub fn enc_orr_reg(rd: u32, rn: u32, rm: u32) -> u32 {
+    0xAA000000u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+pub fn enc_eor_reg(rd: u32, rn: u32, rm: u32) -> u32 {
+    0xCA000000u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+pub fn enc_ands_reg(rd: u32, rn: u32, rm: u32) -> u32 {
+    0xEA000000u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+// Conditional Select (64-bit)
+
+pub fn enc_csel(rd: u32, rn: u32, rm: u32, cond: u32) -> u32 {
+    0x9A800000u32
+        | ((rm & 31u32) << 16u32)
+        | ((cond & 0xFu32) << 12u32)
+        | ((rn & 31u32) << 5u32)
+        | (rd & 31u32)
+}
+
+// Branches (PC-relative byte offsets, 4-byte aligned)
+
+@overflow(wrap)
+pub fn enc_b(offset_bytes: i32) -> u32 {
+    let imm26 = ((offset_bytes.to_i64() >> 2i64).to_u32()) & 0x03FFFFFFu32
+    0x14000000u32 | imm26
+}
+
+@overflow(wrap)
+pub fn enc_bl(offset_bytes: i32) -> u32 {
+    let imm26 = ((offset_bytes.to_i64() >> 2i64).to_u32()) & 0x03FFFFFFu32
+    0x94000000u32 | imm26
+}
+
+@overflow(wrap)
+pub fn enc_b_cond(cond: u32, offset_bytes: i32) -> u32 {
+    let imm19 = ((offset_bytes.to_i64() >> 2i64).to_u32()) & 0x7FFFFu32
+    0x54000000u32 | (imm19 << 5u32) | (cond & 0xFu32)
+}
+
+@overflow(wrap)
+pub fn enc_cbz(rt: u32, offset_bytes: i32) -> u32 {
+    let imm19 = ((offset_bytes.to_i64() >> 2i64).to_u32()) & 0x7FFFFu32
+    0xB4000000u32 | (imm19 << 5u32) | (rt & 31u32)
+}
+
+@overflow(wrap)
+pub fn enc_cbnz(rt: u32, offset_bytes: i32) -> u32 {
+    let imm19 = ((offset_bytes.to_i64() >> 2i64).to_u32()) & 0x7FFFFu32
+    0xB5000000u32 | (imm19 << 5u32) | (rt & 31u32)
+}
+
+@overflow(wrap)
+pub fn enc_tbz(rt: u32, bit: u32, offset_bytes: i32) -> u32 {
+    let b5 = (bit >> 5u32) & 1u32
+    let b40 = bit & 31u32
+    let imm14 = ((offset_bytes.to_i64() >> 2i64).to_u32()) & 0x3FFFu32
+    0x36000000u32 | (b5 << 31u32) | (b40 << 19u32) | (imm14 << 5u32) | (rt & 31u32)
+}
+
+@overflow(wrap)
+pub fn enc_tbnz(rt: u32, bit: u32, offset_bytes: i32) -> u32 {
+    let b5 = (bit >> 5u32) & 1u32
+    let b40 = bit & 31u32
+    let imm14 = ((offset_bytes.to_i64() >> 2i64).to_u32()) & 0x3FFFu32
+    0x37000000u32 | (b5 << 31u32) | (b40 << 19u32) | (imm14 << 5u32) | (rt & 31u32)
+}
+
+pub fn enc_br(rn: u32) -> u32 {
+    0xD61F0000u32 | ((rn & 31u32) << 5u32)
+}
+
+pub fn enc_blr(rn: u32) -> u32 {
+    0xD63F0000u32 | ((rn & 31u32) << 5u32)
+}
+
+pub fn enc_ret() -> u32 {
+    0xD65F03C0u32
+}
+
+pub fn enc_ret_reg(rn: u32) -> u32 {
+    0xD65F0000u32 | ((rn & 31u32) << 5u32)
+}
+
+// Load / Store (Unsigned Immediate Offset)
+
+pub fn enc_ldr_uoff(rt: u32, rn: u32, byte_offset: u32) -> u32 {
+    let imm12 = (byte_offset >> 3u32) & 0xFFFu32
+    0xF9400000u32 | (imm12 << 10u32) | ((rn & 31u32) << 5u32) | (rt & 31u32)
+}
+
+pub fn enc_str_uoff(rt: u32, rn: u32, byte_offset: u32) -> u32 {
+    let imm12 = (byte_offset >> 3u32) & 0xFFFu32
+    0xF9000000u32 | (imm12 << 10u32) | ((rn & 31u32) << 5u32) | (rt & 31u32)
+}
+
+pub fn enc_ldrw_uoff(rt: u32, rn: u32, byte_offset: u32) -> u32 {
+    let imm12 = (byte_offset >> 2u32) & 0xFFFu32
+    0xB9400000u32 | (imm12 << 10u32) | ((rn & 31u32) << 5u32) | (rt & 31u32)
+}
+
+pub fn enc_strw_uoff(rt: u32, rn: u32, byte_offset: u32) -> u32 {
+    let imm12 = (byte_offset >> 2u32) & 0xFFFu32
+    0xB9000000u32 | (imm12 << 10u32) | ((rn & 31u32) << 5u32) | (rt & 31u32)
+}
+
+pub fn enc_ldrh_uoff(rt: u32, rn: u32, byte_offset: u32) -> u32 {
+    let imm12 = (byte_offset >> 1u32) & 0xFFFu32
+    0x79400000u32 | (imm12 << 10u32) | ((rn & 31u32) << 5u32) | (rt & 31u32)
+}
+
+pub fn enc_strh_uoff(rt: u32, rn: u32, byte_offset: u32) -> u32 {
+    let imm12 = (byte_offset >> 1u32) & 0xFFFu32
+    0x79000000u32 | (imm12 << 10u32) | ((rn & 31u32) << 5u32) | (rt & 31u32)
+}
+
+pub fn enc_ldrb_uoff(rt: u32, rn: u32, byte_offset: u32) -> u32 {
+    let imm12 = byte_offset & 0xFFFu32
+    0x39400000u32 | (imm12 << 10u32) | ((rn & 31u32) << 5u32) | (rt & 31u32)
+}
+
+pub fn enc_strb_uoff(rt: u32, rn: u32, byte_offset: u32) -> u32 {
+    let imm12 = byte_offset & 0xFFFu32
+    0x39000000u32 | (imm12 << 10u32) | ((rn & 31u32) << 5u32) | (rt & 31u32)
+}
+
+// Load / Store Pair (64-bit)
+
+@overflow(wrap)
+pub fn enc_ldp_post(rt1: u32, rt2: u32, rn: u32, byte_offset: i32) -> u32 {
+    let imm7 = ((byte_offset.to_i64() >> 3i64).to_u32()) & 0x7Fu32
+    0xA8C00000u32 | (imm7 << 15u32) | ((rt2 & 31u32) << 10u32) | ((rn & 31u32) << 5u32) | (rt1 & 31u32)
+}
+
+@overflow(wrap)
+pub fn enc_stp_pre(rt1: u32, rt2: u32, rn: u32, byte_offset: i32) -> u32 {
+    let imm7 = ((byte_offset.to_i64() >> 3i64).to_u32()) & 0x7Fu32
+    0xA9800000u32 | (imm7 << 15u32) | ((rt2 & 31u32) << 10u32) | ((rn & 31u32) << 5u32) | (rt1 & 31u32)
+}
+
+@overflow(wrap)
+pub fn enc_ldp_off(rt1: u32, rt2: u32, rn: u32, byte_offset: i32) -> u32 {
+    let imm7 = ((byte_offset.to_i64() >> 3i64).to_u32()) & 0x7Fu32
+    0xA9400000u32 | (imm7 << 15u32) | ((rt2 & 31u32) << 10u32) | ((rn & 31u32) << 5u32) | (rt1 & 31u32)
+}
+
+@overflow(wrap)
+pub fn enc_stp_off(rt1: u32, rt2: u32, rn: u32, byte_offset: i32) -> u32 {
+    let imm7 = ((byte_offset.to_i64() >> 3i64).to_u32()) & 0x7Fu32
+    0xA9000000u32 | (imm7 << 15u32) | ((rt2 & 31u32) << 10u32) | ((rn & 31u32) << 5u32) | (rt1 & 31u32)
+}
+
+// PC-relative Addressing
+
+@overflow(wrap)
+pub fn enc_adr(rd: u32, offset_bytes: i32) -> u32 {
+    let u = offset_bytes.to_u32()
+    let immlo = u & 3u32
+    let immhi = (u >> 2u32) & 0x7FFFFu32
+    0x10000000u32 | (immlo << 29u32) | (immhi << 5u32) | (rd & 31u32)
+}
+
+@overflow(wrap)
+pub fn enc_adrp(rd: u32, page_offset: i32) -> u32 {
+    let u = page_offset.to_u32()
+    let immlo = u & 3u32
+    let immhi = (u >> 2u32) & 0x7FFFFu32
+    0x90000000u32 | (immlo << 29u32) | (immhi << 5u32) | (rd & 31u32)
+}
+
+// Exception & System
+
+pub fn enc_svc(imm16: u16) -> u32 {
+    0xD4000001u32 | (imm16.to_u32() << 5u32)
+}
+
+pub fn enc_nop() -> u32 {
+    0xD503201Fu32
+}
+
+// Scalar Double-Precision Floating Point (f64, D0..D31)
+
+pub fn enc_fadd_d(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x1E602800u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+pub fn enc_fsub_d(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x1E603800u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+pub fn enc_fmul_d(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x1E600800u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+pub fn enc_fdiv_d(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x1E601800u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+pub fn enc_fmov_d(rd: u32, rn: u32) -> u32 {
+    0x1E604000u32 | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+pub fn enc_fmov_x_to_d(rd: u32, rn: u32) -> u32 {
+    0x9E670000u32 | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+pub fn enc_fmov_d_to_x(rd: u32, rn: u32) -> u32 {
+    0x9E660000u32 | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+pub fn enc_fcmp_d(rn: u32, rm: u32) -> u32 {
+    0x1E602000u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32)
+}
+
+pub fn enc_scvtf_d(rd: u32, rn: u32) -> u32 {
+    0x9E620000u32 | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+pub fn enc_fcvtzs_d(rd: u32, rn: u32) -> u32 {
+    0x9E780000u32 | ((rn & 31u32) << 5u32) | (rd & 31u32)
+}
+
+// Builder for emitting little-endian AArch64 instruction streams
+
+pub struct AsmBuilder {
+    pub words: Vec<u32> = []
+}
+
+pub fn AsmBuilder.new() -> AsmBuilder {
+    AsmBuilder { words: [] }
+}
+
+pub fn AsmBuilder.emit(mut b: AsmBuilder, insn: u32) {
+    b.words.push(insn)
+}
+
+pub fn AsmBuilder.len_words(b: AsmBuilder) -> u64 {
+    b.words.len()
+}
+
+pub fn AsmBuilder.pos_bytes(b: AsmBuilder) -> u32 {
+    (b.words.len() * 4u64).to_u32()
+}
+
+pub fn AsmBuilder.patch(mut b: AsmBuilder, word_idx: u64, insn: u32) {
+    if word_idx < b.words.len() {
+        b.words[word_idx] = insn
+    }
+}
+
+pub fn AsmBuilder.emit_mov_u64(mut b: AsmBuilder, rd: u32, val: u64) {
+    let lo0 = (val & 0xFFFFu64).to_u32()
+    let lo1 = ((val >> 16u64) & 0xFFFFu64).to_u32()
+    let lo2 = ((val >> 32u64) & 0xFFFFu64).to_u32()
+    let lo3 = ((val >> 48u64) & 0xFFFFu64).to_u32()
+    b.emit(enc_movz(rd, lo0, 0u32))
+    if lo1 != 0u32 {
+        b.emit(enc_movk(rd, lo1, 1u32))
+    }
+    if lo2 != 0u32 {
+        b.emit(enc_movk(rd, lo2, 2u32))
+    }
+    if lo3 != 0u32 {
+        b.emit(enc_movk(rd, lo3, 3u32))
+    }
+}
+
+pub fn AsmBuilder.to_bytes(b: AsmBuilder) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(b.words.len() * 4u64)
+    for w in b.words {
+        out.push((w & 0xFFu32).to_u8())
+        out.push(((w >> 8u32) & 0xFFu32).to_u8())
+        out.push(((w >> 16u32) & 0xFFu32).to_u8())
+        out.push(((w >> 24u32) & 0xFFu32).to_u8())
+    }
+    out
+}

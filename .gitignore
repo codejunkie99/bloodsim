@@ -1,0 +1,5 @@
+.blood/
+build/
+bloodsim
+/tmp/
+*.tmp

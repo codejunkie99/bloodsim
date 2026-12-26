@@ -1,0 +1,600 @@
+namespace bloodsim.render
+
+// Comprehensive test suite for font, SF Symbols, layout, Accessibility tree,
+// CoreAnimation / Liquid Glass rasterizer, and PNG encoding.
+
+priv fn build_showcase_tree() -> bloodsim.types.UiTree {
+    let t = bloodsim.types.UiTree.new("BloodSim Demo", "com.bloodsim.demo")
+
+    let root = t.add(move bloodsim.types.UiNode {
+        kind: .Root
+        pad_x: 16u32
+        pad_y: 12u32
+        spacing: 12u32
+    })
+    t.root = root
+
+    let nav = t.add(move bloodsim.types.UiNode {
+        kind: .NavigationStack
+        label: "BloodSim"
+        spacing: 12u32
+    })
+    t.attach(root, nav)
+
+    // Liquid Glass Hero Card
+    let card = t.add(move bloodsim.types.UiNode {
+        kind: .Card
+        has_glass: true
+        corner_radius: 20u32
+        pad_x: 16u32
+        pad_y: 14u32
+        spacing: 10u32
+        align: .Center
+    })
+    t.attach(nav, card)
+
+    let badge_row = t.add(move bloodsim.types.UiNode {
+        kind: .HStack
+        spacing: 8u32
+        align: .Center
+    })
+    t.attach(card, badge_row)
+
+    let sym_icon = t.add(move bloodsim.types.UiNode {
+        kind: .Image
+        symbol: "swift"
+        font_size: 24u32
+        fg: bloodsim.types.SimColor.rgb(255u8, 108u8, 46u8)
+    })
+    t.attach(badge_row, sym_icon)
+
+    let badge = t.add(move bloodsim.types.UiNode {
+        kind: .Badge
+        label: "iOS 27.2"
+        identifier: "os_badge"
+    })
+    t.attach(badge_row, badge)
+
+    let counter_txt = t.add(move bloodsim.types.UiNode {
+        kind: .Text
+        label: "Count: 42"
+        identifier: "counter_label"
+        font_size: 28u32
+        weight: .Bold
+        align: .Center
+    })
+    t.attach(card, counter_txt)
+
+    let prog = t.add(move bloodsim.types.UiNode {
+        kind: .ProgressView
+        label: "Simulation Progress"
+        progress: 72u32
+        fg: bloodsim.types.SimColor.rgb(52u8, 199u8, 89u8)
+    })
+    t.attach(card, prog)
+
+    // Interactive Button Row (HStack)
+    let btn_row = t.add(move bloodsim.types.UiNode {
+        kind: .HStack
+        spacing: 12u32
+        align: .Center
+    })
+    t.attach(nav, btn_row)
+
+    let btn_dec = t.add(move bloodsim.types.UiNode {
+        kind: .Button
+        label: "Decrement"
+        identifier: "btn_dec"
+        symbol: "minus"
+        action: "exec:count -= 1"
+        has_bg: true
+        bg: bloodsim.types.SimColor.rgb(255u8, 69u8, 58u8)
+        corner_radius: 14u32
+        flex: true
+    })
+    t.attach(btn_row, btn_dec)
+
+    let btn_inc = t.add(move bloodsim.types.UiNode {
+        kind: .Button
+        label: "Increment"
+        identifier: "btn_inc"
+        symbol: "plus"
+        action: "exec:count += 1"
+        has_gradient: true
+        bg: bloodsim.types.SimColor.rgb(10u8, 132u8, 255u8)
+        bg2: bloodsim.types.SimColor.rgb(94u8, 92u8, 230u8)
+        corner_radius: 14u32
+        flex: true
+    })
+    t.attach(btn_row, btn_inc)
+
+    // Grouped Settings List with TextField, Toggle, Slider, Divider, ZStack/Shapes
+    let list = t.add(move bloodsim.types.UiNode {
+        kind: .List
+        spacing: 10u32
+    })
+    t.attach(nav, list)
+
+    let field = t.add(move bloodsim.types.UiNode {
+        kind: .TextField
+        label: "Enter device note"
+        value: "Liquid Glass"
+        identifier: "note_input"
+        action: "input:note"
+    })
+    t.attach(list, field)
+
+    let div = t.add(move bloodsim.types.UiNode {
+        kind: .Divider
+    })
+    t.attach(list, div)
+
+    let tog = t.add(move bloodsim.types.UiNode {
+        kind: .Toggle
+        label: "Hardware Metal"
+        identifier: "metal_toggle"
+        toggled: true
+        action: "toggle:metal"
+    })
+    t.attach(list, tog)
+
+    let sld = t.add(move bloodsim.types.UiNode {
+        kind: .Slider
+        label: "Opacity"
+        identifier: "opacity_slider"
+        progress: 65u32
+        action: "slider:opacity"
+    })
+    t.attach(list, sld)
+
+    // ZStack with RoundedRect + Circle + Spacer
+    let z = t.add(move bloodsim.types.UiNode {
+        kind: .ZStack
+        fixed_h: 56u32
+        flex: true
+    })
+    t.attach(nav, z)
+
+    let rr = t.add(move bloodsim.types.UiNode {
+        kind: .RoundedRect
+        has_gradient: true
+        bg: bloodsim.types.SimColor.rgb(48u8, 176u8, 199u8)
+        bg2: bloodsim.types.SimColor.rgb(88u8, 86u8, 214u8)
+        corner_radius: 14u32
+        fixed_h: 48u32
+        flex: true
+    })
+    t.attach(z, rr)
+
+    let circ = t.add(move bloodsim.types.UiNode {
+        kind: .Circle
+        fixed_w: 32u32
+        fixed_h: 32u32
+        has_bg: true
+        bg: bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 220u8)
+    })
+    t.attach(z, circ)
+
+    let sp = t.add(move bloodsim.types.UiNode {
+        kind: .Spacer
+    })
+    t.attach(nav, sp)
+
+    let scroll = t.add(move bloodsim.types.UiNode {
+        kind: .ScrollView
+        fixed_h: 36u32
+    })
+    t.attach(nav, scroll)
+
+    let footer = t.add(move bloodsim.types.UiNode {
+        kind: .Text
+        label: "Pure Safe Blood Engine"
+        font_size: 13u32
+        align: .Center
+    })
+    t.attach(scroll, footer)
+
+    t
+}
+
+priv fn count_distinct_sampled_colors(pixels: [u8], w: u32, h: u32) -> u64 {
+    let seen: Set<u32> = Set.new()
+    let step_y = if h > 64u32 { h / 64u32 } else { 1u32 }
+    let step_x = if w > 64u32 { w / 64u32 } else { 1u32 }
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let idx = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+            let key = (pixels[idx].to_u32() << 16u32) | (pixels[idx + 1u64].to_u32() << 8u32) | pixels[idx + 2u64].to_u32()
+            seen.insert(key)
+            x = x + step_x
+        }
+        y = y + step_y
+    }
+    seen.len()
+}
+
+priv fn mean_luma_interior(pixels: [u8], w: u32, h: u32) -> u64 {
+    let sum: u64 = 0u64
+    let count: u64 = 0u64
+    let y0 = h / 4u32
+    let y1 = (h * 3u32) / 4u32
+    let x0 = w / 4u32
+    let x1 = (w * 3u32) / 4u32
+    let step = 8u32
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let idx = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+            let lum = (pixels[idx].to_u64() * 77u64 + pixels[idx + 1u64].to_u64() * 150u64 + pixels[idx + 2u64].to_u64() * 29u64) >> 8u64
+            sum = sum + lum
+            count = count + 1u64
+            x = x + step
+        }
+        y = y + step
+    }
+    if count == 0u64 { 0u64 } else { sum / count }
+}
+
+priv fn assert_png_valid(png: [u8], want_w: u32, want_h: u32) {
+    // PNG signature: 89 50 4E 47 0D 0A 1A 0A
+    assert png.len() > 64u64
+    assert png[0u64] == 0x89u8
+    assert png[1u64] == 0x50u8
+    assert png[2u64] == 0x4Eu8
+    assert png[3u64] == 0x47u8
+    assert png[4u64] == 0x0Du8
+    assert png[5u64] == 0x0Au8
+    assert png[6u64] == 0x1Au8
+    assert png[7u64] == 0x0Au8
+    // IHDR chunk width (bytes 16..20 BE) and height (bytes 20..24 BE)
+    let pw = (png[16u64].to_u32() << 24u32) | (png[17u64].to_u32() << 16u32) | (png[18u64].to_u32() << 8u32) | png[19u64].to_u32()
+    let ph = (png[20u64].to_u32() << 24u32) | (png[21u64].to_u32() << 16u32) | (png[22u64].to_u32() << 8u32) | png[23u64].to_u32()
+    assert pw == want_w
+    assert ph == want_h
+}
+
+test "font_full_ascii_and_bold_rendering" {
+    // Verify space is empty and every printable non-space ASCII char 33..126 has lit pixels
+    let space_bits: u32 = 0u32
+    for row in 0u32..7u32 {
+        space_bits = space_bits + glyph_row_bits(32u8, row).to_u32()
+    }
+    assert space_bits == 0u32
+
+    for ch in 33u8..=126u8 {
+        let lit: u32 = 0u32
+        for row in 0u32..7u32 {
+            lit = lit + glyph_row_bits(ch, row).to_u32()
+        }
+        assert lit > 0u32
+    }
+
+    // Measure text checks
+    let empty_dims = measure_text_px("", 16u32)
+    assert empty_dims.0 == 0u32
+    assert empty_dims.1 == 0u32
+
+    let d1 = measure_text_px("Hello", 16u32)
+    let d2 = measure_text_px("Hello", 32u32)
+    let d_ml = measure_text_px("Line 1\nLine Two", 24u32)
+    assert d1.0 > 0u32
+    assert d1.1 > 0u32
+    assert d2.0 > d1.0
+    assert d2.1 > d1.1
+    assert d_ml.1 > d1.1
+
+    // Faux-bold renders strictly more non-zero pixels than Regular
+    let w = 160u32
+    let h = 48u32
+    let buf_reg = std.Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4u64)
+    let buf_bold = std.Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4u64)
+    let white = bloodsim.types.SimColor.rgb(255u8, 255u8, 255u8)
+    draw_text_px(mut buf_reg, w, h, 8i32, 8i32, "BloodSim 27", 32u32, .Regular, white)
+    draw_text_px(mut buf_bold, w, h, 8i32, 8i32, "BloodSim 27", 32u32, .Bold, white)
+
+    let reg_lit: u64 = 0u64
+    let bold_lit: u64 = 0u64
+    for i in 0u64..(w.to_u64() * h.to_u64()) {
+        if buf_reg[i * 4u64 + 3u64] > 0u8 { reg_lit = reg_lit + 1u64 }
+        if buf_bold[i * 4u64 + 3u64] > 0u8 { bold_lit = bold_lit + 1u64 }
+    }
+    assert reg_lit > 100u64
+    assert bold_lit > reg_lit
+}
+
+test "sf_symbols_all_18_crisp_vector_render" {
+    let syms: Vec<str> = [
+        "gear",
+        "plus",
+        "minus",
+        "play.fill",
+        "heart.fill",
+        "star.fill",
+        "checkmark",
+        "magnifyingglass",
+        "house.fill",
+        "bolt.fill",
+        "iphone",
+        "cpu",
+        "sparkles",
+        "bell.fill",
+        "wifi",
+        "trash",
+        "chevron.right",
+        "swift",
+    ]
+    let white = bloodsim.types.SimColor.rgb(255u8, 255u8, 255u8)
+    for sym in syms {
+        assert sf_symbol_supported(sym)
+        let buf = std.Vec.zeroed_u8(48u64 * 48u64 * 4u64)
+        draw_sf_symbol(mut buf, 48u32, 48u32, 24i32, 24i32, 36u32, sym, white)
+        let lit: u64 = 0u64
+        for p in 0u64..(48u64 * 48u64) {
+            if buf[p * 4u64 + 3u64] > 128u8 {
+                lit = lit + 1u64
+            }
+        }
+        assert lit > 20u64
+    }
+}
+
+test "layout_accessibility_hit_test_find_and_format" {
+    let tree = build_showcase_tree()
+    let spec = bloodsim.types.device_spec(.IPhone17Pro)
+    let laid = layout_tree(tree, "iPhone 17 Pro", spec, .Dark)
+
+    assert laid.boxes.len() == tree.nodes.len()
+    assert laid.snapshot.device_name == "iPhone 17 Pro"
+    assert laid.snapshot.width_pt == 402u32
+    assert laid.snapshot.height_pt == 874u32
+    assert laid.snapshot.bundle_id == "com.bloodsim.demo"
+    assert laid.snapshot.elements.len() >= 8u64
+
+    // Verify stable @e1, @e2, ... refs and safe area bounds
+    assert laid.snapshot.elements[0u64].ref_id == "@e1"
+    assert laid.snapshot.elements[1u64].ref_id == "@e2"
+    for el in laid.snapshot.elements {
+        assert el.frame.y >= spec.safe_top_pt.to_i32()
+        assert el.frame.x >= 0i32
+        assert el.frame.x + el.frame.w <= spec.width_pt.to_i32()
+    }
+
+    // find_element by @eN, exact identifier, exact label, case-insensitive, and substring
+    let by_ref = find_element(laid.snapshot, "@e1")
+    assert by_ref.is_some()
+
+    let inc_by_id = find_element(laid.snapshot, "btn_inc")
+    assert inc_by_id.is_some()
+    let .Some(inc_node) = inc_by_id else { assert false; return }
+    assert inc_node.role == "button"
+    assert inc_node.label == "Increment"
+    assert inc_node.interactive
+
+    let inc_by_lbl = find_element(laid.snapshot, "Increment")
+    assert inc_by_lbl.is_some()
+    let inc_by_sub = find_element(laid.snapshot, "Increm")
+    assert inc_by_sub.is_some()
+    let missing = find_element(laid.snapshot, "nonexistent_xyz_999")
+    assert missing.is_none()
+
+    // hit_test on Increment button center must return the Increment button
+    let hit = hit_test(laid.snapshot, inc_node.frame.center_x(), inc_node.frame.center_y())
+    assert hit.is_some()
+    let .Some(hit_node) = hit else { assert false; return }
+    assert hit_node.identifier == "btn_inc"
+    assert hit_node.label == "Increment"
+
+    // hit_test on Toggle center must return Toggle
+    let .Some(tog_node) = find_element(laid.snapshot, "metal_toggle") else { assert false; return }
+    assert tog_node.value == "on"
+    let .Some(tog_hit) = hit_test(laid.snapshot, tog_node.frame.center_x(), tog_node.frame.center_y()) else { assert false; return }
+    assert tog_hit.identifier == "metal_toggle"
+
+    // hit_test outside screen returns None
+    assert hit_test(laid.snapshot, -50i32, -50i32).is_none()
+
+    // format_snapshot_text format check
+    let text = format_snapshot_text(laid.snapshot)
+    assert text.starts_with("device iPhone 17 Pro · 402x874 pt · front com.bloodsim.demo")
+    assert text.contains("button \"Increment\"")
+    assert text.contains("@e1 ")
+}
+
+test "render_iphone17pro_dark_and_light_png" {
+    let tree = build_showcase_tree()
+    let spec = bloodsim.types.device_spec(.IPhone17Pro)
+    let sb = bloodsim.types.StatusBar {}
+
+    let dark_frame = render_frame(tree, "iPhone 17 Pro", spec, .Dark, sb, 1.0f32)
+    assert dark_frame.width_px == 804u32
+    assert dark_frame.height_px == 1748u32
+    assert dark_frame.pixels.len() == 804u64 * 1748u64 * 4u64
+
+    // Rounded display corner clipping: pixel (0, 0) must be transparent (alpha == 0)
+    assert dark_frame.pixels[3u64] == 0u8
+    // Dynamic Island center pixel (~402px, 56px) must be opaque black (0, 0, 0, 255)
+    let di_idx = (56u64 * 804u64 + 402u64) * 4u64
+    assert dark_frame.pixels[di_idx] == 0u8
+    assert dark_frame.pixels[di_idx + 1u64] == 0u8
+    assert dark_frame.pixels[di_idx + 2u64] == 0u8
+    assert dark_frame.pixels[di_idx + 3u64] == 255u8
+
+    // Non-uniform rich visual pixel content
+    let dark_colors = count_distinct_sampled_colors(dark_frame.pixels.view_of(), dark_frame.width_px, dark_frame.height_px)
+    assert dark_colors > 25u64
+
+    let dark_png = encode_png(dark_frame)?
+    assert_png_valid(dark_png.view_of(), 804u32, 1748u32)
+
+    // Light mode renders brighter interior and valid PNG
+    let light_frame = render_frame(tree, "iPhone 17 Pro", spec, .Light, sb, 1.0f32)
+    let light_colors = count_distinct_sampled_colors(light_frame.pixels.view_of(), light_frame.width_px, light_frame.height_px)
+    assert light_colors > 25u64
+
+    let dark_luma = mean_luma_interior(dark_frame.pixels.view_of(), dark_frame.width_px, dark_frame.height_px)
+    let light_luma = mean_luma_interior(light_frame.pixels.view_of(), light_frame.width_px, light_frame.height_px)
+    assert light_luma > dark_luma + 40u64
+
+    let light_png = encode_png(light_frame)?
+    assert_png_valid(light_png.view_of(), 804u32, 1748u32)
+}
+
+test "render_ipad_pro_13_and_apple_watch_ultra_3" {
+    let tree = build_showcase_tree()
+    let sb = bloodsim.types.StatusBar { time_text: "9:41", battery_pct: 88u8, wifi_bars: 3u8, signal_bars: 4u8, carrier: "5G" }
+
+    // iPad Pro 13-inch (1032x1376 @ 1x)
+    let ipad_spec = bloodsim.types.device_spec(.IPadPro13)
+    let ipad_frame = render_frame(tree, "iPad Pro 13-inch", ipad_spec, .Dark, sb, 1.0f32)
+    assert ipad_frame.width_px == 1032u32
+    assert ipad_frame.height_px == 1376u32
+    assert ipad_frame.pixels[3u64] == 0u8
+    assert count_distinct_sampled_colors(ipad_frame.pixels.view_of(), ipad_frame.width_px, ipad_frame.height_px) > 20u64
+    let ipad_png = encode_png(ipad_frame)?
+    assert_png_valid(ipad_png.view_of(), 1032u32, 1376u32)
+    assert format_snapshot_text(ipad_frame.snapshot).starts_with("device iPad Pro 13-inch · 1032x1376 pt")
+
+    // Apple Watch Ultra 3 (211x257 @ 2x = 422x514 px)
+    let watch_spec = bloodsim.types.device_spec(.AppleWatchUltra3)
+    let watch_frame = render_frame(tree, "Apple Watch Ultra 3", watch_spec, .Dark, sb, 1.0f32)
+    assert watch_frame.width_px == 422u32
+    assert watch_frame.height_px == 514u32
+    assert watch_frame.pixels[3u64] == 0u8
+    assert count_distinct_sampled_colors(watch_frame.pixels.view_of(), watch_frame.width_px, watch_frame.height_px) > 15u64
+    let watch_png = encode_png(watch_frame)?
+    assert_png_valid(watch_png.view_of(), 422u32, 514u32)
+    assert format_snapshot_text(watch_frame.snapshot).starts_with("device Apple Watch Ultra 3 · 211x257 pt")
+}
+
+test "spring_animation_and_png_error_handling" {
+    let tree = build_showcase_tree()
+    let spec = bloodsim.types.device_spec(.AppleWatchUltra3)
+    let sb = bloodsim.types.StatusBar {}
+
+    // anim_t = 0.25 vs 1.0 must produce visually distinct pixels via motion.ease_at
+    let f_mid = render_frame(tree, "Watch", spec, .Dark, sb, 0.25f32)
+    let f_end = render_frame(tree, "Watch", spec, .Dark, sb, 1.0f32)
+    let diff_bytes: u64 = 0u64
+    for i in 0u64..f_mid.pixels.len() {
+        if f_mid.pixels[i] != f_end.pixels[i] {
+            diff_bytes = diff_bytes + 1u64
+        }
+    }
+    assert diff_bytes > 500u64
+
+    // encode_png rejects empty frames and mismatched buffer sizes
+    let empty = RenderedFrame {
+        width_px: 0u32
+        height_px: 0u32
+        pixels: []
+        snapshot: bloodsim.types.FrameSnapshot {}
+    }
+    let got_empty = try {
+        let _ = encode_png(empty)?
+        false
+    } catch {
+        RenderError.EmptyFrame => true
+        RenderError.InvalidBufferLen { .. } | RenderError.ImageMalformed | RenderError.ImageUnsupported | RenderError.ImagePixelLimit { .. } => false
+    }
+    assert got_empty
+
+    let bad_buf = RenderedFrame {
+        width_px: 4u32
+        height_px: 4u32
+        pixels: [0u8, 0u8, 0u8]
+        snapshot: bloodsim.types.FrameSnapshot {}
+    }
+    let got_bad_len = try {
+        let _ = encode_png(bad_buf)?
+        false
+    } catch {
+        RenderError.InvalidBufferLen { .. } => true
+        RenderError.EmptyFrame | RenderError.ImageMalformed | RenderError.ImageUnsupported | RenderError.ImagePixelLimit { .. } => false
+    }
+    assert got_bad_len
+}
+
+test "button_child_label_lifting_and_nested_hit_test" {
+    let t = bloodsim.types.UiTree.new("SpringBoard", "com.apple.springboard")
+    let root = t.add(move bloodsim.types.UiNode {
+        kind: .Root
+        pad_x: 16u32
+        pad_y: 16u32
+        spacing: 12u32
+    })
+    t.root = root
+
+    let card = t.add(move bloodsim.types.UiNode {
+        kind: .Card
+        label: "Apps Container"
+        has_glass: true
+        spacing: 10u32
+    })
+    t.attach(root, card)
+
+    // SpringBoard-style app icon button whose label lives in a child Text node
+    let btn = t.add(move bloodsim.types.UiNode {
+        kind: .Button
+        identifier: "app_settings"
+        action: "open_app:com.apple.Preferences"
+        fixed_w: 84u32
+        fixed_h: 84u32
+        has_glass: true
+    })
+    t.attach(card, btn)
+
+    let icon = t.add(move bloodsim.types.UiNode {
+        kind: .Image
+        symbol: "gear"
+        font_size: 28u32
+    })
+    t.attach(btn, icon)
+
+    let caption = t.add(move bloodsim.types.UiNode {
+        kind: .Text
+        label: "Settings"
+        font_size: 12u32
+        align: .Center
+    })
+    t.attach(btn, caption)
+
+    let spec = bloodsim.types.device_spec(.IPhone17Pro)
+    let laid = layout_tree(t, "iPhone 17 Pro", spec, .Dark)
+
+    // Button lifted "Settings" from child Text and suppressed duplicate non-interactive child AX clutter
+    let .Some(btn_ax) = find_element(laid.snapshot, "Settings") else { assert false; return }
+    assert btn_ax.role == "button"
+    assert btn_ax.identifier == "app_settings"
+    assert btn_ax.interactive
+
+    // hit_test on the Settings button prefers interactive Button over enclosing labeled Card
+    let .Some(hit) = hit_test(laid.snapshot, btn_ax.frame.center_x(), btn_ax.frame.center_y()) else { assert false; return }
+    assert hit.role == "button"
+    assert hit.identifier == "app_settings"
+}
+
+test "zero_corner_devices_and_empty_tree_safety" {
+    let empty_tree = bloodsim.types.UiTree.new("Empty", "com.bloodsim.empty")
+    let sb = bloodsim.types.StatusBar {}
+
+    // iPhone SE (corner_radius_pt == 0 -> opaque corner pixel and valid RGB8 PNG)
+    let se_spec = bloodsim.types.device_spec(.IPhoneSE)
+    let se_frame = render_frame(empty_tree, "iPhone SE", se_spec, .Light, sb, 1.0f32)
+    assert se_frame.width_px == 750u32
+    assert se_frame.height_px == 1334u32
+    assert se_frame.pixels[3u64] == 255u8
+    let se_png = encode_png(se_frame)?
+    assert_png_valid(se_png.view_of(), 750u32, 1334u32)
+
+    // Apple TV 4K (960x540 @ 1x, no status bar / no corner clip)
+    let tv_spec = bloodsim.types.device_spec(.AppleTV4K)
+    let tv_frame = render_frame(build_showcase_tree(), "Apple TV 4K", tv_spec, .Dark, sb, 1.0f32)
+    assert tv_frame.width_px == 960u32
+    assert tv_frame.height_px == 540u32
+    assert tv_frame.pixels[3u64] == 255u8
+    let tv_png = encode_png(tv_frame)?
+    assert_png_valid(tv_png.view_of(), 960u32, 540u32)
+}

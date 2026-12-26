@@ -1,0 +1,758 @@
+namespace bloodsim.macho
+
+priv fn push_u32_e(mut b: std.bytes.Bytes, v: u32, big_endian: bool) {
+    if big_endian {
+        b.push_u32_be(v)
+    } else {
+        b.push_u32_le(v)
+    }
+}
+
+priv fn push_u64_e(mut b: std.bytes.Bytes, v: u64, big_endian: bool) {
+    if big_endian {
+        b.push_u64_be(v)
+    } else {
+        b.push_u64_le(v)
+    }
+}
+
+priv fn push_fixed_name16(mut b: std.bytes.Bytes, name: str) {
+    let i = 0u64
+    while i < 16u64 {
+        if i < name.len() {
+            b.push_byte(name.byte(i))
+        } else {
+            b.push_byte(0u8)
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn build_segment_cmd(
+    name: str,
+    vmaddr: u64,
+    vmsize: u64,
+    fileoff: u64,
+    filesize: u64,
+    maxprot: u32,
+    initprot: u32,
+    big_endian: bool,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    push_u32_e(mut b, LC_SEGMENT_64, big_endian)
+    push_u32_e(mut b, 72u32, big_endian)
+    push_fixed_name16(mut b, name)
+    push_u64_e(mut b, vmaddr, big_endian)
+    push_u64_e(mut b, vmsize, big_endian)
+    push_u64_e(mut b, fileoff, big_endian)
+    push_u64_e(mut b, filesize, big_endian)
+    push_u32_e(mut b, maxprot, big_endian)
+    push_u32_e(mut b, initprot, big_endian)
+    push_u32_e(mut b, 0u32, big_endian) // nsects
+    push_u32_e(mut b, 0u32, big_endian) // flags
+    b.into_vec()
+}
+
+priv fn build_dylib_cmd(cmd: u32, path: str, big_endian: bool) -> Vec<u8> {
+    let raw_len = 24u64 + path.len() + 1u64
+    let aligned = ((raw_len + 7u64) / 8u64) * 8u64
+    let b = std.bytes.Bytes.new()
+    push_u32_e(mut b, cmd, big_endian)
+    push_u32_e(mut b, aligned.to_u32(), big_endian)
+    push_u32_e(mut b, 24u32, big_endian) // name offset
+    push_u32_e(mut b, 2u32, big_endian)  // timestamp
+    push_u32_e(mut b, 0x00010000u32, big_endian) // current_version
+    push_u32_e(mut b, 0x00010000u32, big_endian) // compatibility_version
+    b.push_str(path)
+    b.push_byte(0u8)
+    while b.len() < aligned {
+        b.push_byte(0u8)
+    }
+    b.into_vec()
+}
+
+priv fn build_build_version_cmd(platform: u32, minos: u32, sdk: u32, big_endian: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    push_u32_e(mut b, LC_BUILD_VERSION, big_endian)
+    push_u32_e(mut b, 24u32, big_endian)
+    push_u32_e(mut b, platform, big_endian)
+    push_u32_e(mut b, minos, big_endian)
+    push_u32_e(mut b, sdk, big_endian)
+    push_u32_e(mut b, 0u32, big_endian) // ntools
+    b.into_vec()
+}
+
+priv fn build_main_cmd(entryoff: u64, stacksize: u64, big_endian: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    push_u32_e(mut b, LC_MAIN, big_endian)
+    push_u32_e(mut b, 24u32, big_endian)
+    push_u64_e(mut b, entryoff, big_endian)
+    push_u64_e(mut b, stacksize, big_endian)
+    b.into_vec()
+}
+
+priv fn build_uuid_cmd(big_endian: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    push_u32_e(mut b, LC_UUID, big_endian)
+    push_u32_e(mut b, 24u32, big_endian)
+    let uuid_bytes: [u8] = [
+        0x11u8, 0x22u8, 0x33u8, 0x44u8,
+        0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        0x99u8, 0xAAu8, 0xBBu8, 0xCCu8,
+        0xDDu8, 0xEEu8, 0xFFu8, 0x01u8,
+    ]
+    b.push_bytes(uuid_bytes)
+    b.into_vec()
+}
+
+priv fn build_codesig_cmd(big_endian: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    push_u32_e(mut b, LC_CODE_SIGNATURE, big_endian)
+    push_u32_e(mut b, 16u32, big_endian)
+    push_u32_e(mut b, 0x1000u32, big_endian)
+    push_u32_e(mut b, 0x200u32, big_endian)
+    b.into_vec()
+}
+
+priv fn build_enc64_cmd(cryptid: u32, big_endian: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    push_u32_e(mut b, LC_ENCRYPTION_INFO_64, big_endian)
+    push_u32_e(mut b, 24u32, big_endian)
+    push_u32_e(mut b, 0x4000u32, big_endian) // cryptoff
+    push_u32_e(mut b, 0x4000u32, big_endian) // cryptsize
+    push_u32_e(mut b, cryptid, big_endian)
+    push_u32_e(mut b, 0u32, big_endian)      // pad
+    b.into_vec()
+}
+
+priv fn build_test_macho(
+    cpu_type: u32,
+    platform: u32,
+    cryptid: u32,
+    include_enc: bool,
+    include_sig: bool,
+    include_build_ver: bool,
+    big_endian: bool,
+) -> Vec<u8> {
+    let cmds = std.bytes.Bytes.new()
+    let ncmds = 0u32
+
+    let seg0 = build_segment_cmd("__PAGEZERO", 0u64, 0x100000000u64, 0u64, 0u64, 0u32, 0u32, big_endian)
+    cmds.push_bytes(seg0)
+    ncmds = ncmds + 1u32
+
+    let seg1 = build_segment_cmd("__TEXT", 0x100000000u64, 0x4000u64, 0u64, 0x4000u64, 5u32, 5u32, big_endian)
+    cmds.push_bytes(seg1)
+    ncmds = ncmds + 1u32
+
+    if include_build_ver {
+        // minOS 17.4.1 = (17 << 16) | (4 << 8) | 1, SDK 18.0 = (18 << 16)
+        let bv = build_build_version_cmd(platform, 0x00110401u32, 0x00120000u32, big_endian)
+        cmds.push_bytes(bv)
+        ncmds = ncmds + 1u32
+    }
+
+    let main_c = build_main_cmd(0x4000u64, 0u64, big_endian)
+    cmds.push_bytes(main_c)
+    ncmds = ncmds + 1u32
+
+    let uuid_c = build_uuid_cmd(big_endian)
+    cmds.push_bytes(uuid_c)
+    ncmds = ncmds + 1u32
+
+    let d1 = build_dylib_cmd(LC_LOAD_DYLIB, "/usr/lib/libSystem.B.dylib", big_endian)
+    cmds.push_bytes(d1)
+    ncmds = ncmds + 1u32
+
+    let d2 = build_dylib_cmd(LC_LOAD_WEAK_DYLIB, "/System/Library/Frameworks/SwiftUI.framework/SwiftUI", big_endian)
+    cmds.push_bytes(d2)
+    ncmds = ncmds + 1u32
+
+    if include_enc {
+        let enc_c = build_enc64_cmd(cryptid, big_endian)
+        cmds.push_bytes(enc_c)
+        ncmds = ncmds + 1u32
+    }
+
+    if include_sig {
+        let sig_c = build_codesig_cmd(big_endian)
+        cmds.push_bytes(sig_c)
+        ncmds = ncmds + 1u32
+    }
+
+    let out = std.bytes.Bytes.new()
+    // 64-bit Mach-O header (32 bytes)
+    push_u32_e(mut out, MH_MAGIC_64, big_endian)
+    push_u32_e(mut out, cpu_type, big_endian)
+    push_u32_e(mut out, 0u32, big_endian)      // cpu_subtype
+    push_u32_e(mut out, 2u32, big_endian)      // MH_EXECUTE
+    push_u32_e(mut out, ncmds, big_endian)
+    push_u32_e(mut out, cmds.len().to_u32(), big_endian)
+    push_u32_e(mut out, 0x00200085u32, big_endian) // flags
+    push_u32_e(mut out, 0u32, big_endian)      // reserved
+    out.push_bytes(cmds.view_of())
+    out.into_vec()
+}
+
+priv fn build_fat_two(cpu0: u32, slice0: [u8], cpu1: u32, slice1: [u8]) -> Vec<u8> {
+    let header_len = 8u64 + 40u64 // magic + nfat + 2 * 20
+    let off0 = 64u64
+    let off1 = off0 + slice0.len()
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(FAT_MAGIC)
+    out.push_u32_be(2u32)
+    // fat_arch 0
+    out.push_u32_be(cpu0)
+    out.push_u32_be(0u32)
+    out.push_u32_be(off0.to_u32())
+    out.push_u32_be(slice0.len().to_u32())
+    out.push_u32_be(14u32)
+    // fat_arch 1
+    out.push_u32_be(cpu1)
+    out.push_u32_be(0u32)
+    out.push_u32_be(off1.to_u32())
+    out.push_u32_be(slice1.len().to_u32())
+    out.push_u32_be(14u32)
+    while out.len() < off0 {
+        out.push_byte(0u8)
+    }
+    out.push_bytes(slice0)
+    out.push_bytes(slice1)
+    // Suppress unused warning on header_len check
+    assert header_len <= off0
+    out.into_vec()
+}
+
+priv fn build_fat_one(cpu0: u32, slice0: [u8]) -> Vec<u8> {
+    let off0 = 64u64
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(FAT_MAGIC)
+    out.push_u32_be(1u32)
+    out.push_u32_be(cpu0)
+    out.push_u32_be(0u32)
+    out.push_u32_be(off0.to_u32())
+    out.push_u32_be(slice0.len().to_u32())
+    out.push_u32_be(14u32)
+    while out.len() < off0 {
+        out.push_byte(0u8)
+    }
+    out.push_bytes(slice0)
+    out.into_vec()
+}
+
+priv fn push_bplist_ascii(mut buf: std.bytes.Bytes, s: str) {
+    let n = s.len()
+    if n < 15u64 {
+        buf.push_byte((0x50u64 | n).to_u8())
+    } else {
+        buf.push_byte(0x5Fu8)
+        buf.push_byte(0x10u8)
+        buf.push_byte(n.to_u8())
+    }
+    buf.push_str(s)
+}
+
+priv fn build_test_bplist() -> Vec<u8> {
+    // Construct a real bplist00 binary plist with:
+    // obj 0: root dict (8 entries)
+    // keys 1..8, values 9..16, array items 17..18, nested dict key/val 19..20
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("bplist00")
+    let offsets: Vec<u64> = []
+
+    // obj 0: root dict with 8 entries -> keys 1..8, vals 9..16
+    offsets.push(buf.len())
+    buf.push_byte(0xD8u8)
+    let k = 1u8
+    while k <= 8u8 {
+        buf.push_byte(k)
+        k = k + 1u8
+    }
+    let v = 9u8
+    while v <= 16u8 {
+        buf.push_byte(v)
+        v = v + 1u8
+    }
+
+    // obj 1..8: keys
+    offsets.push(buf.len())
+    push_bplist_ascii(mut buf, "CFBundleIdentifier")       // 1
+    offsets.push(buf.len())
+    push_bplist_ascii(mut buf, "CFBundleDisplayName")      // 2
+    offsets.push(buf.len())
+    push_bplist_ascii(mut buf, "CFBundleExecutable")       // 3
+    offsets.push(buf.len())
+    push_bplist_ascii(mut buf, "CFBundleVersion")          // 4
+    offsets.push(buf.len())
+    push_bplist_ascii(mut buf, "LSRequiresIPhoneOS")       // 5
+    offsets.push(buf.len())
+    push_bplist_ascii(mut buf, "UIStatusBarHidden")        // 6
+    offsets.push(buf.len())
+    push_bplist_ascii(mut buf, "DTPlatformName")           // 7
+    offsets.push(buf.len())
+    push_bplist_ascii(mut buf, "OffsetNeg")                // 8
+
+    // obj 9: extended-length ASCII string (>= 15 bytes)
+    offsets.push(buf.len())
+    push_bplist_ascii(mut buf, "com.bloodsim.binarydemo")
+    // obj 10: UTF-16BE string "Café" (C=0x0043, a=0x0061, f=0x0066, é=0x00E9) + U+1F34E (D83C DF4E)
+    offsets.push(buf.len())
+    buf.push_byte(0x66u8) // 6 UTF-16 code units
+    buf.push_u16_be(0x0043u16)
+    buf.push_u16_be(0x0061u16)
+    buf.push_u16_be(0x0066u16)
+    buf.push_u16_be(0x00E9u16)
+    buf.push_u16_be(0xD83Cu16)
+    buf.push_u16_be(0xDF4Eu16)
+    // obj 11: short ASCII string "DemoApp"
+    offsets.push(buf.len())
+    push_bplist_ascii(mut buf, "DemoApp")
+    // obj 12: 2-byte positive integer 305
+    offsets.push(buf.len())
+    buf.push_byte(0x11u8)
+    buf.push_u16_be(305u16)
+    // obj 13: bool true
+    offsets.push(buf.len())
+    buf.push_byte(0x09u8)
+    // obj 14: bool false
+    offsets.push(buf.len())
+    buf.push_byte(0x08u8)
+    // obj 15: short ASCII string "iphonesimulator"
+    offsets.push(buf.len())
+    push_bplist_ascii(mut buf, "iphonesimulator")
+    // obj 16: 8-byte signed negative integer (-42 = 0xFFFFFFFFFFFFFFD6)
+    offsets.push(buf.len())
+    buf.push_byte(0x13u8)
+    buf.push_u64_be(0xFFFFFFFFFFFFFFD6u64)
+
+    let offset_table_off = buf.len()
+    let i = 0u64
+    while i < offsets.len() {
+        buf.push_u16_be(offsets[i].to_u16())
+        i = i + 1u64
+    }
+
+    // 32-byte trailer
+    let z = 0u64
+    while z < 6u64 {
+        buf.push_byte(0u8)
+        z = z + 1u64
+    }
+    buf.push_byte(2u8) // offset_int_size = 2
+    buf.push_byte(1u8) // object_ref_size = 1
+    buf.push_u64_be(offsets.len())
+    buf.push_u64_be(0u64) // top_object = 0
+    buf.push_u64_be(offset_table_off)
+
+    buf.into_vec()
+}
+
+test "parse_thin_arm64_macho_le" {
+    let bin = build_test_macho(CPU_TYPE_ARM64, PLATFORM_IOS, 0u32, true, true, true, false)
+    let info = parse_macho(bin)?
+    std.test.assert_eq("cpu_type", info.cpu_type, CPU_TYPE_ARM64)
+    std.test.assert_eq_str("arch_name", info.arch_name, "arm64")
+    std.test.assert_eq("file_type", info.file_type, 2u32)
+    std.test.assert_eq("ncmds", info.ncmds, 9u32)
+    std.test.assert_eq("platform", info.platform, BuildPlatform.IOS)
+    std.test.assert_eq_str("min_os", info.min_os, "17.4.1")
+    std.test.assert_eq_str("sdk_version", info.sdk_version, "18.0")
+    std.test.assert_eq("entry_off", info.entry_off, 0x4000u64)
+    std.test.assert_eq("has_code_signature", info.has_code_signature, true)
+    std.test.assert_eq("encrypted", info.encrypted, false)
+    std.test.assert_eq_str("uuid", info.uuid, "11223344-5566-7788-99AA-BBCCDDEEFF01")
+    std.test.assert_eq("segments.len", info.segments.len(), 2u64)
+    std.test.assert_eq_str("seg0", info.segments[0u64].name, "__PAGEZERO")
+    std.test.assert_eq_str("seg1", info.segments[1u64].name, "__TEXT")
+    std.test.assert_eq("seg1.vmaddr", info.segments[1u64].vmaddr, 0x100000000u64)
+    std.test.assert_eq("dylibs.len", info.dylibs.len(), 2u64)
+    std.test.assert_eq_str("dylib0", info.dylibs[0u64], "/usr/lib/libSystem.B.dylib")
+    std.test.assert_eq_str("dylib1", info.dylibs[1u64], "/System/Library/Frameworks/SwiftUI.framework/SwiftUI")
+    std.test.assert_eq("is_fat", info.is_fat, false)
+    std.test.assert_eq("slice_offset", info.slice_offset, 0u64)
+
+    let report = format_macho_report(info)
+    std.test.assert_msg(report.contains("arm64"), "report mentions arm64")
+    std.test.assert_msg(report.contains("__TEXT"), "report mentions __TEXT")
+    std.test.assert_msg(report.contains("libSystem.B.dylib"), "report mentions dylib")
+    std.test.assert_msg(report.contains("11223344-5566-7788-99AA-BBCCDDEEFF01"), "report mentions uuid")
+}
+
+test "parse_thin_arm64_macho_be" {
+    let bin = build_test_macho(CPU_TYPE_ARM64, PLATFORM_IOSSIMULATOR, 0u32, false, false, true, true)
+    let info = parse_macho(bin)?
+    std.test.assert_eq("cpu_type", info.cpu_type, CPU_TYPE_ARM64)
+    std.test.assert_eq_str("arch_name", info.arch_name, "arm64")
+    std.test.assert_eq("platform", info.platform, BuildPlatform.IOSSimulator)
+    std.test.assert_eq("entry_off", info.entry_off, 0x4000u64)
+    std.test.assert_eq("has_code_signature", info.has_code_signature, false)
+    std.test.assert_eq("segments.len", info.segments.len(), 2u64)
+}
+
+test "parse_fat_selects_arm64_slice_and_extracts" {
+    let x86_slice = build_test_macho(CPU_TYPE_X86_64, PLATFORM_IOSSIMULATOR, 0u32, false, false, true, false)
+    let arm_slice = build_test_macho(CPU_TYPE_ARM64, PLATFORM_IOS, 0u32, false, true, true, false)
+    let fat = build_fat_two(CPU_TYPE_X86_64, x86_slice, CPU_TYPE_ARM64, arm_slice)
+
+    let info = parse_macho(fat)?
+    std.test.assert_eq("is_fat", info.is_fat, true)
+    std.test.assert_eq("cpu_type", info.cpu_type, CPU_TYPE_ARM64)
+    std.test.assert_eq_str("arch_name", info.arch_name, "arm64")
+    std.test.assert_eq("platform", info.platform, BuildPlatform.IOS)
+    std.test.assert_eq("slice_size", info.slice_size, arm_slice.len())
+    std.test.assert_msg(info.slice_offset >= 64u64 + x86_slice.len(), "arm64 slice offset past x86_64 slice")
+
+    let extracted = extract_arm64_slice(fat)?
+    std.test.assert_eq("extracted.len", extracted.len(), arm_slice.len())
+    let thin_info = parse_macho(extracted)?
+    std.test.assert_eq("thin.is_fat", thin_info.is_fat, false)
+    std.test.assert_eq_str("thin.arch", thin_info.arch_name, "arm64")
+    std.test.assert_eq("thin.platform", thin_info.platform, BuildPlatform.IOS)
+}
+
+test "parse_fat_fallback_to_slice_zero" {
+    let x86_slice = build_test_macho(CPU_TYPE_X86_64, PLATFORM_MACOS, 0u32, false, false, true, false)
+    let fat = build_fat_one(CPU_TYPE_X86_64, x86_slice)
+
+    let info = parse_macho(fat)?
+    std.test.assert_eq("is_fat", info.is_fat, true)
+    std.test.assert_eq("cpu_type", info.cpu_type, CPU_TYPE_X86_64)
+    std.test.assert_eq_str("arch_name", info.arch_name, "x86_64")
+    std.test.assert_eq("platform", info.platform, BuildPlatform.MacOS)
+
+    let failed = try {
+        let _ = extract_arm64_slice(fat)?
+        false
+    } catch {
+        MachoError.UnsupportedFormat { .. } => true
+        err => {
+            std.test.fail_msg("unexpected error: ${std.text.show(err)}")
+            false
+        }
+    }
+    std.test.assert_msg(failed, "extract_arm64_slice rejects fat without arm64")
+}
+
+test "extract_arm64_slice_thin_passthrough" {
+    let arm_thin = build_test_macho(CPU_TYPE_ARM64, PLATFORM_IOS, 0u32, false, false, true, false)
+    let out = extract_arm64_slice(arm_thin)?
+    std.test.assert_eq("thin passthrough len", out.len(), arm_thin.len())
+
+    let x86_thin = build_test_macho(CPU_TYPE_X86_64, PLATFORM_MACOS, 0u32, false, false, true, false)
+    let failed = try {
+        let _ = extract_arm64_slice(x86_thin)?
+        false
+    } catch {
+        MachoError.UnsupportedFormat { .. } => true
+        err => {
+            std.test.fail_msg("unexpected error: ${std.text.show(err)}")
+            false
+        }
+    }
+    std.test.assert_msg(failed, "extract_arm64_slice rejects thin x86_64")
+}
+
+test "retag_ios_to_simulator_thin_and_fat" {
+    let ios_bin = build_test_macho(CPU_TYPE_ARM64, PLATFORM_IOS, 0u32, true, true, true, false)
+    let before = parse_macho(ios_bin)?
+    std.test.assert_eq("before platform", before.platform, BuildPlatform.IOS)
+
+    let retagged = retag_ios_to_simulator(ios_bin)?
+    let after = parse_macho(retagged)?
+    std.test.assert_eq("after platform", after.platform, BuildPlatform.IOSSimulator)
+    std.test.assert_eq_str("min_os preserved", after.min_os, "17.4.1")
+    std.test.assert_eq_str("sdk preserved", after.sdk_version, "18.0")
+    std.test.assert_eq_str("uuid preserved", after.uuid, before.uuid)
+
+    // Also works when given a Fat universal binary with arm64 iOS slice
+    let x86_slice = build_test_macho(CPU_TYPE_X86_64, PLATFORM_IOSSIMULATOR, 0u32, false, false, true, false)
+    let fat = build_fat_two(CPU_TYPE_X86_64, x86_slice, CPU_TYPE_ARM64, ios_bin)
+    let fat_retagged = retag_ios_to_simulator(fat)?
+    let fat_after = parse_macho(fat_retagged)?
+    std.test.assert_eq("fat after platform", fat_after.platform, BuildPlatform.IOSSimulator)
+}
+
+test "retag_refuses_fairplay_encrypted_binary" {
+    let enc_bin = build_test_macho(CPU_TYPE_ARM64, PLATFORM_IOS, 1u32, true, true, true, false)
+    let info = parse_macho(enc_bin)?
+    std.test.assert_eq("encrypted flag", info.encrypted, true)
+
+    let refused = try {
+        let _ = retag_ios_to_simulator(enc_bin)?
+        false
+    } catch {
+        MachoError.EncryptedBinary => true
+        err => {
+            std.test.fail_msg("unexpected error: ${std.text.show(err)}")
+            false
+        }
+    }
+    std.test.assert_msg(refused, "FairPlay encrypted binary must be refused")
+}
+
+test "parse_macho_errors" {
+    let short_bytes: [u8] = [0xCFu8, 0xFAu8]
+    let got_trunc = try {
+        let _ = parse_macho(short_bytes)?
+        false
+    } catch {
+        MachoError.Truncated { .. } => true
+        err => {
+            std.test.fail_msg("unexpected error: ${std.text.show(err)}")
+            false
+        }
+    }
+    std.test.assert_msg(got_trunc, "short buffer fails Truncated")
+
+    let bad_magic = Vec.filled<u8>(64u64, 0x42u8)
+    let got_bad = try {
+        let _ = parse_macho(bad_magic)?
+        false
+    } catch {
+        MachoError.InvalidMagic { .. } => true
+        err => {
+            std.test.fail_msg("unexpected error: ${std.text.show(err)}")
+            false
+        }
+    }
+    std.test.assert_msg(got_bad, "bad magic fails InvalidMagic")
+}
+
+test "test_parse_xml_plist" {
+    let xml_src = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.bloodsim.xmlapp</string>
+  <key>CFBundleDisplayName</key>
+  <string>Rock &amp; Roll</string>
+  <key>CFBundleExecutable</key>
+  <string>XmlApp</string>
+  <key>CFBundleVersion</key>
+  <integer>42</integer>
+  <key>LSRequiresIPhoneOS</key>
+  <true/>
+  <key>UIStatusBarHidden</key>
+  <false/>
+  <key>CFBundleSupportedPlatforms</key>
+  <array>
+    <string>iPhoneOS</string>
+    <string>iPhoneSimulator</string>
+  </array>
+  <key>NestedConfig</key>
+  <dict>
+    <key>CFBundleIdentifier</key>
+    <string>SHOULD_NOT_OVERWRITE</string>
+  </dict>
+  <key>MinimumOSVersion</key>
+  <string>18.0</string>
+</dict>
+</plist>
+"#
+    let raw = std.bytes.of_str(xml_src)
+    let d = parse_plist(raw)?
+    std.test.assert_eq("id", PlistDict.get(d, "CFBundleIdentifier"), .Some("com.bloodsim.xmlapp"))
+    std.test.assert_eq("display", PlistDict.get(d, "CFBundleDisplayName"), .Some("Rock & Roll"))
+    std.test.assert_eq("exec", PlistDict.get(d, "CFBundleExecutable"), .Some("XmlApp"))
+    std.test.assert_eq("ver", PlistDict.get(d, "CFBundleVersion"), .Some("42"))
+    std.test.assert_eq("bool true", PlistDict.get(d, "LSRequiresIPhoneOS"), .Some("true"))
+    std.test.assert_eq("bool false", PlistDict.get(d, "UIStatusBarHidden"), .Some("false"))
+    std.test.assert_eq("platforms", PlistDict.get(d, "CFBundleSupportedPlatforms"), .Some("iPhoneOS,iPhoneSimulator"))
+    std.test.assert_eq("min_os after nested dict", PlistDict.get(d, "MinimumOSVersion"), .Some("18.0"))
+    std.test.assert_eq("missing key", PlistDict.get(d, "NonExistent"), .None)
+}
+
+test "parse_binary_plist_bplist00" {
+    let bplist = build_test_bplist()
+    let d = parse_plist(bplist)?
+    std.test.assert_eq("id", PlistDict.get(d, "CFBundleIdentifier"), .Some("com.bloodsim.binarydemo"))
+    std.test.assert_eq("utf16 display", PlistDict.get(d, "CFBundleDisplayName"), .Some("Café🍎"))
+    std.test.assert_eq("exec", PlistDict.get(d, "CFBundleExecutable"), .Some("DemoApp"))
+    std.test.assert_eq("int", PlistDict.get(d, "CFBundleVersion"), .Some("305"))
+    std.test.assert_eq("true", PlistDict.get(d, "LSRequiresIPhoneOS"), .Some("true"))
+    std.test.assert_eq("false", PlistDict.get(d, "UIStatusBarHidden"), .Some("false"))
+    std.test.assert_eq("plat", PlistDict.get(d, "DTPlatformName"), .Some("iphonesimulator"))
+    std.test.assert_eq("neg int", PlistDict.get(d, "OffsetNeg"), .Some("-42"))
+}
+
+test "inspect_ipa_in_memory" {
+    // 1. iOS device .ipa with XML Info.plist + decoy PlugIn Info.plist
+    let plist_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.bloodsim.ipadapp</string>
+<key>CFBundleDisplayName</key><string>Device Demo</string>
+<key>CFBundleExecutable</key><string>DeviceDemo</string>
+<key>CFBundleShortVersionString</key><string>2.3</string>
+<key>CFBundleVersion</key><string>99</string>
+<key>MinimumOSVersion</key><string>17.4</string>
+<key>DTPlatformName</key><string>iphoneos</string>
+</dict></plist>"#
+    let decoy_xml = "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.decoy</string></dict></plist>"
+    let dev_macho = build_test_macho(CPU_TYPE_ARM64, PLATFORM_IOS, 0u32, false, true, true, false)
+
+    let arc = zip.Archive.new()
+    arc.put("Payload/DeviceDemo.app/PlugIns/Widget.appex/Info.plist", std.bytes.of_str(decoy_xml), zip.Method.Stored)?
+    arc.put("Payload/DeviceDemo.app/Info.plist", std.bytes.of_str(plist_xml), zip.Method.Deflated)?
+    arc.put("Payload/DeviceDemo.app/DeviceDemo", dev_macho, zip.Method.Deflated)?
+    let ipa_bytes = arc.to_bytes()
+
+    let res = inspect_ipa(ipa_bytes)?
+    let bundle = res.0
+    let macho = res.1
+    std.test.assert_eq_str("ipa bundle_id", bundle.bundle_id, "com.bloodsim.ipadapp")
+    std.test.assert_eq_str("ipa display_name", bundle.display_name, "Device Demo")
+    std.test.assert_eq_str("ipa executable", bundle.executable, "DeviceDemo")
+    std.test.assert_eq_str("ipa version", bundle.version, "2.3")
+    std.test.assert_eq_str("ipa build_number", bundle.build_number, "99")
+    std.test.assert_eq_str("ipa min_ios", bundle.min_ios, "17.4")
+    std.test.assert_eq("ipa is_device_build", bundle.is_device_build, true)
+    std.test.assert_eq("ipa macho platform", macho.platform, BuildPlatform.IOS)
+    std.test.assert_eq_str("ipa macho arch", macho.arch_name, "arm64")
+
+    // 2. Simulator .ipa with bplist00 Info.plist
+    let sim_macho = build_test_macho(CPU_TYPE_ARM64, PLATFORM_IOSSIMULATOR, 0u32, false, true, true, false)
+    let arc2 = zip.Archive.new()
+    arc2.put("Payload/DemoApp.app/Info.plist", build_test_bplist(), zip.Method.Stored)?
+    arc2.put("Payload/DemoApp.app/DemoApp", sim_macho, zip.Method.Stored)?
+    let ipa2_bytes = arc2.to_bytes()
+
+    let res2 = inspect_ipa(ipa2_bytes)?
+    std.test.assert_eq_str("ipa2 bundle_id", res2.0.bundle_id, "com.bloodsim.binarydemo")
+    std.test.assert_eq("ipa2 is_device_build", res2.0.is_device_build, false)
+    std.test.assert_eq("ipa2 platform", res2.1.platform, BuildPlatform.IOSSimulator)
+}
+
+test "load_app_bundle_temp_dir_and_retag" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bloodsim_macho_")?
+        errdefer std.test.TempDir.close_quiet(move tmp)
+        let app_dir = tmp.join("Sample.app")?
+        std.sys.Fs.make_dir_all(app_dir)?
+
+        let plist_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.bloodsim.sample</string>
+<key>CFBundleName</key><string>Sample</string>
+<key>CFBundleExecutable</key><string>Sample</string>
+<key>CFBundleShortVersionString</key><string>1.2</string>
+<key>CFBundleVersion</key><string>7</string>
+</dict></plist>"#
+        std.sys.Fs.write("${app_dir}/Info.plist", std.bytes.of_str(plist_xml))?
+
+        let dev_bin = build_test_macho(CPU_TYPE_ARM64, PLATFORM_IOS, 0u32, false, true, true, false)
+        std.sys.Fs.write("${app_dir}/Sample", dev_bin)?
+
+        let info1 = load_app_bundle(app_dir)?
+        std.test.assert_eq_str("bundle_id", info1.bundle_id, "com.bloodsim.sample")
+        std.test.assert_eq_str("display_name", info1.display_name, "Sample")
+        std.test.assert_eq("is_device_build before retag", info1.is_device_build, true)
+        std.test.assert_eq_str("platform inferred from macho", info1.platform, "iphoneos")
+        std.test.assert_eq_str("min_ios inferred from macho", info1.min_ios, "17.4.1")
+
+        // Retag binary in place to simulator and reload bundle
+        let sim_bin = retag_ios_to_simulator(dev_bin)?
+        std.sys.Fs.write("${app_dir}/Sample", sim_bin)?
+        let info2 = load_app_bundle(app_dir)?
+        std.test.assert_eq("is_device_build after retag", info2.is_device_build, false)
+        std.test.assert_eq_str("platform after retag", info2.platform, "iphonesimulator")
+
+        std.test.TempDir.close_quiet(move tmp)
+    }
+}
+
+test "retag_edge_cases_and_json_roundtrip" {
+    // 1. Missing LC_BUILD_VERSION fails with NoBuildVersion
+    let no_bv = build_test_macho(CPU_TYPE_ARM64, PLATFORM_IOS, 0u32, false, false, false, false)
+    let got_no_bv = try {
+        let _ = retag_ios_to_simulator(no_bv)?
+        false
+    } catch {
+        MachoError.NoBuildVersion => true
+        err => {
+            std.test.fail_msg("unexpected error: ${std.text.show(err)}")
+            false
+        }
+    }
+    std.test.assert_msg(got_no_bv, "missing LC_BUILD_VERSION fails NoBuildVersion")
+
+    // 2. Retagging an already-simulator binary is idempotent
+    let sim_bin = build_test_macho(CPU_TYPE_ARM64, PLATFORM_IOSSIMULATOR, 0u32, false, false, true, false)
+    let sim_again = retag_ios_to_simulator(sim_bin)?
+    let sim_info = parse_macho(sim_again)?
+    std.test.assert_eq("idempotent sim platform", sim_info.platform, BuildPlatform.IOSSimulator)
+
+    // 3. Big-endian iOS binary retags cleanly in big-endian
+    let be_ios = build_test_macho(CPU_TYPE_ARM64, PLATFORM_IOS, 0u32, false, false, true, true)
+    let be_sim = retag_ios_to_simulator(be_ios)?
+    let be_info = parse_macho(be_sim)?
+    std.test.assert_eq("be retag platform", be_info.platform, BuildPlatform.IOSSimulator)
+
+    // 4. JSON round-trip on MachoInfo and PlistDict
+    let json_text = std.json.encode(be_info)
+    let decoded = std.json.decode<MachoInfo>(json_text)?
+    std.test.assert_eq("macho json roundtrip", decoded, be_info)
+
+    let plist = parse_plist(build_test_bplist())?
+    let plist_json = std.json.encode(plist)
+    let plist_dec = std.json.decode<PlistDict>(plist_json)?
+    std.test.assert_eq("plist json roundtrip", plist_dec, plist)
+}
+
+test "real_ios_runtime_launchctl_and_apple_apps" {
+    provide { std.sys.Host } {
+        let launchctl_path = "/home/antigravity/.local/share/x86sim/runtimes/ios-27.2-24B8117-arm64/RuntimeRoot/bin/launchctl"
+        let has_launchctl = std.sys.Fs.exists(launchctl_path) ?? false
+        let checked = 0u32
+        if has_launchctl {
+            let bytes = std.sys.Fs.read(launchctl_path)?
+            let info = parse_macho(bytes)?
+            std.test.assert_eq("launchctl cpu_type", info.cpu_type, CPU_TYPE_ARM64)
+            std.test.assert_eq_str("launchctl arch", info.arch_name, "arm64")
+            std.test.assert_eq("launchctl file_type", info.file_type, 2u32)
+            std.test.assert_eq("launchctl ncmds", info.ncmds, 20u32)
+            std.test.assert_eq("launchctl platform", info.platform, BuildPlatform.IOSSimulator)
+            std.test.assert_eq_str("launchctl min_os", info.min_os, "27.2")
+            std.test.assert_eq_str("launchctl sdk", info.sdk_version, "27.2")
+            std.test.assert_eq("launchctl entry_off", info.entry_off, 0x1568u64)
+            std.test.assert_eq("launchctl signed", info.has_code_signature, true)
+            std.test.assert_eq("launchctl encrypted", info.encrypted, false)
+            std.test.assert_eq_str("launchctl uuid", info.uuid, "464CAB3E-9E34-3C10-8CAA-68C6F519038A")
+            std.test.assert_eq("launchctl segments", info.segments.len(), 5u64)
+            std.test.assert_eq("launchctl dylibs", info.dylibs.len(), 3u64)
+            let sliced = extract_arm64_slice(bytes)?
+            std.test.assert_eq("launchctl extract_arm64_slice len", sliced.len(), bytes.len())
+            let rep = format_macho_report(info)
+            std.test.assert_msg(rep.contains("CoreFoundation"), "launchctl report lists CoreFoundation")
+            checked = checked + 1u32
+        }
+
+        let aaui_app = "/home/antigravity/.local/share/x86sim/runtimes/ios-27.2-24B8117-arm64/RuntimeRoot/Applications/AAUIViewService.app"
+        let has_aaui = std.sys.Fs.exists("${aaui_app}/Info.plist") ?? false
+        if has_aaui {
+            let bundle = load_app_bundle(aaui_app)?
+            std.test.assert_eq_str("aaui id", bundle.bundle_id, "com.apple.AAUIViewService")
+            std.test.assert_eq_str("aaui exec", bundle.executable, "AAUIViewService")
+            std.test.assert_eq_str("aaui min_ios", bundle.min_ios, "27.2")
+            std.test.assert_eq_str("aaui platform", bundle.platform, "iphonesimulator")
+            std.test.assert_eq("aaui is_device_build", bundle.is_device_build, false)
+            checked = checked + 1u32
+        }
+
+        let health_app = "/home/antigravity/.local/share/x86sim/runtimes/ios-27.2-24B8117-arm64/RuntimeRoot/Applications/Health.app"
+        let has_health = std.sys.Fs.exists("${health_app}/Info.plist") ?? false
+        if has_health {
+            let bundle = load_app_bundle(health_app)?
+            std.test.assert_eq_str("health id", bundle.bundle_id, "com.apple.Health")
+            std.test.assert_eq_str("health exec", bundle.executable, "Health")
+            std.test.assert_eq("health is_device_build", bundle.is_device_build, false)
+            checked = checked + 1u32
+        }
+
+        if checked == 0u32 {
+            std.test.skip("iOS 27.2 runtime files not present on disk")
+        } else {
+            std.test.assert_msg(checked > 0u32, "verified real iOS runtime binaries")
+        }
+    }
+}

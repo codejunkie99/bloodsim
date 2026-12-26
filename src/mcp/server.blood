@@ -1,0 +1,215 @@
+namespace bloodsim.mcp
+
+@derive(std.Json)
+priv struct TapArgs {
+    pub target: str = ""
+    pub x: i32 = -1i32
+    pub y: i32 = -1i32
+}
+
+@derive(std.Json)
+priv struct TypeArgs {
+    pub text: str = ""
+}
+
+@derive(std.Json)
+priv struct LaunchArgs {
+    pub bundle_id: str = "com.bloodsim.swiftpulse"
+}
+
+@derive(std.Json)
+priv struct ScreenshotArgs {
+    pub path: str = "/tmp/bloodsim_mcp.png"
+}
+
+@derive(std.Json)
+priv struct InspectArgs {
+    pub path: str = ""
+}
+
+@derive(std.Json)
+priv struct SwiftArgs {
+    pub source: str = ""
+}
+
+priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let empty_schema = mcp.Schema.empty_object()
+    let tap_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"}}}")?
+    let type_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}")?
+    let launch_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"bundle_id\":{\"type\":\"string\"}},\"required\":[\"bundle_id\"]}")?
+    let shot_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}")?
+    let inspect_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}")?
+    let swift_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"source\":{\"type\":\"string\"}},\"required\":[\"source\"]}")?
+
+    let tools: Vec<mcp.Tool> = [
+        mcp.Tool.new("sim_snapshot", "Return the structured @e1..@eN accessibility tree of the active BloodSim iOS screen.", empty_schema.clone())
+        mcp.Tool.new("sim_tap", "Tap an element by @eN ref, label/identifier, or (x,y) point coordinates and return the updated accessibility snapshot.", move tap_schema)
+        mcp.Tool.new("sim_type", "Type text into the active TextField in the simulator and return the updated accessibility snapshot.", move type_schema)
+        mcp.Tool.new("sim_launch", "Launch a stock or installed app by bundle ID (com.apple.springboard, com.apple.Preferences, com.apple.calculator, com.bloodsim.swiftpulse, com.bloodsim.arm64demo).", move launch_schema)
+        mcp.Tool.new("sim_hot_reload_swiftui", "Parse and hot-reload SwiftUI source code live into the simulator in milliseconds.", move swift_schema)
+        mcp.Tool.new("sim_screenshot", "Render the current iOS simulator frame to a PNG file and report dimensions and byte size.", move shot_schema)
+        mcp.Tool.new("sim_inspect_macho", "Inspect a Mach-O 64-bit binary, Fat binary, .app bundle, or .ipa archive.", move inspect_schema)
+        mcp.Tool.new("sim_run_arm64_demo", "Execute the pure-Blood ARM64 CPU + Darwin SVC + UIKit HLE demo binary and return stdout, cycle count, and UI tree summary.", empty_schema.clone())
+        mcp.Tool.new("sim_verify", "Run BloodSim exhaustive finite-state formal verifiers (Device Lifecycle, Mach IPC, Guest VM W^X Memory).", empty_schema.clone())
+        mcp.Tool.new("sim_doctor", "Inspect host Linux toolchains (Blood, Swift 6.4, Clang, no-Xcode iOS SDK, Rust iOS, x86Sim).", move empty_schema)
+    ]
+    mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?
+}
+
+priv fn flush_outbound(mut session: mcp.Session) needs { std.sys.Stdio } {
+    let msgs = session.take_outbound()
+    let i: u64 = 0u64
+    while i < msgs.len() {
+        let _ = std.sys.Stdio.write_out(msgs[i].bytes.view_of()) ?? ()
+        let nl: Vec<u8> = [10u8]
+        let _ = std.sys.Stdio.write_out(nl.view_of()) ?? ()
+        i += 1u64
+    }
+}
+
+priv fn dispatch_tool(mut hub: bloodsim.hub.HubSession, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if call.name == "sim_snapshot" {
+        let snap = hub.snapshot()
+        return mcp.Tool.Result.text(bloodsim.render.format_snapshot_text(snap))
+    }
+    if call.name == "sim_tap" {
+        let args = try { call.decode<TapArgs>()? } catch { _ => TapArgs {} }
+        let ok = if args.target != "" {
+            hub.tap_ref(args.target)
+        } else if args.x >= 0i32 && args.y >= 0i32 {
+            hub.tap_point(args.x, args.y)
+        } else {
+            false
+        }
+        let snap = hub.snapshot()
+        let txt = bloodsim.render.format_snapshot_text(snap)
+        let prefix = if ok { "tapped: ok\n" } else { "tapped: no matching interactive element\n" }
+        return mcp.Tool.Result.text("${prefix}${txt}")
+    }
+    if call.name == "sim_type" {
+        let args = try { call.decode<TypeArgs>()? } catch { _ => TypeArgs {} }
+        let _ = hub.type_text(args.text)
+        let snap = hub.snapshot()
+        return mcp.Tool.Result.text(bloodsim.render.format_snapshot_text(snap))
+    }
+    if call.name == "sim_launch" {
+        let args = try { call.decode<LaunchArgs>()? } catch { _ => LaunchArgs {} }
+        hub.launch(args.bundle_id)
+        let snap = hub.snapshot()
+        return mcp.Tool.Result.text(bloodsim.render.format_snapshot_text(snap))
+    }
+    if call.name == "sim_hot_reload_swiftui" {
+        let args = try { call.decode<SwiftArgs>()? } catch { _ => SwiftArgs {} }
+        hub.custom_swift_src = args.source.clone()
+        try {
+            hub.swift_rt = bloodsim.swiftui.parse_swiftui_app(args.source, "com.bloodsim.swiftpulse")?
+            hub.active_bundle = "com.bloodsim.swiftpulse"
+            let snap = hub.snapshot()
+            return mcp.Tool.Result.text("hot-reloaded ok\n${bloodsim.render.format_snapshot_text(snap)}")
+        } catch {
+            err => return mcp.Tool.Result.error("SwiftUI parse error: ${err}")
+        }
+    }
+    if call.name == "sim_screenshot" {
+        let args = try { call.decode<ScreenshotArgs>()? } catch { _ => ScreenshotArgs {} }
+        let png = hub.render_png()
+        try {
+            std.sys.Fs.write(args.path, png)?
+            return mcp.Tool.Result.text("Saved ${png.len()} bytes PNG to ${args.path}")
+        } catch {
+            err => return mcp.Tool.Result.error("Screenshot write failed: ${err}")
+        }
+    }
+    if call.name == "sim_inspect_macho" {
+        let args = try { call.decode<InspectArgs>()? } catch { _ => InspectArgs {} }
+        let bytes = try {
+            std.sys.Fs.read(args.path)?
+        } catch {
+            err => return mcp.Tool.Result.error("Read failed: ${err}")
+        }
+        try {
+            let info = bloodsim.macho.parse_macho(bytes.view_of())?
+            return mcp.Tool.Result.text(bloodsim.macho.format_macho_report(info))
+        } catch {
+            err => return mcp.Tool.Result.error("Mach-O parse failed: ${err}")
+        }
+    }
+    if call.name == "sim_run_arm64_demo" {
+        let res = bloodsim.arm64.run_demo_arm64_uikit_app()
+        return mcp.Tool.Result.text("ARM64 VM exit=${res.exit_code} steps=${res.steps} ui_nodes=${res.ui_tree.nodes.len()}\nstdout:\n${res.stdout}")
+    }
+    if call.name == "sim_verify" {
+        let reports = bloodsim.verify.run_all_runtime_proofs()
+        return mcp.Tool.Result.text(bloodsim.verify.format_verify_report(reports.view_of()))
+    }
+    if call.name == "sim_doctor" {
+        let st = bloodsim.build.detect_toolchains()
+        return mcp.Tool.Result.text(bloodsim.build.format_toolchains(st))
+    }
+    mcp.Tool.Result.error("Unknown tool: ${call.name}")
+}
+
+pub fn serve_mcp(device_name: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let catalog = try {
+        build_catalog()?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("MCP catalog init failed: ${err}")
+            return 1u8
+        }
+    }
+    let session = try {
+        mcp.Session.new(mcp.Session.Config.new("bloodsim", "0.1.0"), move catalog)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("MCP session init failed: ${err}")
+            return 1u8
+        }
+    }
+    let framer = try {
+        mcp.LineFramer.new(mcp.DEFAULT_MAX_MESSAGE_BYTES)?
+    } catch {
+        _ => return 1u8
+    }
+    let hub = bloodsim.hub.HubSession.new(device_name, "")
+    let chunk = std.bytes.Bytes.new()
+    let line_buf = std.bytes.Bytes.new()
+
+    while true {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk) ?? 0u64
+        if n == 0u64 {
+            break
+        }
+        let pos: u64 = 0u64
+        let raw = chunk.view_of()
+        while pos < raw.len() {
+            line_buf.clear()
+            let step = framer.feed(raw[pos..raw.len()], mut line_buf)
+            match step {
+                .Line { consumed } => {
+                    pos += consumed
+                    let ev = session.feed(line_buf.view_of())
+                    match move ev {
+                        .Some(.CallTool { call }) => {
+                            let cid = call.id
+                            let res = dispatch_tool(mut hub, call)
+                            let _ = session.reply_tool(cid, move res)
+                        }
+                        _ => ()
+                    }
+                    flush_outbound(mut session)
+                }
+                .TooLong { consumed } => {
+                    pos += consumed
+                    session.reject_oversized()
+                    flush_outbound(mut session)
+                }
+                .NeedMore => {
+                    pos = raw.len()
+                }
+            }
+        }
+    }
+    0u8
+}

@@ -1,0 +1,614 @@
+namespace bloodsim.swiftui
+
+priv fn find_node_by_id(tree: bloodsim.types.UiTree, identifier: str) -> Option<bloodsim.types.UiNode> {
+    let i = 0u64
+    while i < tree.nodes.len() {
+        if tree.nodes[i].identifier == identifier {
+            return .Some(tree.nodes[i].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn has_node_with_label(tree: bloodsim.types.UiTree, label: str) -> bool {
+    let i = 0u64
+    while i < tree.nodes.len() {
+        if tree.nodes[i].label == label {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn has_node_with_action(tree: bloodsim.types.UiTree, action: str) -> bool {
+    let i = 0u64
+    while i < tree.nodes.len() {
+        if tree.nodes[i].action == action {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn count_nodes_of_kind(tree: bloodsim.types.UiTree, kind: bloodsim.types.UiKind) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < tree.nodes.len() {
+        if tree.nodes[i].kind == kind {
+            n = n + 1u64
+        }
+        i = i + 1u64
+    }
+    n
+}
+
+test "state_eval_string_interp" {
+    let states: Vec<StateVar> = [
+        StateVar { name: "count", val: .Int(5i64) }
+        StateVar { name: "isOn", val: .Bool(true) }
+        StateVar { name: "name", val: .Str("World") }
+        StateVar { name: "ratio", val: .Float(0.75f64) }
+    ]
+
+    assert eval_string_interp(r#"Hello, \(name)!"#, states) == "Hello, World!"
+    assert eval_string_interp(r#"Count: \(count), Next: \(count + 1)"#, states) == "Count: 5, Next: 6"
+    assert eval_string_interp(r#"Power: \(isOn ? "ON" : "OFF")"#, states) == "Power: ON"
+    assert eval_string_interp(r#"Nested: \(isOn ? "Val=\(count * 2)" : "None")"#, states) == "Nested: Val=10"
+    assert eval_string_interp(r#"Pct: \(Int(ratio * 100))%"#, states) == "Pct: 75%"
+    assert eval_string_interp(r#"Len: \(name.count), Upper: \(name.uppercased())"#, states) == "Len: 5, Upper: WORLD"
+
+    set_state(mut states, "isOn", .Bool(false))
+    assert eval_string_interp(r#"Power: \(isOn ? "ON" : "OFF")"#, states) == "Power: OFF"
+}
+
+test "state_exec_action_and_bindings" {
+    let rt = SwiftAppRuntime {
+        app_title: "Test"
+        bundle_id: "com.test.app"
+        states: [
+            StateVar { name: "x", val: .Int(10i64) }
+            StateVar { name: "flag", val: .Bool(false) }
+            StateVar { name: "label", val: .Str("Hi") }
+            StateVar { name: "vol", val: .Float(0.25f64) }
+            StateVar { name: "steps", val: .Int(20i64) }
+        ]
+    }
+
+    exec_action(mut rt, "x += 5; flag.toggle()\nif x > 12 { x -= 2 } else { x = 0 }")
+    assert get_state(rt.states, "x") == .Some(.Int(13i64))
+    assert get_state(rt.states, "flag") == .Some(.Bool(true))
+
+    exec_action(mut rt, "if flag { x = 0 } else { x = 99 }")
+    assert get_state(rt.states, "x") == .Some(.Int(0i64))
+
+    // Division by zero should never trap
+    exec_action(mut rt, "x = 10 / 0")
+    assert get_state(rt.states, "x") == .Some(.Int(0i64))
+
+    // Bindings
+    set_text_binding(mut rt, "label", "Updated")
+    assert get_state(rt.states, "label") == .Some(.Str("Updated"))
+
+    toggle_binding(mut rt, "flag")
+    assert get_state(rt.states, "flag") == .Some(.Bool(false))
+
+    set_slider_binding(mut rt, "vol", 80u32)
+    assert get_state(rt.states, "vol") == .Some(.Float(0.8f64))
+
+    set_slider_binding(mut rt, "steps", 65u32)
+    assert get_state(rt.states, "steps") == .Some(.Int(65i64))
+
+    assert rt.action_log.len() >= 6u64
+}
+
+test "parse_full_swiftui_containers_and_controls" {
+    let src = r#"
+import SwiftUI
+
+@main
+struct ShowcaseApp: App {
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+        }
+    }
+}
+
+struct ContentView: View {
+    @State private var count = 2
+    @State var name = "Swift"
+    @State var dark = true
+    @State var level = 0.6
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 18)
+                            .foregroundStyle(.indigo)
+                            .frame(width: 240, height: 80)
+                        HStack(spacing: 8) {
+                            Image(systemName: "swift")
+                                .foregroundStyle(.orange)
+                            Text("Hello \(name): \(count)")
+                                .font(.title2)
+                                .bold()
+                                .foregroundColor(.white)
+                                .accessibilityIdentifier("hero_text")
+                        }
+                        .padding(12)
+                    }
+                    .glassEffect()
+                    .accessibilityIdentifier("hero_card")
+
+                    Button("Increment") {
+                        count += 1
+                    }
+                    .background(.blue)
+                    .cornerRadius(14)
+                    .accessibilityIdentifier("btn_inc")
+
+                    Button(action: { dark.toggle() }) {
+                        Text("Switch: \(dark ? "ON" : "OFF")")
+                            .font(.headline)
+                    }
+                    .background(.purple)
+                    .accessibilityIdentifier("btn_toggle_action")
+
+                    Toggle("Dark Accent", isOn: $dark)
+                        .accessibilityIdentifier("tgl_dark")
+
+                    TextField("Your name", text: $name)
+                        .accessibilityIdentifier("tf_name")
+
+                    Slider(value: $level)
+                        .accessibilityIdentifier("sl_level")
+
+                    ProgressView(value: Double(count), total: 10.0)
+                        .accessibilityIdentifier("pv_prog")
+
+                    Divider()
+
+                    List {
+                        Section("Items") {
+                            ForEach(0..<count) { i in
+                                HStack {
+                                    Circle()
+                                        .foregroundStyle(.teal)
+                                        .frame(width: 12, height: 12)
+                                    Text("Row \(i + 1)")
+                                        .font(.caption)
+                                    Spacer()
+                                }
+                            }
+                        }
+                    }
+
+                    HStack {
+                        Color.blue
+                        Color.purple
+                        Color.green
+                        Color.orange
+                        Color.red
+                        Color.pink
+                        Color.teal
+                        Color.indigo
+                        Color.gray
+                        Color.black
+                        Color.white
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+            .navigationTitle("Showcase")
+        }
+    }
+}
+"#
+
+    let rt = parse_swiftui_app(src, "com.test.showcase")?
+    assert rt.nav_title == "Showcase"
+    assert rt.app_title == "Showcase"
+    assert get_state(rt.states, "count") == .Some(.Int(2i64))
+    assert get_state(rt.states, "name") == .Some(.Str("Swift"))
+    assert get_state(rt.states, "dark") == .Some(.Bool(true))
+
+    let tree = render_ui_tree(rt, .Dark)
+    assert tree.app_title == "Showcase"
+    assert tree.bundle_id == "com.test.showcase"
+
+    let hero = find_node_by_id(tree, "hero_text")
+    assert hero is .Some(_)
+    if hero is .Some(h) {
+        assert h.label == "Hello Swift: 2"
+        assert h.font_size == 22u32
+        assert h.weight == .Bold
+    }
+
+    let card = find_node_by_id(tree, "hero_card")
+    if card is .Some(c) {
+        assert c.has_glass == true
+    } else {
+        assert false
+    }
+
+    let btn_t = find_node_by_id(tree, "btn_toggle_action")
+    if btn_t is .Some(b) {
+        assert b.label == "Switch: ON"
+        assert b.action == "exec:dark.toggle()"
+    } else {
+        assert false
+    }
+
+    let pv = find_node_by_id(tree, "pv_prog")
+    if pv is .Some(p) {
+        assert p.progress == 20u32
+    } else {
+        assert false
+    }
+
+    assert has_node_with_label(tree, "Row 1")
+    assert has_node_with_label(tree, "Row 2")
+    assert !has_node_with_label(tree, "Row 3")
+    assert count_nodes_of_kind(tree, .NavigationStack) == 1u64
+    assert count_nodes_of_kind(tree, .List) == 1u64
+    assert count_nodes_of_kind(tree, .Divider) == 1u64
+    assert count_nodes_of_kind(tree, .Circle) == 2u64
+    assert count_nodes_of_kind(tree, .Spacer) == 2u64
+}
+
+test "live_ui_tree_updates_on_dispatch" {
+    let src = r#"
+struct ContentView: View {
+    @State private var count = 0
+    @State private var active = false
+    @State private var user = "Guest"
+    @State private var slider = 0.25
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Text("Count: \(count)")
+                .font(.system(size: 28, weight: .bold))
+                .foregroundStyle(active ? .green : .gray)
+                .accessibilityIdentifier("lbl_count")
+            Text("User: \(user) · \(active ? "ACTIVE" : "IDLE")")
+                .accessibilityIdentifier("lbl_status")
+            Button("Add") { count += 1 }
+                .accessibilityIdentifier("btn_add")
+            Toggle("Active", isOn: $active)
+                .accessibilityIdentifier("tgl_active")
+            TextField("Name", text: $user)
+                .accessibilityIdentifier("tf_user")
+            Slider(value: $slider)
+                .accessibilityIdentifier("sl_val")
+            ForEach(0..<count) { idx in
+                Text("Item \(idx)")
+            }
+        }
+    }
+}
+"#
+
+    let rt = parse_swiftui_app(src, "com.test.live")?
+    let t0 = render_ui_tree(rt, .Dark)
+    let c0 = find_node_by_id(t0, "lbl_count")
+    if c0 is .Some(n) {
+        assert n.label == "Count: 0"
+        assert n.font_size == 28u32
+        assert n.fg == bloodsim.types.SimColor.rgb(142u8, 142u8, 147u8)
+    } else {
+        assert false
+    }
+
+    // Dispatch button tap twice
+    assert dispatch_action(mut rt, "exec:count += 1")
+    assert dispatch_action(mut rt, "exec:count += 1")
+    // Dispatch toggle
+    assert dispatch_action(mut rt, "toggle:active")
+    // Dispatch text input
+    assert dispatch_action(mut rt, "input:user:Ada")
+    // Dispatch slider
+    assert dispatch_action(mut rt, "slider:slider:80")
+    // Dispatch open_app
+    assert dispatch_action(mut rt, "open_app:com.apple.Preferences")
+    assert rt.active_route == "com.apple.Preferences"
+    // Unknown action returns false
+    assert !dispatch_action(mut rt, "unknown:xyz")
+
+    let t1 = render_ui_tree(rt, .Dark)
+    if find_node_by_id(t1, "lbl_count") is .Some(n) {
+        assert n.label == "Count: 2"
+        // Dynamic ternary foregroundStyle switched from .gray to .green!
+        assert n.fg == bloodsim.types.SimColor.rgb(48u8, 209u8, 88u8)
+    } else {
+        assert false
+    }
+    if find_node_by_id(t1, "lbl_status") is .Some(n) {
+        assert n.label == "User: Ada · ACTIVE"
+    } else {
+        assert false
+    }
+    if find_node_by_id(t1, "tgl_active") is .Some(n) {
+        assert n.toggled == true
+        assert n.value == "on"
+        assert n.action == "toggle:active"
+    } else {
+        assert false
+    }
+    if find_node_by_id(t1, "tf_user") is .Some(n) {
+        assert n.value == "Ada"
+        assert n.action == "input:user:"
+    } else {
+        assert false
+    }
+    if find_node_by_id(t1, "sl_val") is .Some(n) {
+        assert n.progress == 80u32
+        assert n.action == "slider:slider:"
+    } else {
+        assert false
+    }
+    assert has_node_with_label(t1, "Item 0")
+    assert has_node_with_label(t1, "Item 1")
+}
+
+test "parse_error_on_invalid_swiftui" {
+    let err1 = try {
+        let _ = parse_swiftui_app("", "com.test.empty")?
+        false
+    } catch {
+        ParseError { .. } => true
+    }
+    assert err1
+
+    let err2 = try {
+        let _ = parse_swiftui_app("not valid swiftui 12345", "com.test.bad")?
+        false
+    } catch {
+        ParseError { .. } => true
+    }
+    assert err2
+
+    let err3 = try {
+        let _ = parse_swiftui_app(r#"struct Broken: View { var body: some View { Text("unterminated }"#, "com.test.str")?
+        false
+    } catch {
+        ParseError { .. } => true
+    }
+    assert err3
+
+    let err4 = try {
+        let _ = parse_swiftui_app("struct Unclosed: View { var body: some View { VStack { Text(\"Hi\")", "com.test.brace")?
+        false
+    } catch {
+        ParseError { .. } => true
+    }
+    assert err4
+}
+
+test "springboard_home_dark_light_and_installed_apps" {
+    let installed: Vec<bloodsim.types.AppBundleInfo> = [
+        bloodsim.types.AppBundleInfo { bundle_id: "com.acme.weather", display_name: "Weather" }
+        bloodsim.types.AppBundleInfo { bundle_id: "com.acme.music", display_name: "Music" }
+        bloodsim.types.AppBundleInfo { bundle_id: "com.apple.springboard", display_name: "SpringBoard" }
+        bloodsim.types.AppBundleInfo { bundle_id: "com.apple.Preferences", display_name: "Settings" }
+    ]
+
+    let dark_tree = springboard_home(installed, .Dark)
+    assert dark_tree.bundle_id == "com.apple.springboard"
+    assert dark_tree.nodes.len() > 15u64
+    assert dark_tree.nodes[0].has_gradient == true
+
+    // Liquid Glass widget and dock
+    if find_node_by_id(dark_tree, "widget.status") is .Some(w) {
+        assert w.has_glass == true
+    } else {
+        assert false
+    }
+    if find_node_by_id(dark_tree, "springboard.dock") is .Some(d) {
+        assert d.has_glass == true
+    } else {
+        assert false
+    }
+
+    // Stock + user-installed app actions
+    assert has_node_with_action(dark_tree, "open_app:com.apple.Preferences")
+    assert has_node_with_action(dark_tree, "open_app:com.apple.calculator")
+    assert has_node_with_action(dark_tree, "open_app:com.apple.mobilenotes")
+    assert has_node_with_action(dark_tree, "open_app:com.bloodsim.demo")
+    assert has_node_with_action(dark_tree, "open_app:com.acme.weather")
+    assert has_node_with_action(dark_tree, "open_app:com.acme.music")
+    assert has_node_with_label(dark_tree, "Weather")
+    assert has_node_with_label(dark_tree, "Music")
+
+    // Light appearance produces lighter wallpaper
+    let light_tree = springboard_home(installed, .Light)
+    assert light_tree.nodes[0].bg.r > dark_tree.nodes[0].bg.r
+}
+
+test "stock_settings_app_interactive" {
+    let rt = parse_swiftui_app(stock_settings_swift(), "com.apple.Preferences")?
+    assert rt.nav_title == "Settings"
+
+    let t0 = render_ui_tree(rt, .Dark)
+    assert count_nodes_of_kind(t0, .Toggle) == 5u64
+    if find_node_by_id(t0, "settings_network_status") is .Some(n) {
+        assert n.label == "Network: Wi-Fi Connected"
+    } else {
+        assert false
+    }
+
+    // Flip Airplane Mode toggle
+    assert dispatch_action(mut rt, "toggle:airplaneMode")
+    assert dispatch_action(mut rt, "toggle:darkMode")
+    let t1 = render_ui_tree(rt, .Light)
+    if find_node_by_id(t1, "settings_network_status") is .Some(n) {
+        assert n.label == "Network: Airplane Mode"
+    } else {
+        assert false
+    }
+    if find_node_by_id(t1, "settings_summary") is .Some(n) {
+        assert n.label == "Bluetooth: On · Theme: Light · Dev: On"
+    } else {
+        assert false
+    }
+
+    // Tap Reset Defaults button using its actual rendered action
+    if find_node_by_id(t1, "btn_reset_settings") is .Some(btn) {
+        assert dispatch_action(mut rt, btn.action)
+    } else {
+        assert false
+    }
+    let t2 = render_ui_tree(rt, .Dark)
+    if find_node_by_id(t2, "settings_network_status") is .Some(n) {
+        assert n.label == "Network: Wi-Fi Connected"
+    } else {
+        assert false
+    }
+}
+
+priv fn tap_button_by_id(id: str, mut r: SwiftAppRuntime) -> bool {
+    let cur_tree = render_ui_tree(r, .Dark)
+    match find_node_by_id(cur_tree, id) {
+        .Some(btn) => dispatch_action(mut r, btn.action)
+        .None => false
+    }
+}
+
+test "stock_calculator_app_arithmetic" {
+    let rt = parse_swiftui_app(stock_calculator_swift(), "com.apple.calculator")?
+    assert rt.nav_title == "Calculator"
+    let tree = render_ui_tree(rt, .Dark)
+
+    // Initial display is 0
+    if find_node_by_id(tree, "calc_display") is .Some(d) {
+        assert d.label == "0"
+    } else {
+        assert false
+    }
+
+    // Compute 7 + 5 = 12
+    assert tap_button_by_id("calc_7", mut rt)
+    assert tap_button_by_id("calc_add", mut rt)
+    assert tap_button_by_id("calc_5", mut rt)
+    assert tap_button_by_id("calc_eq", mut rt)
+
+    let after_add = render_ui_tree(rt, .Dark)
+    if find_node_by_id(after_add, "calc_display") is .Some(d) {
+        assert d.label == "12"
+    } else {
+        assert false
+    }
+
+    // Compute 12 * 3 = 36
+    assert tap_button_by_id("calc_mul", mut rt)
+    assert tap_button_by_id("calc_3", mut rt)
+    assert tap_button_by_id("calc_eq", mut rt)
+
+    let after_mul = render_ui_tree(rt, .Dark)
+    if find_node_by_id(after_mul, "calc_display") is .Some(d) {
+        assert d.label == "36"
+    } else {
+        assert false
+    }
+
+    // AC resets to 0
+    assert tap_button_by_id("calc_ac", mut rt)
+    let after_ac = render_ui_tree(rt, .Dark)
+    if find_node_by_id(after_ac, "calc_display") is .Some(d) {
+        assert d.label == "0"
+    } else {
+        assert false
+    }
+}
+
+test "stock_counter_demo_app_interactive" {
+    let rt = parse_swiftui_app(stock_counter_demo_swift(), "com.bloodsim.demo")?
+    assert rt.nav_title == "BloodSim Demo"
+
+    let t0 = render_ui_tree(rt, .Dark)
+    if find_node_by_id(t0, "demo_count") is .Some(n) {
+        assert n.label == "Count: 0"
+    } else {
+        assert false
+    }
+
+    // Tap increment 3 times via rendered button action
+    let inc_act = match find_node_by_id(t0, "btn_increment") {
+        .Some(b) => b.action
+        .None => ""
+    }
+    assert !inc_act.is_empty()
+    assert dispatch_action(mut rt, inc_act)
+    assert dispatch_action(mut rt, inc_act)
+    assert dispatch_action(mut rt, inc_act)
+    assert dispatch_action(mut rt, "toggle:glassEnabled")
+    assert dispatch_action(mut rt, "input:username:Grace")
+    assert dispatch_action(mut rt, "slider:level:75")
+
+    let t1 = render_ui_tree(rt, .Dark)
+    if find_node_by_id(t1, "demo_count") is .Some(n) {
+        assert n.label == "Count: 3"
+    } else {
+        assert false
+    }
+    if find_node_by_id(t1, "demo_greeting") is .Some(n) {
+        assert n.label == "Hello, Grace!"
+    } else {
+        assert false
+    }
+    if find_node_by_id(t1, "demo_subtitle") is .Some(n) {
+        assert n.label == "Next: 4 · Glass: OFF"
+    } else {
+        assert false
+    }
+    if find_node_by_id(t1, "demo_progress") is .Some(n) {
+        assert n.progress == 30u32
+    } else {
+        assert false
+    }
+    if find_node_by_id(t1, "slider_level") is .Some(n) {
+        assert n.progress == 75u32
+    } else {
+        assert false
+    }
+}
+
+test "stock_notes_app_and_launcher" {
+    assert launch_stock_app("com.apple.Preferences") is .Some(_)
+    assert launch_stock_app("com.apple.calculator") is .Some(_)
+    assert launch_stock_app("com.bloodsim.demo") is .Some(_)
+    assert launch_stock_app("com.unknown.missing") is .None
+
+    let opt = launch_stock_app("com.apple.mobilenotes")
+    if opt is .Some(rt) {
+        let t0 = render_ui_tree(rt, .Dark)
+        assert has_node_with_label(t0, "Note #1 · iCloud")
+        assert has_node_with_label(t0, "Note #3 · iCloud")
+        assert !has_node_with_label(t0, "Note #4 · iCloud")
+
+        if find_node_by_id(t0, "notes_add") is .Some(btn) {
+            assert dispatch_action(mut rt, btn.action)
+        } else {
+            assert false
+        }
+        assert dispatch_action(mut rt, "toggle:pinnedOnly")
+        let t1 = render_ui_tree(rt, .Dark)
+        assert has_node_with_label(t1, "Note #4 · Pinned")
+    } else {
+        assert false
+    }
+}
+
+test "json_roundtrip_state_and_runtime" {
+    let rt = parse_swiftui_app(stock_counter_demo_swift(), "com.bloodsim.demo")?
+    assert dispatch_action(mut rt, "exec:count += 4")
+    let encoded = std.json.encode(rt)
+    assert encoded.contains("com.bloodsim.demo")
+    let decoded = std.json.decode<SwiftAppRuntime>(encoded)?
+    assert decoded.bundle_id == rt.bundle_id
+    assert get_state(decoded.states, "count") == .Some(.Int(4i64))
+}

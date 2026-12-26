@@ -1,0 +1,834 @@
+namespace bloodsim.swiftui
+
+// ---------------------------------------------------------------------------
+// iOS 27.2 SpringBoard Home Screen (Liquid Glass Widgets + App Grid + Dock)
+// ---------------------------------------------------------------------------
+
+priv struct HomeAppIcon {
+    title: str
+    bundle_id: str
+    symbol: str
+    identifier: str
+    c1: bloodsim.types.SimColor
+    c2: bloodsim.types.SimColor
+}
+
+priv fn is_builtin_bundle(bundle_id: str) -> bool {
+    bundle_id == "com.apple.springboard"
+        || bundle_id == "com.apple.Preferences"
+        || bundle_id == "com.apple.calculator"
+        || bundle_id == "com.apple.mobilenotes"
+        || bundle_id == "com.bloodsim.demo"
+}
+
+priv fn palette_for_index(idx: u64) -> (bloodsim.types.SimColor, bloodsim.types.SimColor, str) {
+    let slot = idx % 6u64
+    if slot == 0u64 {
+        return (bloodsim.types.SimColor.rgb(48u8, 176u8, 199u8), bloodsim.types.SimColor.rgb(10u8, 132u8, 255u8), "bolt.fill")
+    }
+    if slot == 1u64 {
+        return (bloodsim.types.SimColor.rgb(255u8, 55u8, 95u8), bloodsim.types.SimColor.rgb(215u8, 30u8, 68u8), "heart.fill")
+    }
+    if slot == 2u64 {
+        return (bloodsim.types.SimColor.rgb(48u8, 209u8, 88u8), bloodsim.types.SimColor.rgb(0u8, 168u8, 120u8), "play.fill")
+    }
+    if slot == 3u64 {
+        return (bloodsim.types.SimColor.rgb(94u8, 92u8, 230u8), bloodsim.types.SimColor.rgb(175u8, 82u8, 222u8), "sparkles")
+    }
+    if slot == 4u64 {
+        return (bloodsim.types.SimColor.rgb(255u8, 159u8, 10u8), bloodsim.types.SimColor.rgb(255u8, 69u8, 58u8), "bell.fill")
+    }
+    (bloodsim.types.SimColor.rgb(100u8, 210u8, 255u8), bloodsim.types.SimColor.rgb(88u8, 86u8, 214u8), "iphone")
+}
+
+pub fn springboard_home(installed_apps: [bloodsim.types.AppBundleInfo], appearance: bloodsim.types.Appearance) -> bloodsim.types.UiTree {
+    let dark = appearance is .Dark
+    let wall_top = if dark {
+        bloodsim.types.SimColor.rgb(14u8, 18u8, 42u8)
+    } else {
+        bloodsim.types.SimColor.rgb(206u8, 226u8, 255u8)
+    }
+    let wall_bot = if dark {
+        bloodsim.types.SimColor.rgb(46u8, 22u8, 78u8)
+    } else {
+        bloodsim.types.SimColor.rgb(236u8, 220u8, 252u8)
+    }
+    let primary_fg = if dark {
+        bloodsim.types.SimColor.rgb(245u8, 247u8, 255u8)
+    } else {
+        bloodsim.types.SimColor.rgb(18u8, 20u8, 28u8)
+    }
+    let secondary_fg = if dark {
+        bloodsim.types.SimColor.rgb(185u8, 194u8, 218u8)
+    } else {
+        bloodsim.types.SimColor.rgb(74u8, 82u8, 104u8)
+    }
+    let glass_bg = if dark {
+        bloodsim.types.SimColor.rgba(34u8, 42u8, 68u8, 165u8)
+    } else {
+        bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 188u8)
+    }
+    let glass_border = if dark {
+        bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 52u8)
+    } else {
+        bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 210u8)
+    }
+    let white = bloodsim.types.SimColor.rgb(255u8, 255u8, 255u8)
+
+    let tree = bloodsim.types.UiTree.new("SpringBoard", "com.apple.springboard")
+    let root_id = tree.add(bloodsim.types.UiNode {
+        kind: .Root
+        label: "Home Screen"
+        fg: primary_fg
+        bg: wall_top
+        bg2: wall_bot
+        has_bg: true
+        has_gradient: true
+        pad_x: 18u32
+        pad_y: 16u32
+        spacing: 16u32
+    })
+    tree.root = root_id
+
+    // 1. Liquid Glass Clock & Status Widget Card
+    let widget_id = tree.add(bloodsim.types.UiNode {
+        kind: .Card
+        label: "Clock & Status Widget"
+        identifier: "widget.status"
+        fg: primary_fg
+        bg: glass_bg
+        has_bg: true
+        has_glass: true
+        border_color: glass_border
+        border_width: 1u32
+        corner_radius: 26u32
+        pad_x: 18u32
+        pad_y: 16u32
+        spacing: 8u32
+    })
+    tree.attach(root_id, widget_id)
+
+    let w_header = tree.add(bloodsim.types.UiNode {
+        kind: .HStack
+        align: .Center
+        spacing: 8u32
+    })
+    tree.attach(widget_id, w_header)
+
+    let w_spark = tree.add(bloodsim.types.UiNode {
+        kind: .Image
+        symbol: "sparkles"
+        label: "sparkles"
+        fg: bloodsim.types.SimColor.rgb(100u8, 210u8, 255u8)
+        fixed_w: 18u32
+        fixed_h: 18u32
+    })
+    tree.attach(w_header, w_spark)
+
+    let w_os = tree.add(bloodsim.types.UiNode {
+        kind: .Text
+        label: "iOS 27.2 · Liquid Glass"
+        fg: secondary_fg
+        font_size: 13u32
+        weight: .Semibold
+    })
+    tree.attach(w_header, w_os)
+
+    let w_sp = tree.add(bloodsim.types.UiNode { kind: .Spacer, flex: true })
+    tree.attach(w_header, w_sp)
+
+    let w_badge = tree.add(bloodsim.types.UiNode {
+        kind: .Badge
+        label: "ARM64"
+        fg: white
+        bg: bloodsim.types.SimColor.rgb(10u8, 132u8, 255u8)
+        has_bg: true
+        corner_radius: 10u32
+        pad_x: 8u32
+        pad_y: 3u32
+        font_size: 11u32
+        weight: .Bold
+    })
+    tree.attach(w_header, w_badge)
+
+    let w_clock = tree.add(bloodsim.types.UiNode {
+        kind: .Text
+        label: "9:41"
+        identifier: "widget.clock"
+        fg: primary_fg
+        font_size: 36u32
+        weight: .Bold
+    })
+    tree.attach(widget_id, w_clock)
+
+    let w_sub = tree.add(bloodsim.types.UiNode {
+        kind: .Text
+        label: "BloodSim Simulator · Ready"
+        fg: secondary_fg
+        font_size: 14u32
+        weight: .Medium
+    })
+    tree.attach(widget_id, w_sub)
+
+    // 2. Collect Stock Apps + User-Installed Apps
+    let icons: Vec<HomeAppIcon> = []
+    icons.push(HomeAppIcon {
+        title: "Settings"
+        bundle_id: "com.apple.Preferences"
+        symbol: "gear"
+        identifier: "app.settings"
+        c1: bloodsim.types.SimColor.rgb(112u8, 118u8, 132u8)
+        c2: bloodsim.types.SimColor.rgb(66u8, 70u8, 82u8)
+    })
+    icons.push(HomeAppIcon {
+        title: "Calc"
+        bundle_id: "com.apple.calculator"
+        symbol: "plus"
+        identifier: "app.calculator"
+        c1: bloodsim.types.SimColor.rgb(255u8, 159u8, 10u8)
+        c2: bloodsim.types.SimColor.rgb(218u8, 96u8, 12u8)
+    })
+    icons.push(HomeAppIcon {
+        title: "Notes"
+        bundle_id: "com.apple.mobilenotes"
+        symbol: "star.fill"
+        identifier: "app.notes"
+        c1: bloodsim.types.SimColor.rgb(255u8, 204u8, 0u8)
+        c2: bloodsim.types.SimColor.rgb(228u8, 152u8, 0u8)
+    })
+    icons.push(HomeAppIcon {
+        title: "Pulse"
+        bundle_id: "com.bloodsim.demo"
+        symbol: "swift"
+        identifier: "app.demo"
+        c1: bloodsim.types.SimColor.rgb(10u8, 132u8, 255u8)
+        c2: bloodsim.types.SimColor.rgb(175u8, 82u8, 222u8)
+    })
+
+    let extra_idx = 0u64
+    let i = 0u64
+    while i < installed_apps.len() {
+        let app = installed_apps[i]
+        if !app.bundle_id.is_empty() && !is_builtin_bundle(app.bundle_id) {
+            let pal = palette_for_index(extra_idx)
+            let name = if app.display_name.is_empty() {
+                app.bundle_id.clone()
+            } else {
+                app.display_name.clone()
+            }
+            icons.push(HomeAppIcon {
+                title: name
+                bundle_id: app.bundle_id.clone()
+                symbol: pal.2
+                identifier: "app.${app.bundle_id}"
+                c1: pal.0
+                c2: pal.1
+            })
+            extra_idx = extra_idx + 1u64
+        }
+        i = i + 1u64
+    }
+
+    // 3. Render App Icon Grid (4 per row)
+    let grid_id = tree.add(bloodsim.types.UiNode {
+        kind: .VStack
+        label: "App Grid"
+        identifier: "springboard.grid"
+        spacing: 14u32
+    })
+    tree.attach(root_id, grid_id)
+
+    let idx = 0u64
+    while idx < icons.len() {
+        let row_id = tree.add(bloodsim.types.UiNode {
+            kind: .HStack
+            align: .Center
+            spacing: 12u32
+        })
+        tree.attach(grid_id, row_id)
+
+        let col = 0u64
+        while col < 4u64 && idx < icons.len() {
+            let ic = icons[idx]
+            let btn_id = tree.add(bloodsim.types.UiNode {
+                kind: .Button
+                label: ic.title.clone()
+                symbol: ic.symbol.clone()
+                identifier: ic.identifier.clone()
+                action: "open_app:${ic.bundle_id}"
+                fg: white
+                bg: ic.c1
+                bg2: ic.c2
+                has_bg: true
+                has_gradient: true
+                corner_radius: 18u32
+                pad_x: 8u32
+                pad_y: 12u32
+                fixed_h: 72u32
+                flex: true
+                font_size: 12u32
+                weight: .Semibold
+                align: .Center
+                interactive: true
+            })
+            tree.attach(row_id, btn_id)
+            idx = idx + 1u64
+            col = col + 1u64
+        }
+    }
+
+    // 4. Flexible Spacer above Dock
+    let sp_id = tree.add(bloodsim.types.UiNode { kind: .Spacer, flex: true })
+    tree.attach(root_id, sp_id)
+
+    // 5. Translucent Liquid Glass Dock
+    let dock_id = tree.add(bloodsim.types.UiNode {
+        kind: .Card
+        label: "Dock"
+        identifier: "springboard.dock"
+        fg: primary_fg
+        bg: glass_bg
+        has_bg: true
+        has_glass: true
+        border_color: glass_border
+        border_width: 1u32
+        corner_radius: 28u32
+        pad_x: 14u32
+        pad_y: 12u32
+        spacing: 10u32
+    })
+    tree.attach(root_id, dock_id)
+
+    let dock_row = tree.add(bloodsim.types.UiNode {
+        kind: .HStack
+        align: .Center
+        spacing: 12u32
+    })
+    tree.attach(dock_id, dock_row)
+
+    let d_home = tree.add(bloodsim.types.UiNode {
+        kind: .Button
+        label: "Home"
+        symbol: "house.fill"
+        identifier: "dock.home"
+        action: "open_app:com.apple.springboard"
+        fg: white
+        bg: bloodsim.types.SimColor.rgb(48u8, 209u8, 88u8)
+        has_bg: true
+        corner_radius: 16u32
+        pad_x: 8u32
+        pad_y: 10u32
+        fixed_h: 52u32
+        flex: true
+        font_size: 11u32
+        weight: .Semibold
+        align: .Center
+        interactive: true
+    })
+    tree.attach(dock_row, d_home)
+
+    let d_settings = tree.add(bloodsim.types.UiNode {
+        kind: .Button
+        label: "Settings"
+        symbol: "gear"
+        identifier: "dock.settings"
+        action: "open_app:com.apple.Preferences"
+        fg: white
+        bg: bloodsim.types.SimColor.rgb(99u8, 102u8, 114u8)
+        has_bg: true
+        corner_radius: 16u32
+        pad_x: 8u32
+        pad_y: 10u32
+        fixed_h: 52u32
+        flex: true
+        font_size: 11u32
+        weight: .Semibold
+        align: .Center
+        interactive: true
+    })
+    tree.attach(dock_row, d_settings)
+
+    let d_calc = tree.add(bloodsim.types.UiNode {
+        kind: .Button
+        label: "Calc"
+        symbol: "plus"
+        identifier: "dock.calculator"
+        action: "open_app:com.apple.calculator"
+        fg: white
+        bg: bloodsim.types.SimColor.rgb(255u8, 159u8, 10u8)
+        has_bg: true
+        corner_radius: 16u32
+        pad_x: 8u32
+        pad_y: 10u32
+        fixed_h: 52u32
+        flex: true
+        font_size: 11u32
+        weight: .Semibold
+        align: .Center
+        interactive: true
+    })
+    tree.attach(dock_row, d_calc)
+
+    let d_demo = tree.add(bloodsim.types.UiNode {
+        kind: .Button
+        label: "Demo"
+        symbol: "swift"
+        identifier: "dock.demo"
+        action: "open_app:com.bloodsim.demo"
+        fg: white
+        bg: bloodsim.types.SimColor.rgb(10u8, 132u8, 255u8)
+        bg2: bloodsim.types.SimColor.rgb(175u8, 82u8, 222u8)
+        has_bg: true
+        has_gradient: true
+        corner_radius: 16u32
+        pad_x: 8u32
+        pad_y: 10u32
+        fixed_h: 52u32
+        flex: true
+        font_size: 11u32
+        weight: .Semibold
+        align: .Center
+        interactive: true
+    })
+    tree.attach(dock_row, d_demo)
+
+    tree
+}
+
+// ---------------------------------------------------------------------------
+// Stock iOS 27.2 Settings App (SwiftUI)
+// ---------------------------------------------------------------------------
+
+pub fn stock_settings_swift() -> str {
+    r#"import SwiftUI
+
+@main
+struct SettingsApp: App {
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+        }
+    }
+}
+
+struct ContentView: View {
+    @State private var wifi = true
+    @State private var bluetooth = true
+    @State private var darkMode = true
+    @State private var airplaneMode = false
+    @State private var developerMode = true
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "gear")
+                                .foregroundStyle(.blue)
+                            Text("iOS 27.2 System")
+                                .font(.headline)
+                        }
+                        Text("Network: \(airplaneMode ? "Airplane Mode" : (wifi ? "Wi-Fi Connected" : "Offline"))")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("settings_network_status")
+                        Text("Bluetooth: \(bluetooth ? "On" : "Off") · Theme: \(darkMode ? "Dark" : "Light") · Dev: \(developerMode ? "On" : "Off")")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("settings_summary")
+                    }
+                    .padding(16)
+                    .glassEffect()
+
+                    Section("Connectivity") {
+                        Toggle("Airplane Mode", isOn: $airplaneMode)
+                            .accessibilityIdentifier("toggle_airplane")
+                        Divider()
+                        Toggle("Wi-Fi", isOn: $wifi)
+                            .accessibilityIdentifier("toggle_wifi")
+                        Divider()
+                        Toggle("Bluetooth", isOn: $bluetooth)
+                            .accessibilityIdentifier("toggle_bluetooth")
+                    }
+
+                    Section("Display & Developer") {
+                        Toggle("Dark Mode", isOn: $darkMode)
+                            .accessibilityIdentifier("toggle_dark_mode")
+                        Divider()
+                        Toggle("Developer Mode", isOn: $developerMode)
+                            .accessibilityIdentifier("toggle_developer_mode")
+                    }
+
+                    Button("Reset Defaults") {
+                        wifi = true
+                        bluetooth = true
+                        darkMode = true
+                        airplaneMode = false
+                        developerMode = true
+                    }
+                    .background(.blue)
+                    .foregroundStyle(.white)
+                    .cornerRadius(14)
+                    .frame(maxWidth: .infinity)
+                    .accessibilityIdentifier("btn_reset_settings")
+                }
+                .padding(12)
+            }
+            .navigationTitle("Settings")
+        }
+    }
+}
+"#
+}
+
+// ---------------------------------------------------------------------------
+// Stock iOS 27.2 Interactive Calculator App (SwiftUI)
+// ---------------------------------------------------------------------------
+
+pub fn stock_calculator_swift() -> str {
+    r#"import SwiftUI
+
+@main
+struct CalculatorApp: App {
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+        }
+    }
+}
+
+struct ContentView: View {
+    @State private var display = "0"
+    @State private var stored = 0
+    @State private var op = ""
+    @State private var fresh = true
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                VStack(alignment: .trailing, spacing: 4) {
+                    Text("\(op == "" ? "Ready" : "\(stored) \(op)")")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("calc_expr")
+                    Text("\(display)")
+                        .font(.system(size: 44, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .accessibilityIdentifier("calc_display")
+                }
+                .padding(18)
+                .frame(maxWidth: .infinity)
+                .glassEffect()
+
+                HStack(spacing: 10) {
+                    Button("AC") { display = "0"; stored = 0; op = ""; fresh = true }
+                        .background(.gray)
+                        .cornerRadius(22)
+                        .frame(maxWidth: .infinity, height: 54)
+                        .accessibilityIdentifier("calc_ac")
+                    Button("+/-") { display = String(0 - Int(display)) }
+                        .background(.gray)
+                        .cornerRadius(22)
+                        .frame(maxWidth: .infinity, height: 54)
+                        .accessibilityIdentifier("calc_sign")
+                    Button("%") { display = String(Int(display) / 100); fresh = true }
+                        .background(.gray)
+                        .cornerRadius(22)
+                        .frame(maxWidth: .infinity, height: 54)
+                        .accessibilityIdentifier("calc_pct")
+                    Button("/") { stored = Int(display); op = "/"; fresh = true }
+                        .background(.orange)
+                        .cornerRadius(22)
+                        .frame(maxWidth: .infinity, height: 54)
+                        .accessibilityIdentifier("calc_div")
+                }
+
+                HStack(spacing: 10) {
+                    Button("7") { if fresh { display = "7"; fresh = false } else { display += "7" } }
+                        .background(.indigo)
+                        .cornerRadius(22)
+                        .frame(maxWidth: .infinity, height: 54)
+                        .accessibilityIdentifier("calc_7")
+                    Button("8") { if fresh { display = "8"; fresh = false } else { display += "8" } }
+                        .background(.indigo)
+                        .cornerRadius(22)
+                        .frame(maxWidth: .infinity, height: 54)
+                        .accessibilityIdentifier("calc_8")
+                    Button("9") { if fresh { display = "9"; fresh = false } else { display += "9" } }
+                        .background(.indigo)
+                        .cornerRadius(22)
+                        .frame(maxWidth: .infinity, height: 54)
+                        .accessibilityIdentifier("calc_9")
+                    Button("*") { stored = Int(display); op = "*"; fresh = true }
+                        .background(.orange)
+                        .cornerRadius(22)
+                        .frame(maxWidth: .infinity, height: 54)
+                        .accessibilityIdentifier("calc_mul")
+                }
+
+                HStack(spacing: 10) {
+                    Button("4") { if fresh { display = "4"; fresh = false } else { display += "4" } }
+                        .background(.indigo)
+                        .cornerRadius(22)
+                        .frame(maxWidth: .infinity, height: 54)
+                        .accessibilityIdentifier("calc_4")
+                    Button("5") { if fresh { display = "5"; fresh = false } else { display += "5" } }
+                        .background(.indigo)
+                        .cornerRadius(22)
+                        .frame(maxWidth: .infinity, height: 54)
+                        .accessibilityIdentifier("calc_5")
+                    Button("6") { if fresh { display = "6"; fresh = false } else { display += "6" } }
+                        .background(.indigo)
+                        .cornerRadius(22)
+                        .frame(maxWidth: .infinity, height: 54)
+                        .accessibilityIdentifier("calc_6")
+                    Button("-") { stored = Int(display); op = "-"; fresh = true }
+                        .background(.orange)
+                        .cornerRadius(22)
+                        .frame(maxWidth: .infinity, height: 54)
+                        .accessibilityIdentifier("calc_sub")
+                }
+
+                HStack(spacing: 10) {
+                    Button("1") { if fresh { display = "1"; fresh = false } else { display += "1" } }
+                        .background(.indigo)
+                        .cornerRadius(22)
+                        .frame(maxWidth: .infinity, height: 54)
+                        .accessibilityIdentifier("calc_1")
+                    Button("2") { if fresh { display = "2"; fresh = false } else { display += "2" } }
+                        .background(.indigo)
+                        .cornerRadius(22)
+                        .frame(maxWidth: .infinity, height: 54)
+                        .accessibilityIdentifier("calc_2")
+                    Button("3") { if fresh { display = "3"; fresh = false } else { display += "3" } }
+                        .background(.indigo)
+                        .cornerRadius(22)
+                        .frame(maxWidth: .infinity, height: 54)
+                        .accessibilityIdentifier("calc_3")
+                    Button("+") { stored = Int(display); op = "+"; fresh = true }
+                        .background(.orange)
+                        .cornerRadius(22)
+                        .frame(maxWidth: .infinity, height: 54)
+                        .accessibilityIdentifier("calc_add")
+                }
+
+                HStack(spacing: 10) {
+                    Button("0") { if fresh { display = "0"; fresh = false } else { if display != "0" { display += "0" } } }
+                        .background(.indigo)
+                        .cornerRadius(22)
+                        .frame(maxWidth: .infinity, height: 54)
+                        .accessibilityIdentifier("calc_0")
+                    Button("C") { display = "0"; fresh = true }
+                        .background(.gray)
+                        .cornerRadius(22)
+                        .frame(maxWidth: .infinity, height: 54)
+                        .accessibilityIdentifier("calc_c")
+                    Button("=") {
+                        if op == "+" { display = String(stored + Int(display)) }
+                        else if op == "-" { display = String(stored - Int(display)) }
+                        else if op == "*" { display = String(stored * Int(display)) }
+                        else if op == "/" { display = String(stored / Int(display)) }
+                        op = ""
+                        fresh = true
+                    }
+                    .background(.orange)
+                    .cornerRadius(22)
+                    .frame(maxWidth: .infinity, height: 54)
+                    .accessibilityIdentifier("calc_eq")
+                }
+            }
+            .padding(12)
+            .navigationTitle("Calculator")
+        }
+    }
+}
+"#
+}
+
+// ---------------------------------------------------------------------------
+// Stock iOS 27.2 BloodSim Counter & Liquid Glass Showcase Demo (SwiftUI)
+// ---------------------------------------------------------------------------
+
+pub fn stock_counter_demo_swift() -> str {
+    r#"import SwiftUI
+
+@main
+struct BloodSimDemoApp: App {
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+        }
+    }
+}
+
+struct ContentView: View {
+    @State private var count = 0
+    @State private var glassEnabled = true
+    @State private var level = 0.5
+    @State private var username = "Developer"
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 16) {
+                    VStack(spacing: 10) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "swift")
+                                .foregroundStyle(.orange)
+                            Text("Hello, \(username)!")
+                                .font(.headline)
+                                .accessibilityIdentifier("demo_greeting")
+                        }
+                        Text("Count: \(count)")
+                            .font(.largeTitle)
+                            .bold()
+                            .accessibilityIdentifier("demo_count")
+                        Text("Next: \(count + 1) · Glass: \(glassEnabled ? "ON" : "OFF")")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("demo_subtitle")
+                        ProgressView(value: Double(count), total: 10.0)
+                            .tint(.blue)
+                            .accessibilityIdentifier("demo_progress")
+                    }
+                    .padding(18)
+                    .frame(maxWidth: .infinity)
+                    .glassEffect()
+
+                    HStack(spacing: 10) {
+                        Button("Decrement") {
+                            if count > 0 { count -= 1 }
+                        }
+                        .background(.red)
+                        .foregroundStyle(.white)
+                        .cornerRadius(14)
+                        .frame(maxWidth: .infinity)
+                        .accessibilityIdentifier("btn_decrement")
+
+                        Button("Reset") {
+                            count = 0
+                        }
+                        .background(.gray)
+                        .foregroundStyle(.white)
+                        .cornerRadius(14)
+                        .accessibilityIdentifier("btn_reset")
+
+                        Button("Increment") {
+                            count += 1
+                        }
+                        .background(.blue)
+                        .foregroundStyle(.white)
+                        .cornerRadius(14)
+                        .frame(maxWidth: .infinity)
+                        .accessibilityIdentifier("btn_increment")
+                    }
+
+                    Section("Interactive Controls") {
+                        Toggle("Liquid Glass Effect", isOn: $glassEnabled)
+                            .accessibilityIdentifier("toggle_glass")
+                        Divider()
+                        Slider(value: $level)
+                            .accessibilityIdentifier("slider_level")
+                        Divider()
+                        TextField("Your name", text: $username)
+                            .accessibilityIdentifier("field_username")
+                    }
+                }
+                .padding(14)
+            }
+            .navigationTitle("BloodSim Demo")
+        }
+    }
+}
+"#
+}
+
+// ---------------------------------------------------------------------------
+// Stock iOS 27.2 Notes App (SwiftUI) + Stock App Registry Helpers
+// ---------------------------------------------------------------------------
+
+pub fn stock_notes_swift() -> str {
+    r#"import SwiftUI
+
+@main
+struct NotesApp: App {
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+        }
+    }
+}
+
+struct ContentView: View {
+    @State private var noteCount = 3
+    @State private var draft = ""
+    @State private var pinnedOnly = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    TextField("New note title", text: $draft)
+                        .accessibilityIdentifier("notes_draft")
+                    Button("Add") {
+                        noteCount += 1
+                        draft = ""
+                    }
+                    .background(.orange)
+                    .foregroundStyle(.white)
+                    .cornerRadius(12)
+                    .accessibilityIdentifier("notes_add")
+                }
+
+                Toggle("Pinned Only", isOn: $pinnedOnly)
+                    .accessibilityIdentifier("notes_pinned")
+
+                Section("All Notes (\(noteCount))") {
+                    ForEach(0..<noteCount) { idx in
+                        HStack(spacing: 8) {
+                            Image(systemName: "star.fill")
+                                .foregroundStyle(.orange)
+                            Text("Note #\(idx + 1) · \(pinnedOnly ? "Pinned" : "iCloud")")
+                                .font(.body)
+                        }
+                    }
+                }
+            }
+            .padding(14)
+            .navigationTitle("Notes")
+        }
+    }
+}
+"#
+}
+
+pub fn stock_app_source(bundle_id: str) -> Option<str> {
+    if bundle_id == "com.apple.Preferences" {
+        return .Some(stock_settings_swift())
+    }
+    if bundle_id == "com.apple.calculator" {
+        return .Some(stock_calculator_swift())
+    }
+    if bundle_id == "com.bloodsim.demo" {
+        return .Some(stock_counter_demo_swift())
+    }
+    if bundle_id == "com.apple.mobilenotes" {
+        return .Some(stock_notes_swift())
+    }
+    .None
+}
+
+pub fn launch_stock_app(bundle_id: str) -> Option<SwiftAppRuntime> {
+    match stock_app_source(bundle_id) {
+        .Some(src) => {
+            try {
+                let rt = parse_swiftui_app(src, bundle_id)?
+                .Some(move rt)
+            } catch {
+                ParseError { .. } => .None
+            }
+        }
+        .None => .None
+    }
+}

@@ -1,0 +1,28 @@
+Package {
+    name: "bloodsim"
+    version: "0.1.0"
+    src: "."
+    entry: "bloodsim.main"
+    caps: [.Fs, .Net, .Stdio, .Env, .Clock, .Random, .Scheduler, .Process]
+    test_caps: [.Fs, .Net, .Stdio, .Env, .Clock, .Random, .Scheduler, .Process]
+    deps: [
+        Dep { name: "binfmt", source: .Blood }
+        Dep { name: "color", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "math", source: .Blood }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "xml", source: .Blood }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mcp", source: .Blood, caps: [.Stdio, .Clock, .Scheduler] }
+        Dep { name: "gpu", source: .Blood }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

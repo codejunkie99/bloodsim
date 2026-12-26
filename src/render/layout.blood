@@ -1,0 +1,1022 @@
+namespace bloodsim.render
+
+// CoreAnimation / SwiftUI-style 2-pass layout engine and iOS Accessibility tree builder.
+// Pure safe Blood v0.0.23, zero unsafe.
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct LayoutBox {
+    pub node_id: u32
+    pub rect_pt: bloodsim.types.SimRect
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LayoutResult {
+    pub boxes: Vec<LayoutBox>
+    pub snapshot: bloodsim.types.FrameSnapshot
+}
+
+/// Standard navigation bar height in points for the given device spec.
+priv fn nav_bar_height_pt(spec: bloodsim.types.DeviceSpec) -> i32 {
+    if spec.is_watch { 30i32 } else { 44i32 }
+}
+
+/// Look up the computed layout rectangle for `node_id`.
+priv fn rect_for_node(boxes: [LayoutBox], node_id: u32) -> Option<bloodsim.types.SimRect> {
+    for b in boxes {
+        if b.node_id == node_id {
+            return .Some(b.rect_pt)
+        }
+    }
+    .None
+}
+
+priv fn effective_pad_x(node: bloodsim.types.UiNode, is_watch: bool) -> i32 {
+    if node.pad_x > 0u32 || node.pad_y > 0u32 {
+        return node.pad_x.to_i32()
+    }
+    match node.kind {
+        .Card => if is_watch { 8i32 } else { 14i32 }
+        .List => if is_watch { 6i32 } else { 12i32 }
+        .Button => {
+            if node.children.len() > 0u64 {
+                if is_watch { 4i32 } else { 8i32 }
+            } else {
+                if is_watch { 10i32 } else { 16i32 }
+            }
+        }
+        .Badge => 8i32
+        .TextField => if is_watch { 8i32 } else { 12i32 }
+        .Toggle => 4i32
+        _ => 0i32
+    }
+}
+
+priv fn effective_pad_y(node: bloodsim.types.UiNode, is_watch: bool) -> i32 {
+    if node.pad_x > 0u32 || node.pad_y > 0u32 {
+        return node.pad_y.to_i32()
+    }
+    match node.kind {
+        .Card => if is_watch { 8i32 } else { 12i32 }
+        .List => if is_watch { 6i32 } else { 8i32 }
+        .Button => {
+            if node.children.len() > 0u64 {
+                if is_watch { 4i32 } else { 6i32 }
+            } else {
+                if is_watch { 6i32 } else { 10i32 }
+            }
+        }
+        .Badge => 4i32
+        .TextField => if is_watch { 6i32 } else { 8i32 }
+        .Toggle => 6i32
+        _ => 0i32
+    }
+}
+
+priv fn measure_text_pt(text: str, font_size_pt: u32, scale: u32, max_w_pt: i32) -> (i32, i32) {
+    let sc = max_u32(1u32, scale)
+    let fpt = if font_size_pt == 0u32 { 16u32 } else { font_size_pt }
+    let fpx = fpt * sc
+    let gs = font_scale_for_px(fpx)
+    let min_line_h = ((7u32 * gs + sc - 1u32) / sc).to_i32()
+    let line_step = ((9u32 * gs + sc - 1u32) / sc).to_i32()
+    if text.len() == 0u64 {
+        return (0i32, min_line_h)
+    }
+    let dims = measure_text_px(text, fpx)
+    let tw = ((dims.0 + sc - 1u32) / sc).to_i32()
+    let th = max_i32(min_line_h, ((dims.1 + sc - 1u32) / sc).to_i32())
+    if max_w_pt > 0i32 && tw > max_w_pt {
+        let lines = min_i32(16i32, (tw + max_w_pt - 1i32) / max_w_pt)
+        let wrapped_h = max_i32(th, lines * line_step - max_i32(0i32, line_step - min_line_h))
+        return (max_w_pt, wrapped_h)
+    }
+    (tw, th)
+}
+
+priv fn node_expands_width(tree: bloodsim.types.UiTree, node_id: u32, depth: u32) -> bool {
+    if depth >= 32u32 || node_id.to_u64() >= tree.nodes.len() {
+        return false
+    }
+    let node = tree.nodes.get_view(node_id.to_u64())
+    let .Some(n) = node else { return false }
+    if n.fixed_w > 0u32 {
+        return false
+    }
+    if n.flex {
+        return true
+    }
+    match n.kind {
+        .Root | .NavigationStack | .ScrollView | .List | .Card | .Divider | .TextField | .Toggle | .Slider | .ProgressView => true
+        .Text => n.align != .Leading || n.has_bg || n.has_glass || n.has_gradient
+        .VStack | .ZStack => {
+            if n.has_bg || n.has_glass || n.has_gradient {
+                return true
+            }
+            for cid in n.children {
+                if node_expands_width(tree, cid, depth + 1u32) {
+                    return true
+                }
+            }
+            false
+        }
+        .HStack => {
+            if n.has_bg || n.has_glass || n.has_gradient {
+                return true
+            }
+            for cid in n.children {
+                if cid.to_u64() < tree.nodes.len() {
+                    if tree.nodes.get_view(cid.to_u64()) is .Some(cn) {
+                        if cn.kind == .Spacer || cn.flex {
+                            return true
+                        }
+                    }
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn is_vstack_flex_child(tree: bloodsim.types.UiTree, child_id: u32) -> bool {
+    if child_id.to_u64() >= tree.nodes.len() {
+        return false
+    }
+    let .Some(cn) = tree.nodes.get_view(child_id.to_u64()) else { return false }
+    if cn.fixed_h > 0u32 {
+        return false
+    }
+    if cn.kind == .Spacer {
+        return true
+    }
+    if cn.flex {
+        match cn.kind {
+            .ScrollView | .List | .Canvas => return true
+            _ => return false
+        }
+    }
+    false
+}
+
+priv fn is_hstack_flex_child(tree: bloodsim.types.UiTree, child_id: u32) -> bool {
+    if child_id.to_u64() >= tree.nodes.len() {
+        return false
+    }
+    let .Some(cn) = tree.nodes.get_view(child_id.to_u64()) else { return false }
+    if cn.fixed_w > 0u32 {
+        return false
+    }
+    cn.kind == .Spacer || cn.flex
+}
+
+priv fn measure_node(
+    tree: bloodsim.types.UiTree,
+    node_id: u32,
+    avail_w: i32,
+    avail_h: i32,
+    scale: u32,
+    is_watch: bool,
+    depth: u32,
+) -> (i32, i32) {
+    if depth >= 64u32 || node_id.to_u64() >= tree.nodes.len() {
+        return (0i32, 0i32)
+    }
+    let .Some(n) = tree.nodes.get_view(node_id.to_u64()) else { return (0i32, 0i32) }
+    let px = effective_pad_x(n, is_watch)
+    let py = effective_pad_y(n, is_watch)
+    let target_w = if n.fixed_w > 0u32 { n.fixed_w.to_i32() } else { avail_w }
+    let inner_w = max_i32(0i32, target_w - px * 2i32)
+    let inner_h = max_i32(0i32, avail_h - py * 2i32)
+
+    let raw = match n.kind {
+        .Spacer => (0i32, 0i32)
+        .Divider => (avail_w, max_i32(1i32, 1i32 + py * 2i32))
+        .Text => {
+            let td = measure_text_pt(n.label, n.font_size, scale, inner_w)
+            (td.0 + px * 2i32, td.1 + py * 2i32)
+        }
+        .Badge => {
+            let td = measure_text_pt(n.label, if n.font_size == 16u32 { 12u32 } else { n.font_size }, scale, inner_w)
+            let sym_w = if n.symbol.len() > 0u64 { 14i32 } else { 0i32 }
+            let w = td.0 + sym_w + px * 2i32
+            let h = max_i32(22i32, td.1 + py * 2i32)
+            (w, h)
+        }
+        .Image => {
+            let sz = max_u32(20u32, n.font_size).to_i32()
+            (sz + px * 2i32, sz + py * 2i32)
+        }
+        .RoundedRect | .Circle | .Canvas => {
+            let def = if is_watch { 36i32 } else { 48i32 }
+            let w = if n.flex { avail_w } else { def }
+            (w, def)
+        }
+        .TextField => {
+            let h = if is_watch { 30i32 } else { 42i32 }
+            (avail_w, h)
+        }
+        .Toggle => {
+            let h = if is_watch { 32i32 } else { 42i32 }
+            (avail_w, h)
+        }
+        .Slider => {
+            let h = if is_watch { 26i32 } else { 34i32 }
+            (avail_w, h)
+        }
+        .ProgressView => {
+            let h = if n.label.len() > 0u64 {
+                let td = measure_text_pt(n.label, n.font_size, scale, inner_w)
+                td.1 + 14i32
+            } else {
+                10i32
+            }
+            (avail_w, h + py * 2i32)
+        }
+        .Button => {
+            if n.children.len() > 0u64 {
+                let sum_h = 0i32
+                let max_w = 0i32
+                let sp = n.spacing.to_i32()
+                let count = n.children.len()
+                for i in 0u64..count {
+                    let cid = n.children[i]
+                    let cd = measure_node(tree, cid, inner_w, inner_h, scale, is_watch, depth + 1u32)
+                    if cd.0 > max_w {
+                        max_w = cd.0
+                    }
+                    sum_h = sum_h + cd.1
+                    if i + 1u64 < count {
+                        sum_h = sum_h + sp
+                    }
+                }
+                let bw = if n.flex { avail_w } else { max_w + px * 2i32 }
+                let min_h = if is_watch { 28i32 } else { 36i32 }
+                (bw, max_i32(min_h, sum_h + py * 2i32))
+            } else {
+                let td = measure_text_pt(n.label, n.font_size, scale, inner_w)
+                let sym_w = if n.symbol.len() > 0u64 {
+                    max_u32(14u32, n.font_size).to_i32() + (if n.label.len() > 0u64 { 6i32 } else { 0i32 })
+                } else {
+                    0i32
+                }
+                let min_w = if is_watch { 44i32 } else { 64i32 }
+                let min_h = if is_watch { 30i32 } else { 42i32 }
+                let content_w = max_i32(min_w, td.0 + sym_w + px * 2i32)
+                let bw = if n.flex { avail_w } else { content_w }
+                let bh = max_i32(min_h, td.1 + py * 2i32)
+                (bw, bh)
+            }
+        }
+        .HStack => {
+            let count = n.children.len()
+            let sp = n.spacing.to_i32()
+            let total_w = 0i32
+            let max_h = 0i32
+            let has_flex = false
+            for i in 0u64..count {
+                let cid = n.children[i]
+                if is_hstack_flex_child(tree, cid) {
+                    has_flex = true
+                }
+                let cd = measure_node(tree, cid, inner_w, inner_h, scale, is_watch, depth + 1u32)
+                total_w = total_w + cd.0
+                if cd.1 > max_h {
+                    max_h = cd.1
+                }
+                if i + 1u64 < count {
+                    total_w = total_w + sp
+                }
+            }
+            let w = if has_flex || n.flex || n.has_bg || n.has_glass || n.has_gradient {
+                avail_w
+            } else {
+                min_i32(avail_w, total_w + px * 2i32)
+            }
+            (w, max_h + py * 2i32)
+        }
+        .ZStack => {
+            let max_w = 0i32
+            let max_h = 0i32
+            for cid in n.children {
+                let cd = measure_node(tree, cid, inner_w, inner_h, scale, is_watch, depth + 1u32)
+                if cd.0 > max_w { max_w = cd.0 }
+                if cd.1 > max_h { max_h = cd.1 }
+            }
+            let w = if n.flex { avail_w } else { min_i32(avail_w, max_w + px * 2i32) }
+            (w, max_h + py * 2i32)
+        }
+        .Root | .NavigationStack | .ScrollView | .List | .VStack | .Card => {
+            let nav_h = if n.kind == .NavigationStack && n.label.len() > 0u64 {
+                if is_watch { 30i32 } else { 44i32 }
+            } else {
+                0i32
+            }
+            let count = n.children.len()
+            let sp = n.spacing.to_i32()
+            let sum_h = nav_h
+            let max_w = 0i32
+            for i in 0u64..count {
+                let cid = n.children[i]
+                let cd = measure_node(tree, cid, inner_w, max_i32(0i32, inner_h - sum_h), scale, is_watch, depth + 1u32)
+                if cd.0 > max_w {
+                    max_w = cd.0
+                }
+                sum_h = sum_h + cd.1
+                if i + 1u64 < count {
+                    sum_h = sum_h + sp
+                }
+            }
+            let expands = node_expands_width(tree, node_id, 0u32)
+            let w = if expands { avail_w } else { min_i32(avail_w, max_w + px * 2i32) }
+            let h = if n.kind == .Root || n.kind == .NavigationStack {
+                max_i32(avail_h, sum_h + py * 2i32)
+            } else {
+                sum_h + py * 2i32
+            }
+            (w, h)
+        }
+    }
+
+    let fw = if n.fixed_w > 0u32 { n.fixed_w.to_i32() } else { raw.0 }
+    let fh = if n.fixed_h > 0u32 { n.fixed_h.to_i32() } else { raw.1 }
+    (max_i32(0i32, fw), max_i32(0i32, fh))
+}
+
+priv fn arrange_vstack_children(
+    tree: bloodsim.types.UiTree,
+    children: [u32],
+    cx: i32,
+    cy: i32,
+    cw: i32,
+    ch: i32,
+    spacing: i32,
+    align: bloodsim.types.Align,
+    scale: u32,
+    is_watch: bool,
+    depth: u32,
+    mut boxes: Vec<LayoutBox>,
+) {
+    let count = children.len()
+    if count == 0u64 {
+        return
+    }
+    let total_spacing = if count > 1u64 { spacing * (count.to_i32() - 1i32) } else { 0i32 }
+    let fixed_h_sum = 0i32
+    let flex_count = 0i32
+    let widths: Vec<i32> = Vec.with_capacity(count)
+    let heights: Vec<i32> = Vec.with_capacity(count)
+    let is_flex: Vec<bool> = Vec.with_capacity(count)
+
+    for i in 0u64..count {
+        let cid = children[i]
+        let fl = is_vstack_flex_child(tree, cid)
+        let dims = measure_node(tree, cid, cw, ch, scale, is_watch, depth + 1u32)
+        widths.push(min_i32(cw, dims.0))
+        if fl {
+            flex_count = flex_count + 1i32
+            heights.push(0i32)
+        } else {
+            fixed_h_sum = fixed_h_sum + dims.1
+            heights.push(dims.1)
+        }
+        is_flex.push(fl)
+    }
+
+    let rem_h = max_i32(0i32, ch - fixed_h_sum - total_spacing)
+    let flex_each = if flex_count > 0i32 { rem_h / flex_count } else { 0i32 }
+    let flex_rem = if flex_count > 0i32 { rem_h - flex_each * flex_count } else { 0i32 }
+
+    let cur_y = cy
+    let flex_seen = 0i32
+    for i in 0u64..count {
+        let cid = children[i]
+        let child_h = if is_flex[i] {
+            let extra = if flex_seen < flex_rem { 1i32 } else { 0i32 }
+            flex_seen = flex_seen + 1i32
+            flex_each + extra
+        } else {
+            heights[i]
+        }
+        let child_w = if node_expands_width(tree, cid, 0u32) {
+            cw
+        } else {
+            widths[i]
+        }
+        let child_x = match align {
+            .Leading => cx
+            .Center => cx + (cw - child_w) / 2i32
+            .Trailing => cx + (cw - child_w)
+        }
+        let rect = bloodsim.types.SimRect { x: child_x, y: cur_y, w: child_w, h: child_h }
+        arrange_node(tree, cid, rect, scale, is_watch, depth + 1u32, mut boxes)
+        cur_y = cur_y + child_h + spacing
+    }
+}
+
+priv fn arrange_hstack_children(
+    tree: bloodsim.types.UiTree,
+    children: [u32],
+    cx: i32,
+    cy: i32,
+    cw: i32,
+    ch: i32,
+    spacing: i32,
+    align: bloodsim.types.Align,
+    scale: u32,
+    is_watch: bool,
+    depth: u32,
+    mut boxes: Vec<LayoutBox>,
+) {
+    let count = children.len()
+    if count == 0u64 {
+        return
+    }
+    let total_spacing = if count > 1u64 { spacing * (count.to_i32() - 1i32) } else { 0i32 }
+    let fixed_w_sum = 0i32
+    let flex_count = 0i32
+    let widths: Vec<i32> = Vec.with_capacity(count)
+    let heights: Vec<i32> = Vec.with_capacity(count)
+    let is_flex: Vec<bool> = Vec.with_capacity(count)
+
+    for i in 0u64..count {
+        let cid = children[i]
+        let fl = is_hstack_flex_child(tree, cid)
+        let dims = measure_node(tree, cid, cw, ch, scale, is_watch, depth + 1u32)
+        if fl {
+            flex_count = flex_count + 1i32
+            widths.push(0i32)
+        } else {
+            fixed_w_sum = fixed_w_sum + dims.0
+            widths.push(dims.0)
+        }
+        heights.push(min_i32(ch, dims.1))
+        is_flex.push(fl)
+    }
+
+    // If non-flex children overflow available width, scale them down proportionally.
+    let avail_for_fixed = max_i32(0i32, cw - total_spacing)
+    if flex_count == 0i32 && fixed_w_sum > avail_for_fixed && fixed_w_sum > 0i32 {
+        let new_sum = 0i32
+        for i in 0u64..count {
+            let scaled = (widths[i].to_i64() * avail_for_fixed.to_i64() / fixed_w_sum.to_i64()).to_i32()
+            widths[i] = max_i32(1i32, scaled)
+            new_sum = new_sum + widths[i]
+        }
+        fixed_w_sum = new_sum
+    }
+
+    let rem_w = max_i32(0i32, cw - fixed_w_sum - total_spacing)
+    let flex_each = if flex_count > 0i32 { rem_w / flex_count } else { 0i32 }
+    let flex_rem = if flex_count > 0i32 { rem_w - flex_each * flex_count } else { 0i32 }
+
+    let total_used = if flex_count > 0i32 { cw } else { fixed_w_sum + total_spacing }
+    let cur_x = if flex_count > 0i32 {
+        cx
+    } else {
+        match align {
+            .Leading => cx
+            .Center => cx + max_i32(0i32, (cw - total_used) / 2i32)
+            .Trailing => cx + max_i32(0i32, cw - total_used)
+        }
+    }
+
+    let flex_seen = 0i32
+    for i in 0u64..count {
+        let cid = children[i]
+        let child_w = if is_flex[i] {
+            let extra = if flex_seen < flex_rem { 1i32 } else { 0i32 }
+            flex_seen = flex_seen + 1i32
+            flex_each + extra
+        } else {
+            widths[i]
+        }
+        let child_h = if cid.to_u64() < tree.nodes.len() {
+            if tree.nodes.get_view(cid.to_u64()) is .Some(cn) {
+                if cn.kind == .Divider { ch } else { heights[i] }
+            } else {
+                heights[i]
+            }
+        } else {
+            heights[i]
+        }
+        let child_y = cy + max_i32(0i32, (ch - child_h) / 2i32)
+        let rect = bloodsim.types.SimRect { x: cur_x, y: child_y, w: child_w, h: child_h }
+        arrange_node(tree, cid, rect, scale, is_watch, depth + 1u32, mut boxes)
+        cur_x = cur_x + child_w + spacing
+    }
+}
+
+priv fn arrange_node(
+    tree: bloodsim.types.UiTree,
+    node_id: u32,
+    rect: bloodsim.types.SimRect,
+    scale: u32,
+    is_watch: bool,
+    depth: u32,
+    mut boxes: Vec<LayoutBox>,
+) {
+    if depth >= 64u32 || node_id.to_u64() >= tree.nodes.len() {
+        return
+    }
+    boxes.push(LayoutBox { node_id: node_id, rect_pt: rect })
+    let .Some(n) = tree.nodes.get_view(node_id.to_u64()) else { return }
+    if n.children.len() == 0u64 {
+        return
+    }
+
+    let px = effective_pad_x(n, is_watch)
+    let py = effective_pad_y(n, is_watch)
+    let cx = rect.x + px
+    let cy = rect.y + py
+    let cw = max_i32(0i32, rect.w - px * 2i32)
+    let ch = max_i32(0i32, rect.h - py * 2i32)
+    let sp = n.spacing.to_i32()
+
+    match n.kind {
+        .NavigationStack => {
+            let nav_h = if n.label.len() > 0u64 {
+                if is_watch { 30i32 } else { 44i32 }
+            } else {
+                0i32
+            }
+            arrange_vstack_children(
+                tree,
+                n.children.view_of(),
+                cx,
+                cy + nav_h,
+                cw,
+                max_i32(0i32, ch - nav_h),
+                sp,
+                n.align,
+                scale,
+                is_watch,
+                depth,
+                mut boxes,
+            )
+        }
+        .Root | .VStack | .ScrollView | .List | .Card => {
+            arrange_vstack_children(
+                tree,
+                n.children.view_of(),
+                cx,
+                cy,
+                cw,
+                ch,
+                sp,
+                n.align,
+                scale,
+                is_watch,
+                depth,
+                mut boxes,
+            )
+        }
+        .Button => {
+            // Center child content inside a custom-label Button
+            arrange_vstack_children(
+                tree,
+                n.children.view_of(),
+                cx,
+                cy,
+                cw,
+                ch,
+                sp,
+                .Center,
+                scale,
+                is_watch,
+                depth,
+                mut boxes,
+            )
+        }
+        .HStack => {
+            arrange_hstack_children(
+                tree,
+                n.children.view_of(),
+                cx,
+                cy,
+                cw,
+                ch,
+                sp,
+                n.align,
+                scale,
+                is_watch,
+                depth,
+                mut boxes,
+            )
+        }
+        .ZStack => {
+            for cid in n.children {
+                let dims = measure_node(tree, cid, cw, ch, scale, is_watch, depth + 1u32)
+                let child_w = if node_expands_width(tree, cid, 0u32) { cw } else { min_i32(cw, dims.0) }
+                let child_h = min_i32(ch, dims.1)
+                let child_x = match n.align {
+                    .Trailing => cx + max_i32(0i32, cw - child_w)
+                    _ => cx + max_i32(0i32, (cw - child_w) / 2i32)
+                }
+                let child_y = cy + max_i32(0i32, (ch - child_h) / 2i32)
+                let child_rect = bloodsim.types.SimRect { x: child_x, y: child_y, w: child_w, h: child_h }
+                arrange_node(tree, cid, child_rect, scale, is_watch, depth + 1u32, mut boxes)
+            }
+        }
+        _ => {
+            // Any other container with children lays them out stacked vertically
+            arrange_vstack_children(
+                tree,
+                n.children.view_of(),
+                cx,
+                cy,
+                cw,
+                ch,
+                sp,
+                n.align,
+                scale,
+                is_watch,
+                depth,
+                mut boxes,
+            )
+        }
+    }
+}
+
+// ============================================================================
+// Accessibility Tree Construction
+// ============================================================================
+
+priv fn ax_role_name(kind: bloodsim.types.UiKind) -> str {
+    match kind {
+        .Root => "root"
+        .VStack => "vstack"
+        .HStack => "hstack"
+        .ZStack => "zstack"
+        .ScrollView => "scrollview"
+        .List => "list"
+        .NavigationStack => "navigation"
+        .Text => "text"
+        .Button => "button"
+        .TextField => "textfield"
+        .Toggle => "toggle"
+        .Slider => "slider"
+        .ProgressView => "progress"
+        .Image => "image"
+        .Spacer => "spacer"
+        .Divider => "divider"
+        .Card => "card"
+        .RoundedRect => "rect"
+        .Circle => "circle"
+        .Badge => "badge"
+        .Canvas => "canvas"
+    }
+}
+
+priv fn is_interactive_kind(kind: bloodsim.types.UiKind) -> bool {
+    match kind {
+        .Button | .TextField | .Toggle | .Slider => true
+        _ => false
+    }
+}
+
+priv fn collect_descendant_label(tree: bloodsim.types.UiTree, node_id: u32, depth: u32) -> str {
+    if depth >= 16u32 || node_id.to_u64() >= tree.nodes.len() {
+        return ""
+    }
+    let .Some(n) = tree.nodes.get_view(node_id.to_u64()) else { return "" }
+    if n.label.len() > 0u64 {
+        return n.label.clone()
+    }
+    for cid in n.children {
+        let lbl = collect_descendant_label(tree, cid, depth + 1u32)
+        if lbl.len() > 0u64 {
+            return lbl
+        }
+    }
+    if n.symbol.len() > 0u64 {
+        return n.symbol.clone()
+    }
+    ""
+}
+
+priv fn build_ax_walk(
+    tree: bloodsim.types.UiTree,
+    boxes: [LayoutBox],
+    node_id: u32,
+    inside_button: bool,
+    depth: u32,
+    mut next_ref: u32,
+    mut out: Vec<bloodsim.types.AxNode>,
+) {
+    if depth >= 64u32 || node_id.to_u64() >= tree.nodes.len() {
+        return
+    }
+    let .Some(n) = tree.nodes.get_view(node_id.to_u64()) else { return }
+    let frame = rect_for_node(boxes, node_id) ?? bloodsim.types.SimRect {}
+    let interactive = n.interactive || is_interactive_kind(n.kind) || n.action.len() > 0u64
+
+    let eff_label = if n.label.len() > 0u64 {
+        n.label.clone()
+    } else if n.kind == .Button {
+        collect_descendant_label(tree, node_id, 0u32)
+    } else if n.kind == .Image && n.symbol.len() > 0u64 {
+        n.symbol.clone()
+    } else {
+        ""
+    }
+
+    let eff_value = if n.value.len() > 0u64 {
+        n.value.clone()
+    } else if n.kind == .Toggle {
+        if n.toggled { "on" } else { "off" }
+    } else if n.kind == .Slider || n.kind == .ProgressView {
+        "${n.progress}%"
+    } else {
+        ""
+    }
+
+    let should_emit = if inside_button {
+        interactive || n.identifier.len() > 0u64
+    } else {
+        match n.kind {
+            .Root | .Spacer | .Divider => interactive || n.identifier.len() > 0u64
+            _ => interactive || eff_label.len() > 0u64 || n.identifier.len() > 0u64
+        }
+    }
+
+    if should_emit {
+        let ref_id = "@e$next_ref"
+        next_ref = next_ref + 1u32
+        out.push(bloodsim.types.AxNode {
+            ref_id: move ref_id
+            node_id: n.id
+            role: ax_role_name(n.kind)
+            label: move eff_label
+            value: move eff_value
+            identifier: n.identifier.clone()
+            action: n.action.clone()
+            frame: frame
+            interactive: interactive
+            enabled: n.enabled
+        })
+    }
+
+    let child_inside_btn = inside_button || n.kind == .Button
+    for cid in n.children {
+        build_ax_walk(tree, boxes, cid, child_inside_btn, depth + 1u32, mut next_ref, mut out)
+    }
+}
+
+/// Lay out a `UiTree` inside the device safe area and construct its `FrameSnapshot` Accessibility tree.
+pub fn layout_tree(
+    tree: bloodsim.types.UiTree,
+    device_name: str,
+    spec: bloodsim.types.DeviceSpec,
+    appearance: bloodsim.types.Appearance,
+) -> LayoutResult {
+    let boxes: Vec<LayoutBox> = []
+    let safe_top = spec.safe_top_pt.to_i32()
+    let safe_bottom = spec.safe_bottom_pt.to_i32()
+    let safe_h = max_i32(0i32, spec.height_pt.to_i32() - safe_top - safe_bottom)
+    let root_rect = bloodsim.types.SimRect {
+        x: 0i32
+        y: safe_top
+        w: spec.width_pt.to_i32()
+        h: safe_h
+    }
+
+    if tree.nodes.len() > 0u64 && tree.root.to_u64() < tree.nodes.len() {
+        arrange_node(tree, tree.root, root_rect, spec.scale, spec.is_watch, 0u32, mut boxes)
+    }
+
+    let elements: Vec<bloodsim.types.AxNode> = []
+    let next_ref: u32 = 1u32
+    if tree.nodes.len() > 0u64 && tree.root.to_u64() < tree.nodes.len() {
+        build_ax_walk(tree, boxes.view_of(), tree.root, false, 0u32, mut next_ref, mut elements)
+    }
+
+    let snapshot = bloodsim.types.FrameSnapshot {
+        device_name: device_name.clone()
+        model: spec.model
+        appearance: appearance
+        bundle_id: tree.bundle_id.clone()
+        width_pt: spec.width_pt
+        height_pt: spec.height_pt
+        scale: spec.scale
+        elements: move elements
+    }
+
+    LayoutResult { boxes: move boxes, snapshot: move snapshot }
+}
+
+// ============================================================================
+// Hit Testing, Element Query, and Agent-Readable Formatting
+// ============================================================================
+
+/// Find the best element containing `(x_pt, y_pt)`, preferring deepest interactive elements.
+pub fn hit_test(snapshot: bloodsim.types.FrameSnapshot, x_pt: i32, y_pt: i32) -> Option<bloodsim.types.AxNode> {
+    let found = false
+    let best_idx: u64 = 0u64
+    let best_tier: u32 = 0u32
+    let best_area: i64 = 9_223_372_036_854_775_807i64
+
+    let n = snapshot.elements.len()
+    for i in 0u64..n {
+        let .Some(el) = snapshot.elements.get_view(i) else { continue }
+        if !el.frame.contains(x_pt, y_pt) {
+            continue
+        }
+        let tier: u32 = if el.interactive && el.enabled {
+            3u32
+        } else if el.interactive {
+            2u32
+        } else {
+            1u32
+        }
+        let area = max_i32(0i32, el.frame.w).to_i64() * max_i32(0i32, el.frame.h).to_i64()
+        if !found || tier > best_tier || (tier == best_tier && area <= best_area) {
+            found = true
+            best_idx = i
+            best_tier = tier
+            best_area = area
+        }
+    }
+
+    if !found {
+        return .None
+    }
+    snapshot.elements.get_cloned(best_idx)
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn str_eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_contains_ascii_ci(haystack: str, needle: str) -> bool {
+    let hn = haystack.len()
+    let nn = needle.len()
+    if nn == 0u64 {
+        return true
+    }
+    if nn > hn {
+        return false
+    }
+    let limit = hn - nn + 1u64
+    for i in 0u64..limit {
+        let ok = for j in 0u64..nn {
+            if ascii_lower(haystack.byte(i + j)) != ascii_lower(needle.byte(j)) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+/// Query an Accessibility element by `@eN` ref, exact identifier, exact label, or substring label.
+pub fn find_element(snapshot: bloodsim.types.FrameSnapshot, query: str) -> Option<bloodsim.types.AxNode> {
+    if query.len() == 0u64 {
+        return .None
+    }
+    let n = snapshot.elements.len()
+
+    // 1. Exact ref_id match ("@e1", "@e2", ...)
+    for i in 0u64..n {
+        if snapshot.elements.get_view(i) is .Some(el) {
+            if el.ref_id == query {
+                return snapshot.elements.get_cloned(i)
+            }
+        }
+    }
+
+    // 2. Exact identifier match (prefer interactive)
+    let id_fallback: Option<u64> = .None
+    for i in 0u64..n {
+        if snapshot.elements.get_view(i) is .Some(el) {
+            if el.identifier.len() > 0u64 && el.identifier == query {
+                if el.interactive {
+                    return snapshot.elements.get_cloned(i)
+                }
+                if id_fallback.is_none() {
+                    id_fallback = .Some(i)
+                }
+            }
+        }
+    }
+    if id_fallback is .Some(idx) {
+        return snapshot.elements.get_cloned(idx)
+    }
+
+    // 3. Exact label match (case-sensitive, prefer interactive)
+    let lbl_fallback: Option<u64> = .None
+    for i in 0u64..n {
+        if snapshot.elements.get_view(i) is .Some(el) {
+            if el.label == query {
+                if el.interactive {
+                    return snapshot.elements.get_cloned(i)
+                }
+                if lbl_fallback.is_none() {
+                    lbl_fallback = .Some(i)
+                }
+            }
+        }
+    }
+    if lbl_fallback is .Some(idx) {
+        return snapshot.elements.get_cloned(idx)
+    }
+
+    // 4. Case-insensitive exact label match (prefer interactive)
+    let ci_fallback: Option<u64> = .None
+    for i in 0u64..n {
+        if snapshot.elements.get_view(i) is .Some(el) {
+            if str_eq_ascii_ci(el.label, query) {
+                if el.interactive {
+                    return snapshot.elements.get_cloned(i)
+                }
+                if ci_fallback.is_none() {
+                    ci_fallback = .Some(i)
+                }
+            }
+        }
+    }
+    if ci_fallback is .Some(idx) {
+        return snapshot.elements.get_cloned(idx)
+    }
+
+    // 5. Substring match on label or identifier (prefer interactive)
+    let sub_fallback: Option<u64> = .None
+    for i in 0u64..n {
+        if snapshot.elements.get_view(i) is .Some(el) {
+            let hit = el.label.contains(query)
+                || str_contains_ascii_ci(el.label, query)
+                || (el.identifier.len() > 0u64 && str_contains_ascii_ci(el.identifier, query))
+            if hit {
+                if el.interactive {
+                    return snapshot.elements.get_cloned(i)
+                }
+                if sub_fallback.is_none() {
+                    sub_fallback = .Some(i)
+                }
+            }
+        }
+    }
+    if sub_fallback is .Some(idx) {
+        return snapshot.elements.get_cloned(idx)
+    }
+
+    .None
+}
+
+/// Format an agent-readable snapshot summary:
+/// `device <name> · WxH pt · front <bundle_id>`
+/// followed by `@e1 button "Increment" (201,420)` lines.
+pub fn format_snapshot_text(snapshot: bloodsim.types.FrameSnapshot) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("device ")
+    b.push_str(snapshot.device_name)
+    b.push_str(" · ")
+    b.push_u64(snapshot.width_pt.to_u64())
+    b.push_str("x")
+    b.push_u64(snapshot.height_pt.to_u64())
+    b.push_str(" pt · front ")
+    b.push_str(snapshot.bundle_id)
+
+    for el in snapshot.elements {
+        b.push_str("\n")
+        b.push_str(el.ref_id)
+        b.push_str(" ")
+        b.push_str(el.role)
+        b.push_str(" \"")
+        b.push_str(el.label)
+        b.push_str("\" (")
+        b.push_i64(el.frame.center_x().to_i64())
+        b.push_str(",")
+        b.push_i64(el.frame.center_y().to_i64())
+        b.push_str(")")
+        if el.value.len() > 0u64 {
+            b.push_str(" [")
+            b.push_str(el.value)
+            b.push_str("]")
+        }
+        if el.identifier.len() > 0u64 {
+            b.push_str(" #")
+            b.push_str(el.identifier)
+        }
+        if !el.enabled {
+            b.push_str(" (disabled)")
+        }
+    }
+
+    b.finish()
+}

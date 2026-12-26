@@ -1,0 +1,2565 @@
+namespace bloodsim.swiftui
+
+@derive(Eq, Show, std.Json)
+pub struct ParseError {
+    pub message: str = ""
+    pub pos: u64 = 0u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum TokKind {
+    Ident
+    StrLit
+    IntLit
+    FloatLit
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    Dot
+    Comma
+    Colon
+    Semi
+    Eq
+    At
+    Dollar
+    RangeHalf
+    RangeClosed
+    Arrow
+    Op
+    Eof
+}
+
+@derive(Eq, Show)
+priv struct Token {
+    kind: TokKind
+    text: str
+    pos: u64
+    end_pos: u64
+}
+
+// ---------------------------------------------------------------------------
+// SwiftUI Lexer (handles //, /* */, strings with nested \(...) interpolation)
+// ---------------------------------------------------------------------------
+
+priv fn lex_is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn lex_is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn lex_is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn lex_is_ident_cont(b: u8) -> bool {
+    lex_is_ident_start(b) || lex_is_digit(b)
+}
+
+priv fn lex_skip_interp(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = start
+    let depth = 1u32
+    while i < n && depth > 0u32 {
+        let b = src.byte(i)
+        if b == 34u8 {
+            i = i + 1u64
+            while i < n {
+                let sb = src.byte(i)
+                if sb == 92u8 && i + 1u64 < n {
+                    if src.byte(i + 1u64) == 40u8 {
+                        i = lex_skip_interp(src, i + 2u64)
+                    } else {
+                        i = i + 2u64
+                    }
+                } else if sb == 34u8 {
+                    i = i + 1u64
+                    break
+                } else {
+                    i = i + 1u64
+                }
+            }
+        } else if b == 40u8 {
+            depth = depth + 1u32
+            i = i + 1u64
+        } else if b == 41u8 {
+            depth = depth - 1u32
+            i = i + 1u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    i
+}
+
+priv fn tokenize(src: str) -> Vec<Token> fails { ParseError } {
+    let toks: Vec<Token> = []
+    let n = src.len()
+    let i = 0u64
+
+    while i < n {
+        let b = src.byte(i)
+
+        // Skip whitespace
+        if lex_is_space(b) {
+            i = i + 1u64
+            continue
+        }
+
+        // Line comment //
+        if b == 47u8 && i + 1u64 < n && src.byte(i + 1u64) == 47u8 {
+            i = i + 2u64
+            while i < n && src.byte(i) != 10u8 {
+                i = i + 1u64
+            }
+            continue
+        }
+
+        // Block comment /* ... */ (supports nesting like Swift)
+        if b == 47u8 && i + 1u64 < n && src.byte(i + 1u64) == 42u8 {
+            let start = i
+            i = i + 2u64
+            let depth = 1u32
+            while i < n && depth > 0u32 {
+                if src.byte(i) == 47u8 && i + 1u64 < n && src.byte(i + 1u64) == 42u8 {
+                    depth = depth + 1u32
+                    i = i + 2u64
+                } else if src.byte(i) == 42u8 && i + 1u64 < n && src.byte(i + 1u64) == 47u8 {
+                    depth = depth - 1u32
+                    i = i + 2u64
+                } else {
+                    i = i + 1u64
+                }
+            }
+            if depth > 0u32 {
+                fail ParseError { message: "Unterminated block comment", pos: start }
+            }
+            continue
+        }
+
+        // String literal "..." (with nested Swift \(...) interpolation)
+        if b == 34u8 {
+            let start = i
+            i = i + 1u64
+            let content_start = i
+            let closed = false
+            while i < n {
+                let sb = src.byte(i)
+                if sb == 92u8 && i + 1u64 < n {
+                    if src.byte(i + 1u64) == 40u8 {
+                        i = lex_skip_interp(src, i + 2u64)
+                    } else {
+                        i = i + 2u64
+                    }
+                } else if sb == 34u8 {
+                    let text = slice_str(src, content_start, i)
+                    i = i + 1u64
+                    toks.push(Token { kind: .StrLit, text: text, pos: start, end_pos: i })
+                    closed = true
+                    break
+                } else if sb == 10u8 {
+                    fail ParseError { message: "Unterminated string literal", pos: start }
+                } else {
+                    i = i + 1u64
+                }
+            }
+            if !closed {
+                fail ParseError { message: "Unterminated string literal", pos: start }
+            }
+            continue
+        }
+
+        // Number literal (int or float; do NOT consume '..<' or '...')
+        if lex_is_digit(b) {
+            let start = i
+            let is_float = false
+            while i < n {
+                let nb = src.byte(i)
+                if lex_is_digit(nb) {
+                    i = i + 1u64
+                } else if nb == 46u8 && !is_float && i + 1u64 < n && lex_is_digit(src.byte(i + 1u64)) {
+                    is_float = true
+                    i = i + 1u64
+                } else {
+                    break
+                }
+            }
+            let text = slice_str(src, start, i)
+            let kind: TokKind = if is_float { .FloatLit } else { .IntLit }
+            toks.push(Token { kind: kind, text: text, pos: start, end_pos: i })
+            continue
+        }
+
+        // Identifier
+        if lex_is_ident_start(b) {
+            let start = i
+            while i < n && lex_is_ident_cont(src.byte(i)) {
+                i = i + 1u64
+            }
+            let text = slice_str(src, start, i)
+            toks.push(Token { kind: .Ident, text: text, pos: start, end_pos: i })
+            continue
+        }
+
+        // Range operators ..< and ...
+        if b == 46u8 && i + 2u64 < n && src.byte(i + 1u64) == 46u8 {
+            let third = src.byte(i + 2u64)
+            if third == 60u8 {
+                toks.push(Token { kind: .RangeHalf, text: "..<", pos: i, end_pos: i + 3u64 })
+                i = i + 3u64
+                continue
+            }
+            if third == 46u8 {
+                toks.push(Token { kind: .RangeClosed, text: "...", pos: i, end_pos: i + 3u64 })
+                i = i + 3u64
+                continue
+            }
+        }
+
+        // Arrow ->
+        if b == 45u8 && i + 1u64 < n && src.byte(i + 1u64) == 62u8 {
+            toks.push(Token { kind: .Arrow, text: "->", pos: i, end_pos: i + 2u64 })
+            i = i + 2u64
+            continue
+        }
+
+        // Multi-char operators
+        if i + 1u64 < n {
+            let b2 = src.byte(i + 1u64)
+            let is_two = (b == 61u8 && b2 == 61u8)
+                || (b == 33u8 && b2 == 61u8)
+                || (b == 60u8 && b2 == 61u8)
+                || (b == 62u8 && b2 == 61u8)
+                || (b == 38u8 && b2 == 38u8)
+                || (b == 124u8 && b2 == 124u8)
+                || (b == 43u8 && b2 == 61u8)
+                || (b == 45u8 && b2 == 61u8)
+                || (b == 42u8 && b2 == 61u8)
+                || (b == 47u8 && b2 == 61u8)
+            if is_two {
+                let text = slice_str(src, i, i + 2u64)
+                toks.push(Token { kind: .Op, text: text, pos: i, end_pos: i + 2u64 })
+                i = i + 2u64
+                continue
+            }
+        }
+
+        // Single-char punctuation
+        let single_kind: Option<TokKind> = match b {
+            40u8 => .Some(.LParen)
+            41u8 => .Some(.RParen)
+            123u8 => .Some(.LBrace)
+            125u8 => .Some(.RBrace)
+            91u8 => .Some(.LBracket)
+            93u8 => .Some(.RBracket)
+            46u8 => .Some(.Dot)
+            44u8 => .Some(.Comma)
+            58u8 => .Some(.Colon)
+            59u8 => .Some(.Semi)
+            61u8 => .Some(.Eq)
+            64u8 => .Some(.At)
+            36u8 => .Some(.Dollar)
+            _ => .None
+        }
+        if single_kind is .Some(sk) {
+            let text = slice_str(src, i, i + 1u64)
+            toks.push(Token { kind: sk, text: text, pos: i, end_pos: i + 1u64 })
+            i = i + 1u64
+            continue
+        }
+
+        // Other operator / symbol
+        let text = slice_str(src, i, i + 1u64)
+        toks.push(Token { kind: .Op, text: text, pos: i, end_pos: i + 1u64 })
+        i = i + 1u64
+    }
+
+    toks.push(Token { kind: .Eof, text: "", pos: n, end_pos: n })
+    toks
+}
+
+// ---------------------------------------------------------------------------
+// Recursive-Descent SwiftUI Parser
+// ---------------------------------------------------------------------------
+
+priv struct Parser {
+    src: str
+    toks: Vec<Token>
+    idx: u64
+}
+
+priv struct ParsedView {
+    name: str
+    states: Vec<StateVar>
+    body: Vec<SwiftNode>
+}
+
+priv fn Parser.at_eof(p: Parser) -> bool {
+    p.idx >= p.toks.len() || p.toks[p.idx].kind is .Eof
+}
+
+priv fn Parser.cur_kind(p: Parser) -> TokKind {
+    if p.idx < p.toks.len() { p.toks[p.idx].kind } else { .Eof }
+}
+
+priv fn Parser.cur_text(p: Parser) -> str {
+    if p.idx < p.toks.len() { p.toks[p.idx].text.clone() } else { "" }
+}
+
+priv fn Parser.cur_pos(p: Parser) -> u64 {
+    if p.idx < p.toks.len() { p.toks[p.idx].pos } else { p.src.len() }
+}
+
+priv fn Parser.peek_kind(p: Parser, offset: u64) -> TokKind {
+    let j = p.idx + offset
+    if j < p.toks.len() { p.toks[j].kind } else { .Eof }
+}
+
+priv fn Parser.peek_text(p: Parser, offset: u64) -> str {
+    let j = p.idx + offset
+    if j < p.toks.len() { p.toks[j].text.clone() } else { "" }
+}
+
+priv fn Parser.advance(mut p: Parser) -> Token {
+    if p.idx < p.toks.len() {
+        let t = p.toks[p.idx].clone()
+        p.idx = p.idx + 1u64
+        return t
+    }
+    Token { kind: .Eof, text: "", pos: p.src.len(), end_pos: p.src.len() }
+}
+
+priv fn Parser.is_ident(p: Parser, name: str) -> bool {
+    p.cur_kind() is .Ident && p.cur_text() == name
+}
+
+priv fn Parser.has_newline_before(p: Parser) -> bool {
+    if p.idx == 0u64 || p.idx >= p.toks.len() {
+        return false
+    }
+    let a = p.toks[p.idx - 1u64].end_pos
+    let b = p.toks[p.idx].pos
+    let i = a
+    while i < b && i < p.src.len() {
+        if p.src.byte(i) == 10u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn Parser.expect(mut p: Parser, kind: TokKind, msg: str) -> Token fails { ParseError } {
+    if p.cur_kind() == kind {
+        return p.advance()
+    }
+    fail ParseError { message: msg.clone(), pos: p.cur_pos() }
+}
+
+// Consumes a balanced { ... } block and returns the raw inner source slice
+priv fn Parser.consume_raw_braces(mut p: Parser) -> str fails { ParseError } {
+    let open = p.expect(.LBrace, "Expected '{'")?
+    let start_pos = open.end_pos
+    let depth = 1u32
+    let last_end = start_pos
+    while !p.at_eof() && depth > 0u32 {
+        let k = p.cur_kind()
+        if k is .LBrace {
+            depth = depth + 1u32
+            let _ = p.advance()
+        } else if k is .RBrace {
+            depth = depth - 1u32
+            if depth == 0u32 {
+                last_end = p.cur_pos()
+                let _ = p.advance()
+                return slice_str(p.src, start_pos, last_end)
+            }
+            let _ = p.advance()
+        } else {
+            let _ = p.advance()
+        }
+    }
+    fail ParseError { message: "Unclosed '{' block", pos: open.pos }
+}
+
+// Consumes a balanced ( ... ) and returns raw inner source slice
+priv fn Parser.consume_raw_parens(mut p: Parser) -> str fails { ParseError } {
+    let open = p.expect(.LParen, "Expected '('")?
+    let start_pos = open.end_pos
+    let depth = 1u32
+    while !p.at_eof() && depth > 0u32 {
+        let k = p.cur_kind()
+        if k is .LParen {
+            depth = depth + 1u32
+            let _ = p.advance()
+        } else if k is .RParen {
+            depth = depth - 1u32
+            if depth == 0u32 {
+                let end_pos = p.cur_pos()
+                let _ = p.advance()
+                return slice_str(p.src, start_pos, end_pos)
+            }
+            let _ = p.advance()
+        } else {
+            let _ = p.advance()
+        }
+    }
+    fail ParseError { message: "Unclosed '('", pos: open.pos }
+}
+
+// Consumes an expression inside (...) up to ',' or ')' at depth 0, returning raw source
+priv fn Parser.consume_arg_expr(mut p: Parser) -> str {
+    let start_pos = p.cur_pos()
+    let end_pos = start_pos
+    let pdepth = 0u32
+    let bdepth = 0u32
+    let sdepth = 0u32
+    while !p.at_eof() {
+        let k = p.cur_kind()
+        if pdepth == 0u32 && bdepth == 0u32 && sdepth == 0u32 && (k is .Comma | .RParen) {
+            break
+        }
+        if k is .LParen { pdepth = pdepth + 1u32 }
+        else if k is .RParen && pdepth > 0u32 { pdepth = pdepth - 1u32 }
+        else if k is .LBrace { bdepth = bdepth + 1u32 }
+        else if k is .RBrace && bdepth > 0u32 { bdepth = bdepth - 1u32 }
+        else if k is .LBracket { sdepth = sdepth + 1u32 }
+        else if k is .RBracket && sdepth > 0u32 { sdepth = sdepth - 1u32 }
+        let t = p.advance()
+        end_pos = t.end_pos
+    }
+    slice_str(p.src, start_pos, end_pos).trim()
+}
+
+priv fn is_known_view_name(name: str) -> bool {
+    name == "NavigationStack"
+        || name == "NavigationView"
+        || name == "VStack"
+        || name == "HStack"
+        || name == "ZStack"
+        || name == "List"
+        || name == "ScrollView"
+        || name == "Section"
+        || name == "Group"
+        || name == "ForEach"
+        || name == "Text"
+        || name == "Button"
+        || name == "TextField"
+        || name == "SecureField"
+        || name == "Toggle"
+        || name == "Slider"
+        || name == "ProgressView"
+        || name == "Image"
+        || name == "Spacer"
+        || name == "Divider"
+        || name == "RoundedRectangle"
+        || name == "Circle"
+        || name == "Capsule"
+        || name == "Rectangle"
+        || name == "Color"
+        || name == "LinearGradient"
+}
+
+priv fn is_swift_color_name(name: str) -> bool {
+    name == "blue"
+        || name == "purple"
+        || name == "green"
+        || name == "orange"
+        || name == "red"
+        || name == "pink"
+        || name == "teal"
+        || name == "indigo"
+        || name == "gray"
+        || name == "black"
+        || name == "white"
+        || name == "yellow"
+        || name == "cyan"
+        || name == "mint"
+        || name == "primary"
+        || name == "secondary"
+        || name == "clear"
+}
+
+// ---------------------------------------------------------------------------
+// Top-level entry point
+// ---------------------------------------------------------------------------
+
+pub fn parse_swiftui_app(source: str, bundle_id: str) -> SwiftAppRuntime fails { ParseError } {
+    if source.trim().is_empty() {
+        fail ParseError { message: "Empty SwiftUI source", pos: 0u64 }
+    }
+    let toks = tokenize(source)?
+    let p = Parser { src: source.clone(), toks: move toks, idx: 0u64 }
+
+    let app_name = ""
+    let root_view_name = ""
+    let views: Vec<ParsedView> = []
+
+    while !p.at_eof() {
+        // import Module
+        if p.is_ident("import") {
+            let _ = p.advance()
+            while !p.at_eof() && !p.has_newline_before() && !(p.cur_kind() is .Semi) {
+                let _ = p.advance()
+            }
+            if p.cur_kind() is .Semi {
+                let _ = p.advance()
+            }
+            continue
+        }
+
+        // @main or other attribute before struct
+        let is_main = false
+        while p.cur_kind() is .At {
+            let _ = p.advance()
+            if p.cur_kind() is .Ident {
+                let attr = p.advance()
+                if attr.text == "main" {
+                    is_main = true
+                }
+                if p.cur_kind() is .LParen {
+                    let _ = p.consume_raw_parens()?
+                }
+            }
+        }
+
+        // struct Name: App / View { ... }
+        if p.is_ident("struct") {
+            let _ = p.advance()
+            let name_tok = p.expect(.Ident, "Expected struct name")?
+            let sname = name_tok.text.clone()
+            let is_app = is_main
+            let is_view = false
+
+            if p.cur_kind() is .Colon {
+                let _ = p.advance()
+                while !p.at_eof() && !(p.cur_kind() is .LBrace) {
+                    let t = p.advance()
+                    if t.kind is .Ident {
+                        if t.text == "App" {
+                            is_app = true
+                        } else if t.text == "View" {
+                            is_view = true
+                        }
+                    }
+                }
+            }
+
+            if is_app && !is_view {
+                if app_name.is_empty() {
+                    app_name = sname.clone()
+                }
+                let app_body = p.consume_raw_braces()?
+                let wg = extract_window_group_view(app_body)
+                if !wg.is_empty() {
+                    root_view_name = wg
+                }
+            } else if is_view {
+                let pv = parse_view_struct(mut p, sname)?
+                views.push(move pv)
+            } else {
+                // Non-View helper struct: skip cleanly
+                if p.cur_kind() is .LBrace {
+                    let _ = p.consume_raw_braces()?
+                }
+            }
+            continue
+        }
+
+        // Standalone SwiftUI view snippet (no struct wrapper)
+        if views.len() == 0u64 && p.cur_kind() is .Ident && is_known_view_name(p.cur_text()) {
+            let nodes: Vec<SwiftNode> = []
+            while !p.at_eof() {
+                if p.cur_kind() is .Semi {
+                    let _ = p.advance()
+                    continue
+                }
+                let node = parse_view_expr(mut p)?
+                nodes.push(move node)
+            }
+            views.push(ParsedView { name: "ContentView", states: [], body: move nodes })
+            break
+        }
+
+        // Skip top-level extensions/enums/funcs or fail if nothing valid
+        if p.is_ident("enum") || p.is_ident("class") || p.is_ident("extension") || p.is_ident("func") {
+            let _ = p.advance()
+            while !p.at_eof() && !(p.cur_kind() is .LBrace) {
+                let _ = p.advance()
+            }
+            if p.cur_kind() is .LBrace {
+                let _ = p.consume_raw_braces()?
+            }
+            continue
+        }
+
+        fail ParseError { message: "Unexpected token '${p.cur_text()}' at top level", pos: p.cur_pos() }
+    }
+
+    if views.len() == 0u64 {
+        fail ParseError { message: "No SwiftUI View struct found", pos: 0u64 }
+    }
+
+    // Select main view: WindowGroup target -> ContentView -> first View
+    let chosen_idx = 0u64
+    if !root_view_name.is_empty() {
+        let i = 0u64
+        while i < views.len() {
+            if views[i].name == root_view_name {
+                chosen_idx = i
+                break
+            }
+            i = i + 1u64
+        }
+    } else {
+        let i = 0u64
+        while i < views.len() {
+            if views[i].name == "ContentView" {
+                chosen_idx = i
+                break
+            }
+            i = i + 1u64
+        }
+    }
+
+    let chosen_states = views[chosen_idx].states.clone()
+    let chosen_body = views[chosen_idx].body.clone()
+    let nav_title = find_nav_title(chosen_body)
+
+    let title = if !nav_title.is_empty() {
+        nav_title.clone()
+    } else if !app_name.is_empty() {
+        app_name.clone()
+    } else {
+        views[chosen_idx].name.clone()
+    }
+
+    SwiftAppRuntime {
+        app_title: title
+        bundle_id: bundle_id.clone()
+        source: source.clone()
+        states: move chosen_states
+        nav_title: nav_title
+        active_route: ""
+        action_log: []
+        body: move chosen_body
+    }
+}
+
+priv fn extract_window_group_view(app_body: str) -> str {
+    let idx = std.text.find_sub_in(app_body, 0u64, app_body.len(), "WindowGroup")
+    if idx is .Some(wg) {
+        let i = wg + 11u64
+        let n = app_body.len()
+        while i < n && app_body.byte(i) != 123u8 {
+            i = i + 1u64
+        }
+        if i < n {
+            i = i + 1u64
+            while i < n && lex_is_space(app_body.byte(i)) {
+                i = i + 1u64
+            }
+            let start = i
+            while i < n && lex_is_ident_cont(app_body.byte(i)) {
+                i = i + 1u64
+            }
+            return slice_str(app_body, start, i)
+        }
+    }
+    ""
+}
+
+priv fn parse_view_struct(mut p: Parser, name: str) -> ParsedView fails { ParseError } {
+    let _ = p.expect(.LBrace, "Expected '{' to start View struct")?
+    let states: Vec<StateVar> = []
+    let body: Vec<SwiftNode> = []
+
+    while !p.at_eof() && !(p.cur_kind() is .RBrace) {
+        if p.cur_kind() is .Semi {
+            let _ = p.advance()
+            continue
+        }
+
+        // Property wrapper attributes like @State, @Binding, @Environment, @AppStorage
+        let is_state_attr = false
+        while p.cur_kind() is .At {
+            let _ = p.advance()
+            if p.cur_kind() is .Ident {
+                let a = p.advance()
+                if a.text == "State" || a.text == "Binding" || a.text == "AppStorage" {
+                    is_state_attr = true
+                }
+                if p.cur_kind() is .LParen {
+                    let _ = p.consume_raw_parens()?
+                }
+            }
+        }
+
+        // Access modifiers
+        while p.is_ident("private") || p.is_ident("fileprivate") || p.is_ident("internal") || p.is_ident("public") || p.is_ident("static") {
+            let _ = p.advance()
+        }
+
+        // var / let
+        if p.is_ident("var") || p.is_ident("let") {
+            let _ = p.advance()
+            let vname_tok = p.expect(.Ident, "Expected property name")?
+            let vname = vname_tok.text.clone()
+
+            // var body: some View { ... }
+            if vname == "body" {
+                while !p.at_eof() && !(p.cur_kind() is .LBrace) {
+                    let _ = p.advance()
+                }
+                let _ = p.expect(.LBrace, "Expected '{' for var body")?
+                body = parse_view_list(mut p)?
+                let _ = p.expect(.RBrace, "Expected '}' to close var body")?
+                continue
+            }
+
+            // Optional type annotation `: Type`
+            let type_hint = ""
+            if p.cur_kind() is .Colon {
+                let _ = p.advance()
+                while !p.at_eof() && !(p.cur_kind() is .Eq) && !(p.cur_kind() is .LBrace) && !p.has_newline_before() && !(p.cur_kind() is .RBrace) && !(p.cur_kind() is .Semi) {
+                    let tt = p.advance()
+                    if type_hint.is_empty() && tt.kind is .Ident {
+                        type_hint = tt.text.clone()
+                    }
+                }
+            }
+
+            // Computed property `{ ... }` (not body) -> skip
+            if p.cur_kind() is .LBrace {
+                let _ = p.consume_raw_braces()?
+                continue
+            }
+
+            // Initializer `= expr`
+            if p.cur_kind() is .Eq {
+                let _ = p.advance()
+                let init_start = p.cur_pos()
+                let init_end = init_start
+                let pdepth = 0u32
+                let bdepth = 0u32
+                let sdepth = 0u32
+                let first = true
+                while !p.at_eof() {
+                    if !first && pdepth == 0u32 && bdepth == 0u32 && sdepth == 0u32 {
+                        if p.has_newline_before() || (p.cur_kind() is .Semi | .RBrace | .At) {
+                            break
+                        }
+                    }
+                    first = false
+                    let k = p.cur_kind()
+                    if k is .LParen { pdepth = pdepth + 1u32 }
+                    else if k is .RParen && pdepth > 0u32 { pdepth = pdepth - 1u32 }
+                    else if k is .LBrace { bdepth = bdepth + 1u32 }
+                    else if k is .RBrace && bdepth > 0u32 { bdepth = bdepth - 1u32 }
+                    else if k is .LBracket { sdepth = sdepth + 1u32 }
+                    else if k is .RBracket && sdepth > 0u32 { sdepth = sdepth - 1u32 }
+                    let t = p.advance()
+                    init_end = t.end_pos
+                }
+                let init_src = slice_str(p.src, init_start, init_end).trim()
+                let val = eval_expr(init_src, states)
+                set_state(mut states, vname, move val)
+            } else if is_state_attr {
+                let def_val: StateVal = if type_hint == "Bool" {
+                    .Bool(false)
+                } else if type_hint == "String" {
+                    .Str("")
+                } else if type_hint == "Double" || type_hint == "Float" || type_hint == "CGFloat" {
+                    .Float(0.0f64)
+                } else {
+                    .Int(0i64)
+                }
+                set_state(mut states, vname, move def_val)
+            }
+            continue
+        }
+
+        // Helper func / init inside View struct -> skip
+        if p.is_ident("func") || p.is_ident("init") {
+            let _ = p.advance()
+            while !p.at_eof() && !(p.cur_kind() is .LBrace) && !(p.cur_kind() is .RBrace) {
+                let _ = p.advance()
+            }
+            if p.cur_kind() is .LBrace {
+                let _ = p.consume_raw_braces()?
+            }
+            continue
+        }
+
+        // Skip unrecognized member token to stay resilient
+        let _ = p.advance()
+    }
+
+    let _ = p.expect(.RBrace, "Expected '}' to close View struct")?
+    ParsedView { name: name.clone(), states: move states, body: move body }
+}
+
+// ---------------------------------------------------------------------------
+// ViewBuilder statement & expression parser
+// ---------------------------------------------------------------------------
+
+priv fn parse_view_list(mut p: Parser) -> Vec<SwiftNode> fails { ParseError } {
+    let nodes: Vec<SwiftNode> = []
+    while !p.at_eof() && !(p.cur_kind() is .RBrace) {
+        if p.cur_kind() is .Semi | .Comma {
+            let _ = p.advance()
+            continue
+        }
+        let node = parse_view_expr(mut p)?
+        nodes.push(move node)
+    }
+    nodes
+}
+
+priv fn parse_view_expr(mut p: Parser) -> SwiftNode fails { ParseError } {
+    // Conditional ViewBuilder: if cond { ... } else { ... }
+    let node = if p.is_ident("if") {
+        parse_if_view(mut p)?
+    } else {
+        let name_tok = p.expect(.Ident, "Expected SwiftUI view name")?
+        let name = name_tok.text.clone()
+        parse_view_primary(mut p, name)?
+    }
+
+    // Parse chained .modifier(...) calls
+    while p.cur_kind() is .Dot {
+        let _ = p.advance()
+        let mtok = p.expect(.Ident, "Expected modifier name after '.'")?
+        parse_modifier(mut p, mut node, mtok.text)?
+    }
+
+    node
+}
+
+priv fn parse_if_view(mut p: Parser) -> SwiftNode fails { ParseError } {
+    let _ = p.advance() // consume 'if'
+    let cond_start = p.cur_pos()
+    let cond_end = cond_start
+    while !p.at_eof() && !(p.cur_kind() is .LBrace) {
+        let t = p.advance()
+        cond_end = t.end_pos
+    }
+    let cond_str = slice_str(p.src, cond_start, cond_end).trim()
+    let _ = p.expect(.LBrace, "Expected '{' after if condition")?
+    let then_nodes = parse_view_list(mut p)?
+    let _ = p.expect(.RBrace, "Expected '}' after if body")?
+
+    let else_nodes: Vec<SwiftNode> = []
+    if p.is_ident("else") {
+        let _ = p.advance()
+        if p.is_ident("if") {
+            let nested = parse_if_view(mut p)?
+            else_nodes.push(move nested)
+        } else {
+            let _ = p.expect(.LBrace, "Expected '{' after else")?
+            else_nodes = parse_view_list(mut p)?
+            let _ = p.expect(.RBrace, "Expected '}' after else body")?
+        }
+    }
+
+    SwiftNode {
+        kind: .IfBranch
+        expr: cond_str
+        children: move then_nodes
+        else_children: move else_nodes
+    }
+}
+
+priv fn parse_align_arg(raw: str) -> bloodsim.types.Align {
+    let s = raw.trim()
+    if s == ".leading" || s == ".topLeading" || s == ".bottomLeading" {
+        return .Leading
+    }
+    if s == ".trailing" || s == ".topTrailing" || s == ".bottomTrailing" {
+        return .Trailing
+    }
+    .Center
+}
+
+priv fn parse_u32_arg(raw: str, fallback: u32) -> u32 {
+    let s = raw.trim()
+    try {
+        std.num.parse_u32(s)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            let fv = std.num.parse_f64(s) ?? fallback.to_f64()
+            if fv < 0.0f64 { 0u32 } else { fv.to_u32() }
+        }
+    }
+}
+
+priv fn strip_dollar(raw: str) -> str {
+    let s = raw.trim()
+    if s.len() > 0u64 && s.byte(0u64) == 36u8 {
+        return slice_str(s, 1u64, s.len()).trim()
+    }
+    s
+}
+
+priv fn unquote_str_arg(raw: str) -> str {
+    let s = raw.trim()
+    if s.len() >= 2u64 && s.byte(0u64) == 34u8 && s.byte(s.len() - 1u64) == 34u8 {
+        return slice_str(s, 1u64, s.len() - 1u64)
+    }
+    s
+}
+
+priv fn parse_view_primary(mut p: Parser, name: str) -> SwiftNode fails { ParseError } {
+    // NavigationStack / NavigationView
+    if name == "NavigationStack" || name == "NavigationView" {
+        if p.cur_kind() is .LParen {
+            let _ = p.consume_raw_parens()?
+        }
+        let children: Vec<SwiftNode> = []
+        if p.cur_kind() is .LBrace {
+            let _ = p.advance()
+            children = parse_view_list(mut p)?
+            let _ = p.expect(.RBrace, "Expected '}' after NavigationStack")?
+        }
+        return SwiftNode { kind: .NavigationStack, children: move children }
+    }
+
+    // VStack / HStack / ZStack
+    if name == "VStack" || name == "HStack" || name == "ZStack" {
+        let kind: SwiftNodeKind = if name == "VStack" {
+            .VStack
+        } else if name == "HStack" {
+            .HStack
+        } else {
+            .ZStack
+        }
+        let align: bloodsim.types.Align = .Center
+        let spacing = 10u32
+        if p.cur_kind() is .LParen {
+            let _ = p.advance()
+            while !p.at_eof() && !(p.cur_kind() is .RParen) {
+                if p.cur_kind() is .Ident && p.peek_kind(1u64) is .Colon {
+                    let lbl = p.advance().text
+                    let _ = p.advance()
+                    let val = p.consume_arg_expr()
+                    if lbl == "alignment" {
+                        align = parse_align_arg(val)
+                    } else if lbl == "spacing" {
+                        spacing = parse_u32_arg(val, 10u32)
+                    }
+                } else {
+                    let _ = p.consume_arg_expr()
+                }
+                if p.cur_kind() is .Comma { let _ = p.advance() }
+            }
+            let _ = p.expect(.RParen, "Expected ')' after stack args")?
+        }
+        let children: Vec<SwiftNode> = []
+        if p.cur_kind() is .LBrace {
+            let _ = p.advance()
+            children = parse_view_list(mut p)?
+            let _ = p.expect(.RBrace, "Expected '}' after stack body")?
+        }
+        return SwiftNode { kind: kind, align: align, spacing: spacing, children: move children }
+    }
+
+    // List / ScrollView / Group
+    if name == "List" || name == "ScrollView" || name == "Group" {
+        let kind: SwiftNodeKind = if name == "List" {
+            .List
+        } else if name == "ScrollView" {
+            .ScrollView
+        } else {
+            .Group
+        }
+        if p.cur_kind() is .LParen {
+            let _ = p.consume_raw_parens()?
+        }
+        let children: Vec<SwiftNode> = []
+        if p.cur_kind() is .LBrace {
+            let _ = p.advance()
+            children = parse_view_list(mut p)?
+            let _ = p.expect(.RBrace, "Expected '}' after container")?
+        }
+        return SwiftNode { kind: kind, spacing: 8u32, children: move children }
+    }
+
+    // Section
+    if name == "Section" {
+        let header = ""
+        if p.cur_kind() is .LParen {
+            let _ = p.advance()
+            while !p.at_eof() && !(p.cur_kind() is .RParen) {
+                if p.cur_kind() is .StrLit {
+                    header = p.advance().text
+                } else if p.cur_kind() is .Ident && p.peek_kind(1u64) is .Colon {
+                    let lbl = p.advance().text
+                    let _ = p.advance()
+                    let arg = p.consume_arg_expr()
+                    if lbl == "header" || lbl == "title" {
+                        // Handle Text("Header") or "Header"
+                        if arg.starts_with("Text(") && arg.ends_with(")") {
+                            header = unquote_str_arg(slice_str(arg, 5u64, arg.len() - 1u64))
+                        } else {
+                            header = unquote_str_arg(arg)
+                        }
+                    }
+                } else {
+                    let _ = p.consume_arg_expr()
+                }
+                if p.cur_kind() is .Comma { let _ = p.advance() }
+            }
+            let _ = p.expect(.RParen, "Expected ')' after Section args")?
+        }
+        let children: Vec<SwiftNode> = []
+        if p.cur_kind() is .LBrace {
+            let _ = p.advance()
+            children = parse_view_list(mut p)?
+            let _ = p.expect(.RBrace, "Expected '}' after Section")?
+        }
+        return SwiftNode { kind: .Section, text: header, spacing: 8u32, children: move children }
+    }
+
+    // ForEach(0..<N) { i in ... } or ForEach(0...N) { i in ... }
+    if name == "ForEach" {
+        let start_expr = "0"
+        let end_expr = "0"
+        let inclusive = false
+        if p.cur_kind() is .LParen {
+            let _ = p.advance()
+            let range_arg = p.consume_arg_expr()
+            // Skip extra args like `, id: \.self`
+            while p.cur_kind() is .Comma {
+                let _ = p.advance()
+                let _ = p.consume_arg_expr()
+            }
+            let _ = p.expect(.RParen, "Expected ')' after ForEach range")?
+
+            let half_idx = std.text.find_sub_in(range_arg, 0u64, range_arg.len(), "..<")
+            if half_idx is .Some(hi) {
+                start_expr = slice_str(range_arg, 0u64, hi).trim()
+                end_expr = slice_str(range_arg, hi + 3u64, range_arg.len()).trim()
+                inclusive = false
+            } else {
+                let closed_idx = std.text.find_sub_in(range_arg, 0u64, range_arg.len(), "...")
+                if closed_idx is .Some(ci) {
+                    start_expr = slice_str(range_arg, 0u64, ci).trim()
+                    end_expr = slice_str(range_arg, ci + 3u64, range_arg.len()).trim()
+                    inclusive = true
+                } else {
+                    end_expr = range_arg.trim()
+                }
+            }
+        }
+        let iter_var = ""
+        let children: Vec<SwiftNode> = []
+        if p.cur_kind() is .LBrace {
+            let _ = p.advance()
+            // Optional closure parameter: `i in` or `_ in`
+            if p.cur_kind() is .Ident && p.peek_kind(1u64) is .Ident && p.peek_text(1u64) == "in" {
+                iter_var = p.advance().text
+                let _ = p.advance() // consume 'in'
+            }
+            children = parse_view_list(mut p)?
+            let _ = p.expect(.RBrace, "Expected '}' after ForEach body")?
+        }
+        return SwiftNode {
+            kind: .ForEach
+            expr: start_expr
+            expr2: end_expr
+            iter_var: iter_var
+            inclusive: inclusive
+            children: move children
+        }
+    }
+
+    // Text("...") or Text(expr)
+    if name == "Text" {
+        let text = ""
+        let expr = ""
+        if p.cur_kind() is .LParen {
+            let _ = p.advance()
+            if p.cur_kind() is .StrLit && p.peek_kind(1u64) is .RParen {
+                text = p.advance().text
+            } else {
+                expr = p.consume_arg_expr()
+                while p.cur_kind() is .Comma {
+                    let _ = p.advance()
+                    let _ = p.consume_arg_expr()
+                }
+            }
+            let _ = p.expect(.RParen, "Expected ')' after Text")?
+        }
+        return SwiftNode { kind: .Text, text: text, expr: expr }
+    }
+
+    // Button("Label") { action }
+    // Button("Label", systemImage: "plus") { action }
+    // Button(action: { action }) { label_views }
+    // Button { action } label: { label_views }
+    if name == "Button" {
+        let label = ""
+        let symbol = ""
+        let action_code = ""
+        let label_children: Vec<SwiftNode> = []
+        let has_labeled_action = false
+
+        if p.cur_kind() is .LParen {
+            let _ = p.advance()
+            while !p.at_eof() && !(p.cur_kind() is .RParen) {
+                if p.cur_kind() is .Ident && p.peek_kind(1u64) is .Colon {
+                    let arg_name = p.advance().text
+                    let _ = p.advance()
+                    if arg_name == "action" {
+                        has_labeled_action = true
+                        if p.cur_kind() is .LBrace {
+                            action_code = p.consume_raw_braces()?.trim()
+                        } else {
+                            action_code = p.consume_arg_expr()
+                        }
+                    } else if arg_name == "label" {
+                        if p.cur_kind() is .LBrace {
+                            let _ = p.advance()
+                            label_children = parse_view_list(mut p)?
+                            let _ = p.expect(.RBrace, "Expected '}' after Button label")?
+                        } else {
+                            let _ = p.consume_arg_expr()
+                        }
+                    } else if arg_name == "systemImage" {
+                        if p.cur_kind() is .StrLit {
+                            symbol = p.advance().text
+                        } else {
+                            symbol = unquote_str_arg(p.consume_arg_expr())
+                        }
+                    } else {
+                        let _ = p.consume_arg_expr()
+                    }
+                } else if p.cur_kind() is .StrLit && label.is_empty() {
+                    label = p.advance().text
+                } else {
+                    let raw = p.consume_arg_expr()
+                    if label.is_empty() {
+                        label = unquote_str_arg(raw)
+                    }
+                }
+                if p.cur_kind() is .Comma { let _ = p.advance() }
+            }
+            let _ = p.expect(.RParen, "Expected ')' after Button args")?
+        }
+
+        // Trailing closure(s)
+        if p.cur_kind() is .LBrace {
+            if has_labeled_action {
+                // Button(action: { ... }) { label_views }
+                let _ = p.advance()
+                label_children = parse_view_list(mut p)?
+                let _ = p.expect(.RBrace, "Expected '}' after Button label closure")?
+            } else {
+                // Button("Label") { action } OR Button { action } label: { label_views }
+                action_code = p.consume_raw_braces()?.trim()
+                if p.is_ident("label") && p.peek_kind(1u64) is .Colon {
+                    let _ = p.advance()
+                    let _ = p.advance()
+                    let _ = p.expect(.LBrace, "Expected '{' after label:")?
+                    label_children = parse_view_list(mut p)?
+                    let _ = p.expect(.RBrace, "Expected '}' after label closure")?
+                }
+            }
+        }
+
+        return SwiftNode {
+            kind: .Button
+            text: label
+            expr: symbol
+            action_code: action_code
+            children: move label_children
+        }
+    }
+
+    // TextField("Placeholder", text: $var) / SecureField
+    if name == "TextField" || name == "SecureField" {
+        let placeholder = ""
+        let binding = ""
+        if p.cur_kind() is .LParen {
+            let _ = p.advance()
+            while !p.at_eof() && !(p.cur_kind() is .RParen) {
+                if p.cur_kind() is .Ident && p.peek_kind(1u64) is .Colon {
+                    let lbl = p.advance().text
+                    let _ = p.advance()
+                    let val = p.consume_arg_expr()
+                    if lbl == "text" {
+                        binding = strip_dollar(val)
+                    } else if lbl == "title" || lbl == "prompt" {
+                        placeholder = unquote_str_arg(val)
+                    }
+                } else if p.cur_kind() is .StrLit && placeholder.is_empty() {
+                    placeholder = p.advance().text
+                } else {
+                    let _ = p.consume_arg_expr()
+                }
+                if p.cur_kind() is .Comma { let _ = p.advance() }
+            }
+            let _ = p.expect(.RParen, "Expected ')' after TextField")?
+        }
+        return SwiftNode { kind: .TextField, text: placeholder, binding: binding }
+    }
+
+    // Toggle("Label", isOn: $var) or Toggle(isOn: $var) { Text("Label") }
+    if name == "Toggle" {
+        let label = ""
+        let binding = ""
+        if p.cur_kind() is .LParen {
+            let _ = p.advance()
+            while !p.at_eof() && !(p.cur_kind() is .RParen) {
+                if p.cur_kind() is .Ident && p.peek_kind(1u64) is .Colon {
+                    let lbl = p.advance().text
+                    let _ = p.advance()
+                    let val = p.consume_arg_expr()
+                    if lbl == "isOn" {
+                        binding = strip_dollar(val)
+                    }
+                } else if p.cur_kind() is .StrLit && label.is_empty() {
+                    label = p.advance().text
+                } else {
+                    let _ = p.consume_arg_expr()
+                }
+                if p.cur_kind() is .Comma { let _ = p.advance() }
+            }
+            let _ = p.expect(.RParen, "Expected ')' after Toggle")?
+        }
+        let children: Vec<SwiftNode> = []
+        if p.cur_kind() is .LBrace {
+            let _ = p.advance()
+            children = parse_view_list(mut p)?
+            let _ = p.expect(.RBrace, "Expected '}' after Toggle label")?
+        }
+        return SwiftNode { kind: .Toggle, text: label, binding: binding, children: move children }
+    }
+
+    // Slider(value: $var) or Slider(value: $var, in: 0...100)
+    if name == "Slider" {
+        let binding = ""
+        let lo_expr = "0"
+        let hi_expr = ""
+        if p.cur_kind() is .LParen {
+            let _ = p.advance()
+            while !p.at_eof() && !(p.cur_kind() is .RParen) {
+                if p.cur_kind() is .Ident && p.peek_kind(1u64) is .Colon {
+                    let lbl = p.advance().text
+                    let _ = p.advance()
+                    let val = p.consume_arg_expr()
+                    if lbl == "value" {
+                        binding = strip_dollar(val)
+                    } else if lbl == "in" {
+                        let ci = std.text.find_sub_in(val, 0u64, val.len(), "...")
+                        if ci is .Some(pos) {
+                            lo_expr = slice_str(val, 0u64, pos).trim()
+                            hi_expr = slice_str(val, pos + 3u64, val.len()).trim()
+                        }
+                    }
+                } else {
+                    let _ = p.consume_arg_expr()
+                }
+                if p.cur_kind() is .Comma { let _ = p.advance() }
+            }
+            let _ = p.expect(.RParen, "Expected ')' after Slider")?
+        }
+        return SwiftNode { kind: .Slider, binding: binding, expr: lo_expr, expr2: hi_expr }
+    }
+
+    // ProgressView(value: expr, total: expr2)
+    if name == "ProgressView" {
+        let label = ""
+        let val_expr = ""
+        let total_expr = "1.0"
+        if p.cur_kind() is .LParen {
+            let _ = p.advance()
+            while !p.at_eof() && !(p.cur_kind() is .RParen) {
+                if p.cur_kind() is .Ident && p.peek_kind(1u64) is .Colon {
+                    let lbl = p.advance().text
+                    let _ = p.advance()
+                    let val = p.consume_arg_expr()
+                    if lbl == "value" {
+                        val_expr = val
+                    } else if lbl == "total" {
+                        total_expr = val
+                    }
+                } else if p.cur_kind() is .StrLit && label.is_empty() {
+                    label = p.advance().text
+                } else {
+                    let _ = p.consume_arg_expr()
+                }
+                if p.cur_kind() is .Comma { let _ = p.advance() }
+            }
+            let _ = p.expect(.RParen, "Expected ')' after ProgressView")?
+        }
+        return SwiftNode { kind: .ProgressView, text: label, expr: val_expr, expr2: total_expr }
+    }
+
+    // Image(systemName: "...")
+    if name == "Image" {
+        let sym = ""
+        if p.cur_kind() is .LParen {
+            let _ = p.advance()
+            while !p.at_eof() && !(p.cur_kind() is .RParen) {
+                if p.cur_kind() is .Ident && p.peek_kind(1u64) is .Colon {
+                    let lbl = p.advance().text
+                    let _ = p.advance()
+                    let val = p.consume_arg_expr()
+                    if lbl == "systemName" {
+                        sym = unquote_str_arg(val)
+                    }
+                } else if p.cur_kind() is .StrLit && sym.is_empty() {
+                    sym = p.advance().text
+                } else {
+                    let _ = p.consume_arg_expr()
+                }
+                if p.cur_kind() is .Comma { let _ = p.advance() }
+            }
+            let _ = p.expect(.RParen, "Expected ')' after Image")?
+        }
+        return SwiftNode { kind: .Image, text: sym }
+    }
+
+    // Spacer()
+    if name == "Spacer" {
+        if p.cur_kind() is .LParen {
+            let _ = p.consume_raw_parens()?
+        }
+        return SwiftNode { kind: .Spacer }
+    }
+
+    // Divider()
+    if name == "Divider" {
+        if p.cur_kind() is .LParen {
+            let _ = p.consume_raw_parens()?
+        }
+        return SwiftNode { kind: .Divider }
+    }
+
+    // RoundedRectangle(cornerRadius: N)
+    if name == "RoundedRectangle" {
+        let radius = 12u32
+        if p.cur_kind() is .LParen {
+            let _ = p.advance()
+            while !p.at_eof() && !(p.cur_kind() is .RParen) {
+                if p.cur_kind() is .Ident && p.peek_kind(1u64) is .Colon {
+                    let lbl = p.advance().text
+                    let _ = p.advance()
+                    let val = p.consume_arg_expr()
+                    if lbl == "cornerRadius" {
+                        radius = parse_u32_arg(val, 12u32)
+                    }
+                } else {
+                    let _ = p.consume_arg_expr()
+                }
+                if p.cur_kind() is .Comma { let _ = p.advance() }
+            }
+            let _ = p.expect(.RParen, "Expected ')' after RoundedRectangle")?
+        }
+        return SwiftNode { kind: .RoundedRectangle, corner_radius: radius }
+    }
+
+    // Circle() / Capsule() / Rectangle()
+    if name == "Circle" {
+        if p.cur_kind() is .LParen { let _ = p.consume_raw_parens()? }
+        return SwiftNode { kind: .Circle }
+    }
+    if name == "Capsule" {
+        if p.cur_kind() is .LParen { let _ = p.consume_raw_parens()? }
+        return SwiftNode { kind: .RoundedRectangle, corner_radius: 999u32 }
+    }
+    if name == "Rectangle" {
+        if p.cur_kind() is .LParen { let _ = p.consume_raw_parens()? }
+        return SwiftNode { kind: .RoundedRectangle, corner_radius: 0u32 }
+    }
+
+    // Color.blue / Color(red:..., green:..., blue:...)
+    if name == "Color" {
+        let spec = "blue"
+        if p.cur_kind() is .Dot && p.peek_kind(1u64) is .Ident && is_swift_color_name(p.peek_text(1u64)) {
+            let _ = p.advance()
+            spec = p.advance().text
+        } else if p.cur_kind() is .LParen {
+            let raw = p.consume_raw_parens()?
+            spec = "Color($raw)"
+        }
+        return SwiftNode { kind: .ColorFill, text: spec }
+    }
+
+    // LinearGradient(colors: [.blue, .purple], ...)
+    if name == "LinearGradient" {
+        let raw = ""
+        if p.cur_kind() is .LParen {
+            raw = p.consume_raw_parens()?
+        }
+        return SwiftNode { kind: .ColorFill, text: "LinearGradient($raw)" }
+    }
+
+    // Generic fallback for unknown subviews (e.g. EmptyView(), CustomView())
+    if p.cur_kind() is .LParen {
+        let _ = p.consume_raw_parens()?
+    }
+    let children: Vec<SwiftNode> = []
+    if p.cur_kind() is .LBrace {
+        let _ = p.advance()
+        children = parse_view_list(mut p)?
+        let _ = p.expect(.RBrace, "Expected '}' after view body")?
+    }
+    SwiftNode { kind: .Group, text: name.clone(), children: move children }
+}
+
+// ---------------------------------------------------------------------------
+// Modifier parser
+// ---------------------------------------------------------------------------
+
+priv fn parse_font_spec(raw: str) -> (u32, bloodsim.types.TextWeight) {
+    let s = raw.trim()
+    if s == ".largeTitle" { return (32u32, .Bold) }
+    if s == ".title" { return (26u32, .Bold) }
+    if s == ".title2" { return (22u32, .Bold) }
+    if s == ".title3" { return (20u32, .Semibold) }
+    if s == ".headline" { return (17u32, .Semibold) }
+    if s == ".subheadline" { return (15u32, .Regular) }
+    if s == ".body" { return (16u32, .Regular) }
+    if s == ".callout" { return (15u32, .Regular) }
+    if s == ".footnote" { return (13u32, .Regular) }
+    if s == ".caption" { return (12u32, .Regular) }
+    if s == ".caption2" { return (11u32, .Regular) }
+
+    // .system(size: N, weight: .bold, ...)
+    let size = 16u32
+    let weight: bloodsim.types.TextWeight = .Regular
+    let sz_idx = std.text.find_sub_in(s, 0u64, s.len(), "size:")
+    if sz_idx is .Some(si) {
+        let i = si + 5u64
+        while i < s.len() && lex_is_space(s.byte(i)) { i = i + 1u64 }
+        let start = i
+        while i < s.len() && (lex_is_digit(s.byte(i)) || s.byte(i) == 46u8) { i = i + 1u64 }
+        size = parse_u32_arg(slice_str(s, start, i), 16u32)
+    }
+    if s.contains(".bold") || s.contains(".heavy") || s.contains(".black") {
+        weight = .Bold
+    } else if s.contains(".semibold") {
+        weight = .Semibold
+    } else if s.contains(".medium") {
+        weight = .Medium
+    }
+    (size, weight)
+}
+
+priv fn parse_weight_spec(raw: str) -> bloodsim.types.TextWeight {
+    let s = raw.trim()
+    if s.contains("bold") || s.contains("heavy") || s.contains("black") { return .Bold }
+    if s.contains("semibold") { return .Semibold }
+    if s.contains("medium") { return .Medium }
+    .Regular
+}
+
+priv fn parse_modifier(mut p: Parser, mut node: SwiftNode, mname: str) fails { ParseError } {
+    if mname == "padding" {
+        let px = 16u32
+        let py = 16u32
+        if p.cur_kind() is .LParen {
+            let raw = p.consume_raw_parens()?.trim()
+            if !raw.is_empty() {
+                if raw.starts_with(".horizontal") {
+                    py = 0u32
+                    let ci = std.text.find_sub_in(raw, 0u64, raw.len(), ",")
+                    if ci is .Some(c) {
+                        px = parse_u32_arg(slice_str(raw, c + 1u64, raw.len()), 16u32)
+                    }
+                } else if raw.starts_with(".vertical") {
+                    px = 0u32
+                    let ci = std.text.find_sub_in(raw, 0u64, raw.len(), ",")
+                    if ci is .Some(c) {
+                        py = parse_u32_arg(slice_str(raw, c + 1u64, raw.len()), 16u32)
+                    }
+                } else if raw.starts_with(".top") || raw.starts_with(".bottom") {
+                    px = 0u32
+                    let ci = std.text.find_sub_in(raw, 0u64, raw.len(), ",")
+                    if ci is .Some(c) {
+                        py = parse_u32_arg(slice_str(raw, c + 1u64, raw.len()), 12u32)
+                    } else {
+                        py = 12u32
+                    }
+                } else if raw.starts_with(".leading") || raw.starts_with(".trailing") {
+                    py = 0u32
+                    let ci = std.text.find_sub_in(raw, 0u64, raw.len(), ",")
+                    if ci is .Some(c) {
+                        px = parse_u32_arg(slice_str(raw, c + 1u64, raw.len()), 12u32)
+                    } else {
+                        px = 12u32
+                    }
+                } else if raw.starts_with(".all") {
+                    let ci = std.text.find_sub_in(raw, 0u64, raw.len(), ",")
+                    if ci is .Some(c) {
+                        let v = parse_u32_arg(slice_str(raw, c + 1u64, raw.len()), 16u32)
+                        px = v
+                        py = v
+                    }
+                } else {
+                    let v = parse_u32_arg(raw, 16u32)
+                    px = v
+                    py = v
+                }
+            }
+        }
+        node.modifiers.push(.Padding { px: px, py: py })
+        return
+    }
+
+    if mname == "font" {
+        let raw = if p.cur_kind() is .LParen { p.consume_raw_parens()? } else { ".body" }
+        let fw = parse_font_spec(raw)
+        node.modifiers.push(.Font { size: fw.0, weight: fw.1 })
+        return
+    }
+
+    if mname == "bold" {
+        if p.cur_kind() is .LParen { let _ = p.consume_raw_parens()? }
+        node.modifiers.push(.Bold)
+        return
+    }
+
+    if mname == "fontWeight" {
+        let raw = if p.cur_kind() is .LParen { p.consume_raw_parens()? } else { ".regular" }
+        node.modifiers.push(.FontWeight(parse_weight_spec(raw)))
+        return
+    }
+
+    if mname == "foregroundStyle" || mname == "foregroundColor" {
+        let raw = if p.cur_kind() is .LParen { p.consume_raw_parens()?.trim() } else { ".primary" }
+        node.modifiers.push(.ForegroundStyle(raw))
+        return
+    }
+
+    if mname == "background" {
+        let raw = ""
+        if p.cur_kind() is .LParen {
+            raw = p.consume_raw_parens()?.trim()
+        } else if p.cur_kind() is .LBrace {
+            raw = p.consume_raw_braces()?.trim()
+        }
+        node.modifiers.push(.Background(raw))
+        return
+    }
+
+    if mname == "tint" {
+        let raw = if p.cur_kind() is .LParen { p.consume_raw_parens()?.trim() } else { ".blue" }
+        node.modifiers.push(.Tint(raw))
+        return
+    }
+
+    if mname == "cornerRadius" {
+        let raw = if p.cur_kind() is .LParen { p.consume_raw_parens()? } else { "12" }
+        node.modifiers.push(.CornerRadius(parse_u32_arg(raw, 12u32)))
+        return
+    }
+
+    if mname == "clipShape" {
+        let raw = if p.cur_kind() is .LParen { p.consume_raw_parens()?.trim() } else { "" }
+        if raw.contains("Circle") || raw.contains("Capsule") {
+            node.modifiers.push(.CornerRadius(999u32))
+        } else {
+            let ri = std.text.find_sub_in(raw, 0u64, raw.len(), "cornerRadius:")
+            if ri is .Some(pos) {
+                let i = pos + 13u64
+                while i < raw.len() && lex_is_space(raw.byte(i)) { i = i + 1u64 }
+                let s = i
+                while i < raw.len() && lex_is_digit(raw.byte(i)) { i = i + 1u64 }
+                node.modifiers.push(.CornerRadius(parse_u32_arg(slice_str(raw, s, i), 12u32)))
+            } else {
+                node.modifiers.push(.CornerRadius(16u32))
+            }
+        }
+        return
+    }
+
+    if mname == "frame" {
+        let w = 0u32
+        let h = 0u32
+        let flex = false
+        if p.cur_kind() is .LParen {
+            let _ = p.advance()
+            while !p.at_eof() && !(p.cur_kind() is .RParen) {
+                if p.cur_kind() is .Ident && p.peek_kind(1u64) is .Colon {
+                    let lbl = p.advance().text
+                    let _ = p.advance()
+                    let val = p.consume_arg_expr()
+                    if lbl == "width" {
+                        w = parse_u32_arg(val, 0u32)
+                    } else if lbl == "height" {
+                        h = parse_u32_arg(val, 0u32)
+                    } else if lbl == "maxWidth" && val.contains("infinity") {
+                        flex = true
+                    } else if lbl == "minHeight" && h == 0u32 {
+                        h = parse_u32_arg(val, 0u32)
+                    } else if lbl == "minWidth" && w == 0u32 {
+                        w = parse_u32_arg(val, 0u32)
+                    }
+                } else {
+                    let _ = p.consume_arg_expr()
+                }
+                if p.cur_kind() is .Comma { let _ = p.advance() }
+            }
+            let _ = p.expect(.RParen, "Expected ')' after frame")?
+        }
+        node.modifiers.push(.Frame { w: w, h: h, flex: flex })
+        return
+    }
+
+    if mname == "navigationTitle" {
+        let raw = if p.cur_kind() is .LParen { p.consume_raw_parens()?.trim() } else { "" }
+        node.modifiers.push(.NavigationTitle(unquote_str_arg(raw)))
+        return
+    }
+
+    if mname == "accessibilityIdentifier" {
+        let raw = if p.cur_kind() is .LParen { p.consume_raw_parens()?.trim() } else { "" }
+        node.modifiers.push(.AccessibilityId(unquote_str_arg(raw)))
+        return
+    }
+
+    if mname == "accessibilityLabel" {
+        let raw = if p.cur_kind() is .LParen { p.consume_raw_parens()?.trim() } else { "" }
+        node.modifiers.push(.AccessibilityLabel(unquote_str_arg(raw)))
+        return
+    }
+
+    if mname == "glassEffect" {
+        if p.cur_kind() is .LParen { let _ = p.consume_raw_parens()? }
+        node.modifiers.push(.GlassEffect)
+        return
+    }
+
+    if mname == "buttonStyle" {
+        let raw = if p.cur_kind() is .LParen { p.consume_raw_parens()?.trim() } else { "" }
+        node.modifiers.push(.ButtonStyle(raw))
+        return
+    }
+
+    if mname == "multilineTextAlignment" {
+        let raw = if p.cur_kind() is .LParen { p.consume_raw_parens()?.trim() } else { ".leading" }
+        node.modifiers.push(.TextAlign(parse_align_arg(raw)))
+        return
+    }
+
+    if mname == "border" {
+        let color_s = ".gray"
+        let width = 1u32
+        if p.cur_kind() is .LParen {
+            let _ = p.advance()
+            let first = true
+            while !p.at_eof() && !(p.cur_kind() is .RParen) {
+                if p.cur_kind() is .Ident && p.peek_kind(1u64) is .Colon {
+                    let lbl = p.advance().text
+                    let _ = p.advance()
+                    let val = p.consume_arg_expr()
+                    if lbl == "width" {
+                        width = parse_u32_arg(val, 1u32)
+                    }
+                } else {
+                    let val = p.consume_arg_expr()
+                    if first { color_s = val }
+                }
+                first = false
+                if p.cur_kind() is .Comma { let _ = p.advance() }
+            }
+            let _ = p.expect(.RParen, "Expected ')' after border")?
+        }
+        node.modifiers.push(.Border { color: color_s, width: width })
+        return
+    }
+
+    if mname == "disabled" {
+        let raw = if p.cur_kind() is .LParen { p.consume_raw_parens()?.trim() } else { "true" }
+        node.modifiers.push(.Disabled(raw))
+        return
+    }
+
+    if mname == "opacity" && node.kind is .ColorFill {
+        let raw = if p.cur_kind() is .LParen { p.consume_raw_parens()?.trim() } else { "1.0" }
+        node.text.push(".opacity($raw)")
+        return
+    }
+
+    // Consume unknown SwiftUI modifiers cleanly (parens and/or trailing closure)
+    if p.cur_kind() is .LParen {
+        let _ = p.consume_raw_parens()?
+    }
+    if p.cur_kind() is .LBrace {
+        let _ = p.consume_raw_braces()?
+    }
+}
+
+priv fn find_nav_title(nodes: [SwiftNode]) -> str {
+    let i = 0u64
+    while i < nodes.len() {
+        let j = 0u64
+        while j < nodes[i].modifiers.len() {
+            if nodes[i].modifiers[j] is .NavigationTitle(t) {
+                return t.clone()
+            }
+            j = j + 1u64
+        }
+        let sub = find_nav_title(nodes[i].children)
+        if !sub.is_empty() {
+            return sub
+        }
+        let sub_else = find_nav_title(nodes[i].else_children)
+        if !sub_else.is_empty() {
+            return sub_else
+        }
+        i = i + 1u64
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// Apple HIG Color Resolution
+// ---------------------------------------------------------------------------
+
+priv fn color_by_name(name: str, appearance: bloodsim.types.Appearance) -> bloodsim.types.SimColor {
+    let dark = appearance is .Dark
+    let s = name.trim()
+    if s.starts_with("Color.") {
+        s = slice_str(s, 6u64, s.len())
+    } else if s.starts_with(".") {
+        s = slice_str(s, 1u64, s.len())
+    }
+    if s == "blue" {
+        return if dark { bloodsim.types.SimColor.rgb(10u8, 132u8, 255u8) } else { bloodsim.types.SimColor.rgb(0u8, 122u8, 255u8) }
+    }
+    if s == "purple" {
+        return if dark { bloodsim.types.SimColor.rgb(191u8, 90u8, 242u8) } else { bloodsim.types.SimColor.rgb(175u8, 82u8, 222u8) }
+    }
+    if s == "green" {
+        return if dark { bloodsim.types.SimColor.rgb(48u8, 209u8, 88u8) } else { bloodsim.types.SimColor.rgb(52u8, 199u8, 89u8) }
+    }
+    if s == "orange" {
+        return if dark { bloodsim.types.SimColor.rgb(255u8, 159u8, 10u8) } else { bloodsim.types.SimColor.rgb(255u8, 149u8, 0u8) }
+    }
+    if s == "red" {
+        return if dark { bloodsim.types.SimColor.rgb(255u8, 69u8, 58u8) } else { bloodsim.types.SimColor.rgb(255u8, 59u8, 48u8) }
+    }
+    if s == "pink" {
+        return if dark { bloodsim.types.SimColor.rgb(255u8, 55u8, 95u8) } else { bloodsim.types.SimColor.rgb(255u8, 45u8, 85u8) }
+    }
+    if s == "teal" {
+        return if dark { bloodsim.types.SimColor.rgb(64u8, 200u8, 224u8) } else { bloodsim.types.SimColor.rgb(48u8, 176u8, 199u8) }
+    }
+    if s == "indigo" {
+        return if dark { bloodsim.types.SimColor.rgb(94u8, 92u8, 230u8) } else { bloodsim.types.SimColor.rgb(88u8, 86u8, 214u8) }
+    }
+    if s == "yellow" {
+        return if dark { bloodsim.types.SimColor.rgb(255u8, 214u8, 10u8) } else { bloodsim.types.SimColor.rgb(255u8, 204u8, 0u8) }
+    }
+    if s == "cyan" {
+        return if dark { bloodsim.types.SimColor.rgb(100u8, 210u8, 255u8) } else { bloodsim.types.SimColor.rgb(50u8, 173u8, 230u8) }
+    }
+    if s == "mint" {
+        return if dark { bloodsim.types.SimColor.rgb(99u8, 230u8, 226u8) } else { bloodsim.types.SimColor.rgb(0u8, 199u8, 190u8) }
+    }
+    if s == "gray" {
+        return if dark { bloodsim.types.SimColor.rgb(142u8, 142u8, 147u8) } else { bloodsim.types.SimColor.rgb(142u8, 142u8, 147u8) }
+    }
+    if s == "black" {
+        return bloodsim.types.SimColor.rgb(0u8, 0u8, 0u8)
+    }
+    if s == "white" {
+        return bloodsim.types.SimColor.rgb(255u8, 255u8, 255u8)
+    }
+    if s == "clear" {
+        return bloodsim.types.SimColor.clear()
+    }
+    if s == "secondary" {
+        return if dark { bloodsim.types.SimColor.rgb(156u8, 163u8, 180u8) } else { bloodsim.types.SimColor.rgb(108u8, 114u8, 128u8) }
+    }
+    if dark {
+        bloodsim.types.SimColor.rgb(245u8, 247u8, 255u8)
+    } else {
+        bloodsim.types.SimColor.rgb(18u8, 20u8, 28u8)
+    }
+}
+
+pub fn resolve_swift_color(spec: str, states: [StateVar], appearance: bloodsim.types.Appearance) -> bloodsim.types.SimColor {
+    let s = spec.trim()
+    // Handle dynamic ternary expressions like `isOn ? .green : .gray`
+    if s.contains("?") && s.contains(":") {
+        let evaluated = eval_expr(s, states).as_str()
+        return resolve_swift_color(evaluated, states, appearance)
+    }
+    // Handle `.opacity(alpha)` suffix
+    let op_idx = std.text.find_sub_in(s, 0u64, s.len(), ".opacity(")
+    if op_idx is .Some(oi) {
+        let base_s = slice_str(s, 0u64, oi).trim()
+        let rest = slice_str(s, oi + 9u64, s.len())
+        let end_p = std.text.find_sub_in(rest, 0u64, rest.len(), ")")
+        let alpha_s = match end_p {
+            .Some(ep) => slice_str(rest, 0u64, ep)
+            .None => rest
+        }
+        let alpha_f = eval_expr(alpha_s, states).as_f64()
+        let clamped_a = if alpha_f < 0.0f64 { 0.0f64 } else if alpha_f > 1.0f64 { 1.0f64 } else { alpha_f }
+        let base = color_by_name(base_s, appearance)
+        return bloodsim.types.SimColor.rgba(base.r, base.g, base.b, (clamped_a * 255.0f64).to_u8())
+    }
+    // Handle Color(red: r, green: g, blue: b)
+    if s.starts_with("Color(") && s.contains("red:") {
+        let r = extract_rgb_channel(s, "red:", states)
+        let g = extract_rgb_channel(s, "green:", states)
+        let b = extract_rgb_channel(s, "blue:", states)
+        return bloodsim.types.SimColor.rgb(r, g, b)
+    }
+    color_by_name(s, appearance)
+}
+
+priv fn extract_rgb_channel(s: str, key: str, states: [StateVar]) -> u8 {
+    let idx = std.text.find_sub_in(s, 0u64, s.len(), key)
+    if idx is .Some(pos) {
+        let i = pos + key.len()
+        while i < s.len() && lex_is_space(s.byte(i)) { i = i + 1u64 }
+        let start = i
+        while i < s.len() && s.byte(i) != 44u8 && s.byte(i) != 41u8 { i = i + 1u64 }
+        let v = eval_expr(slice_str(s, start, i), states).as_f64()
+        let scaled = if v <= 1.0f64 { v * 255.0f64 } else { v }
+        if scaled < 0.0f64 { return 0u8 }
+        if scaled > 255.0f64 { return 255u8 }
+        return scaled.to_u8()
+    }
+    0u8
+}
+
+priv fn parse_gradient_colors(spec: str, states: [StateVar], appearance: bloodsim.types.Appearance) -> (bloodsim.types.SimColor, bloodsim.types.SimColor) {
+    let lb = std.text.find_sub_in(spec, 0u64, spec.len(), "[")
+    let rb = std.text.find_sub_in(spec, 0u64, spec.len(), "]")
+    match (lb, rb) {
+        (.Some(a), .Some(b)) if b > a + 1u64 => {
+            let inner = slice_str(spec, a + 1u64, b)
+            let parts = inner.split(",")
+            if parts.len() >= 2u64 {
+                let c1 = resolve_swift_color(parts[0], states, appearance)
+                let c2 = resolve_swift_color(parts[parts.len() - 1u64], states, appearance)
+                return (c1, c2)
+            }
+            if parts.len() == 1u64 {
+                let c1 = resolve_swift_color(parts[0], states, appearance)
+                return (c1, c1)
+            }
+        }
+        _ => {}
+    }
+    let b1 = color_by_name("blue", appearance)
+    let b2 = color_by_name("purple", appearance)
+    (b1, b2)
+}
+
+// ---------------------------------------------------------------------------
+// AST -> bloodsim.types.UiTree Live Evaluator
+// ---------------------------------------------------------------------------
+
+pub fn render_ui_tree(rt: SwiftAppRuntime, appearance: bloodsim.types.Appearance) -> bloodsim.types.UiTree {
+    let dark = appearance is .Dark
+    let canvas_bg = if dark {
+        bloodsim.types.SimColor.rgb(12u8, 14u8, 22u8)
+    } else {
+        bloodsim.types.SimColor.rgb(242u8, 244u8, 248u8)
+    }
+    let primary_fg = if dark {
+        bloodsim.types.SimColor.rgb(245u8, 247u8, 255u8)
+    } else {
+        bloodsim.types.SimColor.rgb(18u8, 20u8, 28u8)
+    }
+
+    let title = if !rt.nav_title.is_empty() {
+        eval_string_interp(rt.nav_title, rt.states)
+    } else {
+        rt.app_title.clone()
+    }
+
+    let tree = bloodsim.types.UiTree.new(title, rt.bundle_id)
+    let root_id = tree.add(bloodsim.types.UiNode {
+        kind: .Root
+        label: title
+        fg: primary_fg
+        bg: canvas_bg
+        has_bg: true
+        pad_x: 16u32
+        pad_y: 12u32
+        spacing: 12u32
+    })
+    tree.root = root_id
+
+    let i = 0u64
+    while i < rt.body.len() {
+        render_swift_node(mut tree, root_id, rt.body[i], rt.states, appearance)
+        i = i + 1u64
+    }
+
+    tree
+}
+
+priv fn apply_modifiers(mut ui: bloodsim.types.UiNode, mods: [SwiftModifier], states: [StateVar], appearance: bloodsim.types.Appearance) {
+    let dark = appearance is .Dark
+    let i = 0u64
+    while i < mods.len() {
+        match mods[i] {
+            .Padding { px, py } => {
+                ui.pad_x = ui.pad_x + px
+                ui.pad_y = ui.pad_y + py
+            }
+            .Font { size, weight } => {
+                ui.font_size = size
+                ui.weight = weight
+            }
+            .Bold => {
+                ui.weight = .Bold
+            }
+            .FontWeight(w) => {
+                ui.weight = w
+            }
+            .ForegroundStyle(expr) => {
+                let col = resolve_swift_color(expr, states, appearance)
+                ui.fg = col
+                if ui.kind is .RoundedRect | .Circle {
+                    ui.bg = col
+                    ui.has_bg = true
+                }
+            }
+            .Background(expr) => {
+                if expr.contains("cornerRadius:") {
+                    let ri = std.text.find_sub_in(expr, 0u64, expr.len(), "cornerRadius:")
+                    if ri is .Some(pos) {
+                        let k = pos + 13u64
+                        while k < expr.len() && lex_is_space(expr.byte(k)) { k = k + 1u64 }
+                        let s = k
+                        while k < expr.len() && lex_is_digit(expr.byte(k)) { k = k + 1u64 }
+                        let rad = parse_u32_arg(slice_str(expr, s, k), 12u32)
+                        if rad > 0u32 { ui.corner_radius = rad }
+                    }
+                }
+                if expr.contains("LinearGradient") {
+                    let gc = parse_gradient_colors(expr, states, appearance)
+                    ui.bg = gc.0
+                    ui.bg2 = gc.1
+                    ui.has_bg = true
+                    ui.has_gradient = true
+                } else if expr.contains("Material") || expr.contains("material") {
+                    ui.has_glass = true
+                    ui.has_bg = true
+                    ui.bg = if dark {
+                        bloodsim.types.SimColor.rgba(40u8, 46u8, 66u8, 170u8)
+                    } else {
+                        bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 195u8)
+                    }
+                } else if expr.contains(".fill(") {
+                    let fi = std.text.find_sub_in(expr, 0u64, expr.len(), ".fill(")
+                    if fi is .Some(pos) {
+                        let rest = slice_str(expr, pos + 6u64, expr.len())
+                        let end_p = std.text.find_sub_in(rest, 0u64, rest.len(), ")")
+                        let fill_s = match end_p {
+                            .Some(ep) => slice_str(rest, 0u64, ep)
+                            .None => rest
+                        }
+                        ui.bg = resolve_swift_color(fill_s, states, appearance)
+                        ui.has_bg = true
+                    }
+                } else if !expr.is_empty() {
+                    let col = resolve_swift_color(expr, states, appearance)
+                    ui.bg = col
+                    ui.has_bg = true
+                }
+            }
+            .Tint(expr) => {
+                let col = resolve_swift_color(expr, states, appearance)
+                if ui.kind is .Button {
+                    ui.bg = col
+                    ui.has_bg = true
+                } else {
+                    ui.fg = col
+                }
+            }
+            .CornerRadius(r) => {
+                ui.corner_radius = r
+            }
+            .Frame { w, h, flex } => {
+                if w > 0u32 { ui.fixed_w = w }
+                if h > 0u32 { ui.fixed_h = h }
+                if flex { ui.flex = true }
+            }
+            .NavigationTitle(_) => {}
+            .AccessibilityId(id) => {
+                ui.identifier = eval_string_interp(id, states)
+            }
+            .AccessibilityLabel(lbl) => {
+                ui.label = eval_string_interp(lbl, states)
+            }
+            .GlassEffect => {
+                ui.has_glass = true
+                ui.has_bg = true
+                if ui.bg.a == 0u8 {
+                    ui.bg = if dark {
+                        bloodsim.types.SimColor.rgba(38u8, 44u8, 66u8, 165u8)
+                    } else {
+                        bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 195u8)
+                    }
+                }
+                if ui.border_width == 0u32 {
+                    ui.border_width = 1u32
+                    ui.border_color = if dark {
+                        bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 48u8)
+                    } else {
+                        bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 180u8)
+                    }
+                }
+                if ui.corner_radius == 0u32 {
+                    ui.corner_radius = 20u32
+                }
+            }
+            .ButtonStyle(style) => {
+                let accent = color_by_name("blue", appearance)
+                if style.contains("borderedProminent") {
+                    ui.bg = accent
+                    ui.has_bg = true
+                    ui.fg = bloodsim.types.SimColor.rgb(255u8, 255u8, 255u8)
+                    if ui.corner_radius == 0u32 { ui.corner_radius = 12u32 }
+                } else if style.contains("bordered") {
+                    ui.bg = bloodsim.types.SimColor.rgba(accent.r, accent.g, accent.b, 48u8)
+                    ui.has_bg = true
+                    ui.fg = accent
+                    if ui.corner_radius == 0u32 { ui.corner_radius = 12u32 }
+                } else if style.contains("plain") {
+                    ui.has_bg = false
+                } else if style.contains("glass") {
+                    ui.has_glass = true
+                    ui.has_bg = true
+                    if ui.corner_radius == 0u32 { ui.corner_radius = 16u32 }
+                }
+            }
+            .TextAlign(a) => {
+                ui.align = a
+            }
+            .Border { color, width } => {
+                ui.border_color = resolve_swift_color(color, states, appearance)
+                ui.border_width = width
+            }
+            .Disabled(expr) => {
+                ui.enabled = !eval_expr(expr, states).as_bool()
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+// Extracts label text, SF symbol, and inner style modifiers from Button/Toggle label views
+priv fn extract_label_info(nodes: [SwiftNode], states: [StateVar], appearance: bloodsim.types.Appearance, mut out_ui: bloodsim.types.UiNode) {
+    let texts: Vec<str> = []
+    let i = 0u64
+    while i < nodes.len() {
+        let n = nodes[i]
+        match n.kind {
+            .Text => {
+                let t = if !n.expr.is_empty() {
+                    eval_expr(n.expr, states).as_str()
+                } else {
+                    eval_string_interp(n.text, states)
+                }
+                if !t.is_empty() {
+                    texts.push(t)
+                }
+                apply_modifiers(mut out_ui, n.modifiers, states, appearance)
+            }
+            .Image => {
+                if out_ui.symbol.is_empty() {
+                    out_ui.symbol = eval_string_interp(n.text, states)
+                }
+                apply_modifiers(mut out_ui, n.modifiers, states, appearance)
+            }
+            .HStack | .VStack | .ZStack | .Group => {
+                extract_label_info(n.children, states, appearance, mut out_ui)
+                apply_modifiers(mut out_ui, n.modifiers, states, appearance)
+            }
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    if !texts.is_empty() {
+        let joined = std.text.join(texts, " ")
+        if out_ui.label.is_empty() {
+            out_ui.label = joined
+        } else {
+            out_ui.label.push(" ")
+            out_ui.label.push(joined)
+        }
+    }
+}
+
+priv fn render_swift_node(mut tree: bloodsim.types.UiTree, parent_id: u32, node: SwiftNode, states: [StateVar], appearance: bloodsim.types.Appearance) {
+    let dark = appearance is .Dark
+    let primary_fg = color_by_name("primary", appearance)
+    let secondary_fg = color_by_name("secondary", appearance)
+    let accent = color_by_name("blue", appearance)
+
+    match node.kind {
+        .NavigationStack => {
+            let nt = find_nav_title(node.children)
+            let j = 0u64
+            while j < node.modifiers.len() {
+                if node.modifiers[j] is .NavigationTitle(t) {
+                    nt = t.clone()
+                }
+                j = j + 1u64
+            }
+            let nav_label = eval_string_interp(nt, states)
+            let ui = bloodsim.types.UiNode {
+                kind: .NavigationStack
+                label: nav_label
+                fg: primary_fg
+                spacing: 12u32
+            }
+            apply_modifiers(mut ui, node.modifiers, states, appearance)
+            let nid = tree.add(move ui)
+            tree.attach(parent_id, nid)
+            let i = 0u64
+            while i < node.children.len() {
+                render_swift_node(mut tree, nid, node.children[i], states, appearance)
+                i = i + 1u64
+            }
+        }
+        .VStack | .HStack | .ZStack | .List | .ScrollView => {
+            let ukind: bloodsim.types.UiKind = match node.kind {
+                .HStack => .HStack
+                .ZStack => .ZStack
+                .List => .List
+                .ScrollView => .ScrollView
+                _ => .VStack
+            }
+            let ui = bloodsim.types.UiNode {
+                kind: ukind
+                fg: primary_fg
+                align: node.align
+                spacing: node.spacing
+            }
+            apply_modifiers(mut ui, node.modifiers, states, appearance)
+            let nid = tree.add(move ui)
+            tree.attach(parent_id, nid)
+            let i = 0u64
+            while i < node.children.len() {
+                render_swift_node(mut tree, nid, node.children[i], states, appearance)
+                i = i + 1u64
+            }
+        }
+        .Section => {
+            let card_bg = if dark {
+                bloodsim.types.SimColor.rgba(28u8, 32u8, 46u8, 225u8)
+            } else {
+                bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 240u8)
+            }
+            let ui = bloodsim.types.UiNode {
+                kind: .Card
+                label: eval_string_interp(node.text, states)
+                fg: primary_fg
+                bg: card_bg
+                has_bg: true
+                corner_radius: 16u32
+                pad_x: 14u32
+                pad_y: 12u32
+                spacing: 10u32
+            }
+            apply_modifiers(mut ui, node.modifiers, states, appearance)
+            let nid = tree.add(move ui)
+            tree.attach(parent_id, nid)
+            if !node.text.is_empty() {
+                let hdr = eval_string_interp(node.text, states)
+                let hid = tree.add(bloodsim.types.UiNode {
+                    kind: .Text
+                    label: hdr
+                    fg: secondary_fg
+                    font_size: 13u32
+                    weight: .Semibold
+                })
+                tree.attach(nid, hid)
+            }
+            let i = 0u64
+            while i < node.children.len() {
+                render_swift_node(mut tree, nid, node.children[i], states, appearance)
+                i = i + 1u64
+            }
+        }
+        .Group => {
+            let i = 0u64
+            while i < node.children.len() {
+                render_swift_node(mut tree, parent_id, node.children[i], states, appearance)
+                i = i + 1u64
+            }
+        }
+        .ForEach => {
+            let start_v = eval_expr(node.expr, states).as_i64()
+            let end_v = eval_expr(node.expr2, states).as_i64()
+            let limit = if node.inclusive { end_v + 1i64 } else { end_v }
+            let iter_n = 0u32
+            let cur = start_v
+            while cur < limit && iter_n < 128u32 {
+                let scoped: Vec<StateVar> = []
+                let si = 0u64
+                while si < states.len() {
+                    scoped.push(states[si].clone())
+                    si = si + 1u64
+                }
+                if !node.iter_var.is_empty() && node.iter_var != "_" {
+                    set_state(mut scoped, node.iter_var, .Int(cur))
+                }
+                let ci = 0u64
+                while ci < node.children.len() {
+                    render_swift_node(mut tree, parent_id, node.children[ci], scoped, appearance)
+                    ci = ci + 1u64
+                }
+                cur = cur + 1i64
+                iter_n = iter_n + 1u32
+            }
+        }
+        .IfBranch => {
+            let cond = eval_expr(node.expr, states).as_bool()
+            if cond {
+                let i = 0u64
+                while i < node.children.len() {
+                    render_swift_node(mut tree, parent_id, node.children[i], states, appearance)
+                    i = i + 1u64
+                }
+            } else {
+                let i = 0u64
+                while i < node.else_children.len() {
+                    render_swift_node(mut tree, parent_id, node.else_children[i], states, appearance)
+                    i = i + 1u64
+                }
+            }
+        }
+        .Text => {
+            let label = if !node.expr.is_empty() {
+                eval_expr(node.expr, states).as_str()
+            } else {
+                eval_string_interp(node.text, states)
+            }
+            let ui = bloodsim.types.UiNode {
+                kind: .Text
+                label: label
+                fg: primary_fg
+                font_size: 16u32
+                weight: .Regular
+            }
+            apply_modifiers(mut ui, node.modifiers, states, appearance)
+            let nid = tree.add(move ui)
+            tree.attach(parent_id, nid)
+        }
+        .Button => {
+            let act = if node.action_code.is_empty() {
+                ""
+            } else {
+                "exec:${node.action_code}"
+            }
+            let label = eval_string_interp(node.text, states)
+            let sym = eval_string_interp(node.expr, states)
+            let ui = bloodsim.types.UiNode {
+                kind: .Button
+                label: label
+                symbol: sym
+                action: act
+                fg: bloodsim.types.SimColor.rgb(255u8, 255u8, 255u8)
+                bg: accent
+                has_bg: true
+                corner_radius: 12u32
+                pad_x: 16u32
+                pad_y: 10u32
+                font_size: 16u32
+                weight: .Semibold
+                align: .Center
+                interactive: true
+            }
+            if !node.children.is_empty() {
+                extract_label_info(node.children, states, appearance, mut ui)
+            }
+            apply_modifiers(mut ui, node.modifiers, states, appearance)
+            let nid = tree.add(move ui)
+            tree.attach(parent_id, nid)
+        }
+        .TextField => {
+            let ph = eval_string_interp(node.text, states)
+            let val = match get_state(states, node.binding) {
+                .Some(v) => v.as_str()
+                .None => ""
+            }
+            let input_bg = if dark {
+                bloodsim.types.SimColor.rgb(26u8, 30u8, 42u8)
+            } else {
+                bloodsim.types.SimColor.rgb(255u8, 255u8, 255u8)
+            }
+            let input_border = if dark {
+                bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 45u8)
+            } else {
+                bloodsim.types.SimColor.rgba(0u8, 0u8, 0u8, 36u8)
+            }
+            let ui = bloodsim.types.UiNode {
+                kind: .TextField
+                label: ph
+                value: val
+                action: "input:${node.binding}:"
+                fg: primary_fg
+                bg: input_bg
+                has_bg: true
+                border_color: input_border
+                border_width: 1u32
+                corner_radius: 10u32
+                pad_x: 12u32
+                pad_y: 10u32
+                interactive: true
+            }
+            apply_modifiers(mut ui, node.modifiers, states, appearance)
+            let nid = tree.add(move ui)
+            tree.attach(parent_id, nid)
+        }
+        .Toggle => {
+            let is_on = match get_state(states, node.binding) {
+                .Some(v) => v.as_bool()
+                .None => false
+            }
+            let lbl = eval_string_interp(node.text, states)
+            let ui = bloodsim.types.UiNode {
+                kind: .Toggle
+                label: lbl
+                value: if is_on { "on" } else { "off" }
+                toggled: is_on
+                action: "toggle:${node.binding}"
+                fg: primary_fg
+                pad_x: 4u32
+                pad_y: 6u32
+                interactive: true
+            }
+            if !node.children.is_empty() {
+                extract_label_info(node.children, states, appearance, mut ui)
+            }
+            apply_modifiers(mut ui, node.modifiers, states, appearance)
+            let nid = tree.add(move ui)
+            tree.attach(parent_id, nid)
+        }
+        .Slider => {
+            let cur_f = match get_state(states, node.binding) {
+                .Some(v) => v.as_f64()
+                .None => 0.5f64
+            }
+            let lo = if node.expr.is_empty() { 0.0f64 } else { eval_expr(node.expr, states).as_f64() }
+            let hi = if node.expr2.is_empty() {
+                if cur_f > 1.0f64 { 100.0f64 } else { 1.0f64 }
+            } else {
+                eval_expr(node.expr2, states).as_f64()
+            }
+            let span = hi - lo
+            let norm = if span == 0.0f64 { 0.5f64 } else { (cur_f - lo) / span }
+            let clamped = if norm < 0.0f64 { 0.0f64 } else if norm > 1.0f64 { 1.0f64 } else { norm }
+            let pct = (clamped * 100.0f64 + 0.5f64).to_u32()
+            let pct_s = ""
+            std.text.push_u64(mut pct_s, pct.to_u64())
+            pct_s.push("%")
+            let ui = bloodsim.types.UiNode {
+                kind: .Slider
+                label: node.binding.clone()
+                value: pct_s
+                progress: pct
+                action: "slider:${node.binding}:"
+                fg: accent
+                pad_x: 4u32
+                pad_y: 8u32
+                interactive: true
+            }
+            apply_modifiers(mut ui, node.modifiers, states, appearance)
+            let nid = tree.add(move ui)
+            tree.attach(parent_id, nid)
+        }
+        .ProgressView => {
+            let pct = 50u32
+            if !node.expr.is_empty() {
+                let v = eval_expr(node.expr, states).as_f64()
+                let total = if node.expr2.is_empty() { 1.0f64 } else { eval_expr(node.expr2, states).as_f64() }
+                let norm = if total == 0.0f64 { 0.0f64 } else { v / total }
+                let clamped = if norm < 0.0f64 { 0.0f64 } else if norm > 1.0f64 { 1.0f64 } else { norm }
+                pct = (clamped * 100.0f64 + 0.5f64).to_u32()
+            }
+            let pct_s = ""
+            std.text.push_u64(mut pct_s, pct.to_u64())
+            pct_s.push("%")
+            let ui = bloodsim.types.UiNode {
+                kind: .ProgressView
+                label: eval_string_interp(node.text, states)
+                value: pct_s
+                progress: pct
+                fg: accent
+                pad_y: 4u32
+            }
+            apply_modifiers(mut ui, node.modifiers, states, appearance)
+            let nid = tree.add(move ui)
+            tree.attach(parent_id, nid)
+        }
+        .Image => {
+            let sym = eval_string_interp(node.text, states)
+            let ui = bloodsim.types.UiNode {
+                kind: .Image
+                symbol: sym.clone()
+                label: sym
+                fg: accent
+                fixed_w: 24u32
+                fixed_h: 24u32
+            }
+            apply_modifiers(mut ui, node.modifiers, states, appearance)
+            let nid = tree.add(move ui)
+            tree.attach(parent_id, nid)
+        }
+        .Spacer => {
+            let ui = bloodsim.types.UiNode {
+                kind: .Spacer
+                flex: true
+            }
+            apply_modifiers(mut ui, node.modifiers, states, appearance)
+            let nid = tree.add(move ui)
+            tree.attach(parent_id, nid)
+        }
+        .Divider => {
+            let div_col = if dark {
+                bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 36u8)
+            } else {
+                bloodsim.types.SimColor.rgba(0u8, 0u8, 0u8, 28u8)
+            }
+            let ui = bloodsim.types.UiNode {
+                kind: .Divider
+                bg: div_col
+                has_bg: true
+                fixed_h: 1u32
+            }
+            apply_modifiers(mut ui, node.modifiers, states, appearance)
+            let nid = tree.add(move ui)
+            tree.attach(parent_id, nid)
+        }
+        .RoundedRectangle => {
+            let ui = bloodsim.types.UiNode {
+                kind: .RoundedRect
+                corner_radius: node.corner_radius
+                bg: accent
+                has_bg: true
+                fixed_h: 48u32
+            }
+            apply_modifiers(mut ui, node.modifiers, states, appearance)
+            let nid = tree.add(move ui)
+            tree.attach(parent_id, nid)
+        }
+        .Circle => {
+            let ui = bloodsim.types.UiNode {
+                kind: .Circle
+                bg: accent
+                has_bg: true
+                fixed_w: 44u32
+                fixed_h: 44u32
+                corner_radius: 22u32
+            }
+            apply_modifiers(mut ui, node.modifiers, states, appearance)
+            let nid = tree.add(move ui)
+            tree.attach(parent_id, nid)
+        }
+        .ColorFill => {
+            let ui = bloodsim.types.UiNode {
+                kind: .RoundedRect
+                has_bg: true
+                fixed_h: 40u32
+            }
+            if node.text.contains("LinearGradient") {
+                let gc = parse_gradient_colors(node.text, states, appearance)
+                ui.bg = gc.0
+                ui.bg2 = gc.1
+                ui.has_gradient = true
+            } else {
+                ui.bg = resolve_swift_color(node.text, states, appearance)
+            }
+            apply_modifiers(mut ui, node.modifiers, states, appearance)
+            let nid = tree.add(move ui)
+            tree.attach(parent_id, nid)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Action Dispatcher
+// Handles: "exec:<code>", "toggle:<var>", "input:<var>:<text>",
+//          "slider:<var>:<pct>", "open_app:<bundle_id>"
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_action(mut rt: SwiftAppRuntime, action: str) -> bool {
+    let act = action.trim()
+    if act.is_empty() {
+        return false
+    }
+
+    if act.starts_with("exec:") {
+        let code = slice_str(act, 5u64, act.len())
+        exec_action(mut rt, code)
+        return true
+    }
+
+    if act.starts_with("toggle:") {
+        let var_name = slice_str(act, 7u64, act.len()).trim()
+        if var_name.is_empty() {
+            return false
+        }
+        toggle_binding(mut rt, var_name)
+        return true
+    }
+
+    if act.starts_with("input:") {
+        let rest = slice_str(act, 6u64, act.len())
+        let sep = std.text.find_sub_in(rest, 0u64, rest.len(), ":")
+        if sep is .Some(ci) {
+            let var_name = slice_str(rest, 0u64, ci).trim()
+            let text_val = slice_str(rest, ci + 1u64, rest.len())
+            if !var_name.is_empty() {
+                set_text_binding(mut rt, var_name, text_val)
+                return true
+            }
+        }
+        return false
+    }
+
+    if act.starts_with("slider:") {
+        let rest = slice_str(act, 7u64, act.len())
+        let sep = std.text.find_sub_in(rest, 0u64, rest.len(), ":")
+        if sep is .Some(ci) {
+            let var_name = slice_str(rest, 0u64, ci).trim()
+            let val_s = slice_str(rest, ci + 1u64, rest.len()).trim()
+            if !var_name.is_empty() {
+                let pct = if val_s.contains(".") {
+                    let fv = std.num.parse_f64(val_s) ?? 0.0f64
+                    let scaled = if fv <= 1.0f64 { fv * 100.0f64 } else { fv }
+                    if scaled < 0.0f64 { 0u32 } else if scaled > 100.0f64 { 100u32 } else { (scaled + 0.5f64).to_u32() }
+                } else {
+                    let n = std.num.parse_u32(val_s) ?? 0u32
+                    if n > 100u32 { 100u32 } else { n }
+                }
+                set_slider_binding(mut rt, var_name, pct)
+                return true
+            }
+        }
+        return false
+    }
+
+    if act.starts_with("open_app:") {
+        let bid = slice_str(act, 9u64, act.len()).trim()
+        if bid.is_empty() {
+            return false
+        }
+        rt.active_route = bid.clone()
+        rt.action_log.push("open_app:$bid")
+        return true
+    }
+
+    false
+}

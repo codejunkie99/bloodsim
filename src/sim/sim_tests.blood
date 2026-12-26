@@ -1,0 +1,40 @@
+namespace bloodsim.sim
+
+test "device_lifecycle_persistence" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let dev = create_device("test-unit-sim", .IPhone17Pro)?
+        std.test.assert_eq_str("name", dev.name, "test-unit-sim")
+        std.test.assert_eq("state_shutdown", dev.state, .Shutdown)
+        std.test.assert_msg(dev.udid.len() == 36u64, "udid length 36")
+
+        let booted = boot_device("test-unit-sim")?
+        std.test.assert_eq("state_booted", booted.state, .Booted)
+
+        let app = bloodsim.types.AppBundleInfo {
+            bundle_id: "com.bloodsim.testapp"
+            display_name: "TestApp"
+            executable: "TestApp"
+        }
+        let with_app = install_app("test-unit-sim", move app)?
+        std.test.assert_eq("installed_len", with_app.installed_apps.len(), 1u64)
+
+        let launched = launch_app("test-unit-sim", "com.bloodsim.testapp")?
+        std.test.assert_eq_str("front_bundle", launched.front_bundle_id, "com.bloodsim.testapp")
+
+        let light = set_appearance("test-unit-sim", .Light)?
+        std.test.assert_eq("appearance", light.appearance, .Light)
+
+        push_notification("test-unit-sim", "com.bloodsim.testapp", "Build Ready", "Zero-VM iOS")?
+        let logs = read_logs("test-unit-sim")
+        std.test.assert_msg(logs.contains("Build Ready"), "push logged")
+
+        let down = shutdown_device("test-unit-sim")?
+        std.test.assert_eq("state_down", down.state, .Shutdown)
+
+        let erased = erase_device("test-unit-sim")?
+        std.test.assert_eq("state_erased", erased.state, .Erased)
+        std.test.assert_eq("erased_apps", erased.installed_apps.len(), 0u64)
+
+        delete_device("test-unit-sim")?
+    }
+}

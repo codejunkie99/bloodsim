@@ -1,0 +1,443 @@
+namespace bloodsim.hub
+
+pub struct HubSession {
+    pub device: bloodsim.types.SimDeviceRecord
+    pub swift_rt: bloodsim.swiftui.SwiftAppRuntime
+    pub custom_swift_src: str
+    pub arm64_tree: bloodsim.types.UiTree
+    pub arm64_stdout: str
+    pub last_snapshot: bloodsim.types.FrameSnapshot
+    pub active_bundle: str
+}
+
+pub fn HubSession.new(device_name: str, initial_swift_path: str) -> HubSession needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let dev = try {
+        bloodsim.sim.boot_device(device_name)?
+    } catch {
+        _ => bloodsim.types.SimDeviceRecord {
+            name: device_name.clone()
+            udid: "00000000-0000-4000-8000-000000000001"
+            model: .IPhone17Pro
+            os_version: "iOS 27.2"
+            state: .Booted
+            appearance: .Dark
+        }
+    }
+
+    let default_src = if initial_swift_path != "" {
+        std.sys.Fs.read_text(initial_swift_path) ?? bloodsim.swiftui.stock_counter_demo_swift()
+    } else {
+        std.sys.Fs.read_text("examples/SwiftPulse.swift") ?? bloodsim.swiftui.stock_counter_demo_swift()
+    }
+
+    let rt = try {
+        bloodsim.swiftui.parse_swiftui_app(default_src, "com.bloodsim.swiftpulse")?
+    } catch {
+        _ => bloodsim.swiftui.SwiftAppRuntime {
+            app_title: "SwiftPulse"
+            bundle_id: "com.bloodsim.swiftpulse"
+            source: default_src.clone()
+        }
+    }
+
+    let demo = bloodsim.arm64.run_demo_arm64_uikit_app()
+    HubSession {
+        device: dev
+        swift_rt: rt
+        custom_swift_src: default_src
+        arm64_tree: demo.ui_tree
+        arm64_stdout: demo.stdout
+        last_snapshot: bloodsim.types.FrameSnapshot {}
+        active_bundle: "com.bloodsim.swiftpulse"
+    }
+}
+
+pub fn HubSession.current_tree(s: HubSession) -> bloodsim.types.UiTree {
+    if s.active_bundle == "com.apple.springboard" {
+        return bloodsim.swiftui.springboard_home(s.device.installed_apps.view_of(), s.device.appearance)
+    }
+    if s.active_bundle == "com.bloodsim.arm64demo" {
+        return s.arm64_tree.clone()
+    }
+    bloodsim.swiftui.render_ui_tree(s.swift_rt, s.device.appearance)
+}
+
+pub fn HubSession.render_png(mut s: HubSession) -> Vec<u8> {
+    let spec = bloodsim.types.device_spec(s.device.model)
+    let tree = s.current_tree()
+    let frame = bloodsim.render.render_frame(
+        tree,
+        s.device.name,
+        spec,
+        s.device.appearance,
+        s.device.status_bar,
+        1.0f32,
+    )
+    s.last_snapshot = frame.snapshot.clone()
+    bloodsim.render.encode_png(frame) ?? []
+}
+
+pub fn HubSession.snapshot(mut s: HubSession) -> bloodsim.types.FrameSnapshot {
+    let spec = bloodsim.types.device_spec(s.device.model)
+    let tree = s.current_tree()
+    let laid = bloodsim.render.layout_tree(tree, s.device.name, spec, s.device.appearance)
+    s.last_snapshot = laid.snapshot.clone()
+    laid.snapshot
+}
+
+pub fn HubSession.launch(mut s: HubSession, bundle_id: str) {
+    s.active_bundle = bundle_id.clone()
+    if bundle_id == "com.apple.springboard" || bundle_id == "com.bloodsim.arm64demo" {
+        return
+    }
+    if bundle_id == "com.bloodsim.swiftpulse" {
+        try {
+            s.swift_rt = bloodsim.swiftui.parse_swiftui_app(s.custom_swift_src, "com.bloodsim.swiftpulse")?
+        } catch {
+            _ => ()
+        }
+        return
+    }
+    match bloodsim.swiftui.launch_stock_app(bundle_id) {
+        .Some(rt) => { s.swift_rt = move rt }
+        .None => ()
+    }
+}
+
+pub fn HubSession.tap_action(mut s: HubSession, action: str) -> bool {
+    if action.starts_with("open_app:") {
+        let bid = action[9u64..action.len()].clone()
+        s.launch(bid)
+        return true
+    }
+    if action == "" {
+        return false
+    }
+    bloodsim.swiftui.dispatch_action(mut s.swift_rt, action)
+}
+
+pub fn HubSession.tap_point(mut s: HubSession, x_pt: i32, y_pt: i32) -> bool {
+    let snap = s.snapshot()
+    match bloodsim.render.hit_test(snap, x_pt, y_pt) {
+        .Some(el) => s.tap_action(el.action)
+        .None => false
+    }
+}
+
+pub fn HubSession.tap_ref(mut s: HubSession, query: str) -> bool {
+    let snap = s.snapshot()
+    match bloodsim.render.find_element(snap, query) {
+        .Some(el) => s.tap_action(el.action)
+        .None => false
+    }
+}
+
+pub fn HubSession.type_text(mut s: HubSession, text: str) -> bool {
+    let snap = s.snapshot()
+    let i: u64 = 0u64
+    while i < snap.elements.len() {
+        let act = snap.elements[i].action.clone()
+        if act.starts_with("input:") {
+            let rest = act[6u64..act.len()].clone()
+            let colon: u64 = 0u64
+            let found = false
+            while colon < rest.len() {
+                if rest.byte(colon) == 58u8 {
+                    found = true
+                    break
+                }
+                colon += 1u64
+            }
+            let var_name = if found { rest[0u64..colon].clone() } else { rest }
+            return bloodsim.swiftui.dispatch_action(mut s.swift_rt, "input:${var_name}:${text}")
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn parse_i32_simple(s: str) -> i32 {
+    if s.len() == 0u64 {
+        return 0i32
+    }
+    let neg = s.byte(0u64) == 45u8
+    let i: u64 = if neg { 1u64 } else { 0u64 }
+    let acc: i64 = 0i64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        acc = acc * 10i64 + (b - 48u8).to_i64()
+        i += 1u64
+    }
+    if neg { (-acc).to_i32() } else { acc.to_i32() }
+}
+
+priv fn url_decode(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 43u8 {
+            out.push(32u8)
+            i += 1u64
+        } else if b == 37u8 && i + 2u64 < n {
+            let h1 = hex_val(s.byte(i + 1u64))
+            let h2 = hex_val(s.byte(i + 2u64))
+            out.push(((h1 << 4u8) | h2))
+            i += 3u64
+        } else {
+            out.push(b)
+            i += 1u64
+        }
+    }
+    std.bytes.to_str(out.view_of()) ?? s.clone()
+}
+
+priv fn hex_val(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 { return b - 48u8 }
+    if b >= 65u8 && b <= 70u8 { return b - 55u8 }
+    if b >= 97u8 && b <= 102u8 { return b - 87u8 }
+    0u8
+}
+
+priv fn query_param(query: str, key: str) -> Option<str> {
+    let n = query.len()
+    let i: u64 = 0u64
+    while i < n {
+        let amp = i
+        while amp < n && query.byte(amp) != 38u8 {
+            amp += 1u64
+        }
+        let pair = query[i..amp]
+        let eq: u64 = 0u64
+        let has_eq = false
+        while eq < pair.len() {
+            if pair.byte(eq) == 61u8 {
+                has_eq = true
+                break
+            }
+            eq += 1u64
+        }
+        if has_eq {
+            let k = pair[0u64..eq]
+            if k == key {
+                return .Some(url_decode(pair[(eq + 1u64)..pair.len()].clone()))
+            }
+        }
+        i = amp + 1u64
+    }
+    .None
+}
+
+priv fn parse_http_request(raw: str) -> (str, str, str, str) {
+    // Returns (method, path, query, body)
+    let n = raw.len()
+    let eol: u64 = 0u64
+    while eol < n && raw.byte(eol) != 13u8 && raw.byte(eol) != 10u8 {
+        eol += 1u64
+    }
+    let line = raw[0u64..eol]
+    let sp1: u64 = 0u64
+    while sp1 < line.len() && line.byte(sp1) != 32u8 {
+        sp1 += 1u64
+    }
+    let method = line[0u64..sp1].clone()
+    let sp2 = sp1 + 1u64
+    while sp2 < line.len() && line.byte(sp2) != 32u8 {
+        sp2 += 1u64
+    }
+    let target = if sp1 + 1u64 < line.len() { line[(sp1 + 1u64)..sp2].clone() } else { "/" }
+
+    let qpos: u64 = 0u64
+    let has_q = false
+    while qpos < target.len() {
+        if target.byte(qpos) == 63u8 {
+            has_q = true
+            break
+        }
+        qpos += 1u64
+    }
+    let path = if has_q { target[0u64..qpos].clone() } else { target.clone() }
+    let query = if has_q { target[(qpos + 1u64)..target.len()].clone() } else { "" }
+
+    // Find \r\n\r\n body separator
+    let sep: u64 = 0u64
+    let has_body = false
+    while sep + 3u64 < n {
+        if raw.byte(sep) == 13u8 && raw.byte(sep + 1u64) == 10u8 && raw.byte(sep + 2u64) == 13u8 && raw.byte(sep + 3u64) == 10u8 {
+            has_body = true
+            sep += 4u64
+            break
+        }
+        sep += 1u64
+    }
+    let body = if has_body && sep <= n { raw[sep..n].clone() } else { "" }
+    (method, path, query, body)
+}
+
+priv fn send_http_response(fd: std.os.Fd, status: str, content_type: str, body: [u8]) needs { std.sys.Net } {
+    let head = "HTTP/1.1 ${status}\r\nContent-Type: ${content_type}\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    let head_bytes = std.bytes.of_str(head)
+    let _ = std.sys.Net.send(fd, head_bytes.view_of()) ?? ()
+    if body.len() > 0u64 {
+        let _ = std.sys.Net.send(fd, body) ?? ()
+    }
+}
+
+priv fn handle_request(mut s: HubSession, fd: std.os.Fd) needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(fd, mut buf, 65536u64) ?? 0u64
+    let raw = std.bytes.to_str(buf.view_of()) ?? ""
+    if raw.len() == 0u64 {
+        return
+    }
+    let (method, path, query, body) = parse_http_request(raw)
+
+    if path == "/" || path == "/index.html" {
+        let html = hub_index_html()
+        let hb = std.bytes.of_str(html)
+        send_http_response(fd, "200 OK", "text/html; charset=utf-8", hb.view_of())
+        return
+    }
+
+    if path == "/api/frame.png" {
+        let png = s.render_png()
+        send_http_response(fd, "200 OK", "image/png", png.view_of())
+        return
+    }
+
+    if path == "/api/snapshot" {
+        let snap = s.snapshot()
+        let j = std.json.encode(snap)
+        let jb = std.bytes.of_str(j)
+        send_http_response(fd, "200 OK", "application/json", jb.view_of())
+        return
+    }
+
+    if path == "/api/swiftui" && method == "GET" {
+        let sb = std.bytes.of_str(s.custom_swift_src)
+        send_http_response(fd, "200 OK", "text/plain; charset=utf-8", sb.view_of())
+        return
+    }
+
+    if path == "/api/swiftui" && method == "POST" {
+        s.custom_swift_src = body.clone()
+        let ok = try {
+            s.swift_rt = bloodsim.swiftui.parse_swiftui_app(body, "com.bloodsim.swiftpulse")?
+            s.active_bundle = "com.bloodsim.swiftpulse"
+            true
+        } catch {
+            _ => false
+        }
+        let resp = if ok { "{\"ok\":true}" } else { "{\"ok\":false,\"error\":\"parse_failed\"}" }
+        let rb = std.bytes.of_str(resp)
+        send_http_response(fd, "200 OK", "application/json", rb.view_of())
+        return
+    }
+
+    if path == "/api/tap" {
+        let hit = match query_param(query, "ref") {
+            .Some(r) => s.tap_ref(r)
+            .None => {
+                let x = match query_param(query, "x") { .Some(v) => parse_i32_simple(v), .None => 0i32 }
+                let y = match query_param(query, "y") { .Some(v) => parse_i32_simple(v), .None => 0i32 }
+                s.tap_point(x, y)
+            }
+        }
+        let snap = s.snapshot()
+        let j = std.json.encode(snap)
+        let _ = hit
+        let jb = std.bytes.of_str(j)
+        send_http_response(fd, "200 OK", "application/json", jb.view_of())
+        return
+    }
+
+    if path == "/api/type" {
+        let _ = s.type_text(body)
+        let snap = s.snapshot()
+        let j = std.json.encode(snap)
+        let jb = std.bytes.of_str(j)
+        send_http_response(fd, "200 OK", "application/json", jb.view_of())
+        return
+    }
+
+    if path == "/api/launch" {
+        match query_param(query, "bundle") {
+            .Some(bid) => s.launch(bid)
+            .None => ()
+        }
+        let rb = std.bytes.of_str("{\"ok\":true}")
+        send_http_response(fd, "200 OK", "application/json", rb.view_of())
+        return
+    }
+
+    if path == "/api/model" {
+        match query_param(query, "name") {
+            .Some(m) => { s.device.model = bloodsim.types.parse_device_model(m) }
+            .None => ()
+        }
+        let rb = std.bytes.of_str("{\"ok\":true}")
+        send_http_response(fd, "200 OK", "application/json", rb.view_of())
+        return
+    }
+
+    if path == "/api/appearance" {
+        match query_param(query, "mode") {
+            .Some(m) => {
+                if m == "light" {
+                    s.device.appearance = .Light
+                } else if m == "dark" {
+                    s.device.appearance = .Dark
+                } else {
+                    s.device.appearance = if s.device.appearance == .Dark { .Light } else { .Dark }
+                }
+            }
+            .None => ()
+        }
+        let rb = std.bytes.of_str("{\"ok\":true}")
+        send_http_response(fd, "200 OK", "application/json", rb.view_of())
+        return
+    }
+
+    if path == "/api/verify" {
+        let reports = bloodsim.verify.run_all_runtime_proofs()
+        let text = bloodsim.verify.format_verify_report(reports.view_of())
+        let extra = "${text}\nARM64 UIKit Demo stdout:\n${s.arm64_stdout}"
+        let eb = std.bytes.of_str(extra)
+        send_http_response(fd, "200 OK", "text/plain; charset=utf-8", eb.view_of())
+        return
+    }
+
+    let nf = std.bytes.of_str("Not Found")
+    send_http_response(fd, "404 Not Found", "text/plain", nf.view_of())
+}
+
+pub fn serve_hub(port: u16, device_name: str, initial_swift_path: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    let session = HubSession.new(device_name, initial_swift_path)
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001u32 }, port: port }
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 64i32 })?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("bloodsim serve failed on 127.0.0.1:${port}: ${err}")
+            return 1u8
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let banner = "BloodSim Web Hub listening on http://127.0.0.1:${port} (device=${device_name})\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(banner).view_of()) ?? ()
+
+    while true {
+        try {
+            let client = std.sys.Net.accept(listener)?
+            handle_request(mut session, client)
+            std.sys.Net.close_quiet(move client)
+        } catch {
+            _ => ()
+        }
+    }
+    0u8
+}

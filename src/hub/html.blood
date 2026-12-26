@@ -1,0 +1,223 @@
+namespace bloodsim.hub
+
+pub fn hub_index_html() -> str {
+    "<!doctype html>
+<html lang=\"en\">
+<head>
+<meta charset=\"utf-8\">
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+<title>BloodSim — Zero-VM iOS Simulator in Blood</title>
+<style>
+  :root {
+    --bg: #0b0d12; --panel: #131722; --panel2: #1a2030; --border: #262e42;
+    --text: #eef2ff; --muted: #8b95b0; --accent: #ff4d4f; --blue: #3b82f6; --green: #22c55e;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, 'Inter', sans-serif; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+  header { height: 52px; padding: 0 20px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; background: var(--panel); }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; letter-spacing: -0.02em; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); }
+  .pill { font-size: 12px; padding: 4px 10px; border-radius: 999px; background: var(--panel2); border: 1px solid var(--border); color: var(--muted); }
+  .pill strong { color: var(--green); }
+  .layout { flex: 1; display: grid; grid-template-columns: 260px 1fr 410px; overflow: hidden; }
+  aside, .inspector { background: var(--panel); border-right: 1px solid var(--border); padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; }
+  .inspector { border-right: none; border-left: 1px solid var(--border); }
+  h3 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin-bottom: 8px; }
+  .btn-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  button { background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 10px; padding: 9px 12px; font-size: 12.5px; font-weight: 500; cursor: pointer; transition: all .12s; }
+  button:hover { border-color: var(--blue); background: #20283d; }
+  button.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+  button.primary:hover { filter: brightness(1.1); }
+  button.danger { background: #3b171b; border-color: #7f1d1d; color: #fecaca; }
+  select, input[type=text], textarea { width: 100%; background: #0d1018; color: var(--text); border: 1px solid var(--border); border-radius: 10px; padding: 9px 11px; font-size: 12.5px; font-family: inherit; }
+  textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.45; resize: vertical; min-height: 360px; }
+  main { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 18px; overflow: auto; background: radial-gradient(circle at 50% 35%, #161d2f 0%, #0b0d12 70%); }
+  .bezel { padding: 12px; border-radius: 44px; background: linear-gradient(145deg, #2b3245, #12151f); box-shadow: 0 24px 60px rgba(0,0,0,0.65), inset 0 1px 1px rgba(255,255,255,0.14); border: 1px solid #353f58; position: relative; }
+  #screen { display: block; max-height: 76vh; width: auto; border-radius: 34px; cursor: pointer; user-select: none; }
+  .controls { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+  .tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
+  .tab { flex: 1; text-align: center; padding: 7px 8px; font-size: 12px; border-radius: 8px; }
+  .tab.active { background: var(--blue); border-color: var(--blue); color: #fff; }
+  .ax-list { display: flex; flex-direction: column; gap: 6px; }
+  .ax-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border-radius: 9px; background: var(--panel2); border: 1px solid var(--border); font-size: 12px; }
+  .ax-ref { color: #60a5fa; font-family: monospace; font-weight: 700; }
+  pre { background: #0d1018; border: 1px solid var(--border); border-radius: 10px; padding: 10px; font-size: 11.5px; color: #cbd5e1; white-space: pre-wrap; word-break: break-word; max-height: 380px; overflow: auto; }
+</style>
+</head>
+<body>
+<header>
+  <div class=\"brand\"><span class=\"dot\"></span> BloodSim <span class=\"pill\">Zero-Unsafe Blood v0.0.23</span></div>
+  <div style=\"display:flex;gap:10px;align-items:center;\">
+    <span class=\"pill\" id=\"status-pill\">Render: <strong id=\"latency\">-- ms</strong></span>
+    <span class=\"pill\" id=\"device-pill\">iPhone 17 Pro • iOS 27.2</span>
+  </div>
+</header>
+<div class=\"layout\">
+  <aside>
+    <div>
+      <h3>Device Model</h3>
+      <select id=\"model-sel\" onchange=\"setModel(this.value)\">
+        <option value=\"iphone17pro\">iPhone 17 Pro (402×874)</option>
+        <option value=\"iphone17promax\">iPhone 17 Pro Max (440×956)</option>
+        <option value=\"iphone16\">iPhone 16 (393×852)</option>
+        <option value=\"iphonese\">iPhone SE (375×667)</option>
+        <option value=\"ipadpro\">iPad Pro 13-inch</option>
+        <option value=\"watchultra\">Apple Watch Ultra 3</option>
+        <option value=\"appletv\">Apple TV 4K</option>
+      </select>
+    </div>
+    <div>
+      <h3>Apps &amp; Modes</h3>
+      <div class=\"btn-grid\">
+        <button onclick=\"launchApp('com.bloodsim.swiftpulse')\" class=\"primary\">SwiftPulse</button>
+        <button onclick=\"launchApp('com.apple.springboard')\">Home Screen</button>
+        <button onclick=\"launchApp('com.apple.Preferences')\">Settings</button>
+        <button onclick=\"launchApp('com.apple.calculator')\">Calculator</button>
+        <button onclick=\"launchApp('com.bloodsim.arm64demo')\" style=\"grid-column:span 2\">ARM64 UIKit HLE Demo</button>
+      </div>
+    </div>
+    <div>
+      <h3>Environment</h3>
+      <div class=\"btn-grid\">
+        <button onclick=\"setAppearance('dark')\">Dark Mode</button>
+        <button onclick=\"setAppearance('light')\">Light Mode</button>
+      </div>
+    </div>
+    <div>
+      <h3>Type into Focused Field</h3>
+      <div style=\"display:flex;gap:6px;\">
+        <input id=\"type-box\" type=\"text\" placeholder=\"Type text...\">
+        <button onclick=\"sendType()\" class=\"primary\">Send</button>
+      </div>
+    </div>
+    <div>
+      <h3>Quick Actions</h3>
+      <div class=\"btn-grid\">
+        <button onclick=\"refreshAll()\">Refresh</button>
+        <a id=\"dl-png\" href=\"/api/frame.png\" download=\"bloodsim.png\" style=\"text-decoration:none;\"><button style=\"width:100%\">Save PNG</button></a>
+      </div>
+    </div>
+  </aside>
+  <main>
+    <div class=\"bezel\">
+      <img id=\"screen\" src=\"/api/frame.png\" alt=\"BloodSim Screen\" onclick=\"onScreenClick(event)\">
+    </div>
+    <div class=\"controls\">
+      <button onclick=\"launchApp('com.apple.springboard')\">Home</button>
+      <button onclick=\"setAppearance('toggle')\">Toggle Appearance</button>
+      <button onclick=\"refreshAll()\">Sync Frame</button>
+    </div>
+  </main>
+  <section class=\"inspector\">
+    <div class=\"tabs\">
+      <button class=\"tab active\" id=\"tab-code\" onclick=\"showTab('code')\">SwiftUI Live</button>
+      <button class=\"tab\" id=\"tab-ax\" onclick=\"showTab('ax')\">Accessibility</button>
+      <button class=\"tab\" id=\"tab-sys\" onclick=\"showTab('sys')\">Verify &amp; Info</button>
+    </div>
+    <div id=\"pane-code\">
+      <h3>SwiftUI Source (Instant Hot-Reload)</h3>
+      <textarea id=\"swift-editor\"></textarea>
+      <div style=\"display:flex;gap:8px;margin-top:10px;\">
+        <button class=\"primary\" style=\"flex:1\" onclick=\"hotReloadSwift()\">Hot Reload into Simulator</button>
+      </div>
+    </div>
+    <div id=\"pane-ax\" style=\"display:none;\">
+      <h3>Accessibility Elements (Click to Tap)</h3>
+      <div class=\"ax-list\" id=\"ax-list\"></div>
+    </div>
+    <div id=\"pane-sys\" style=\"display:none;\">
+      <h3>State &amp; Formal Verification</h3>
+      <pre id=\"sys-out\">Loading...</pre>
+    </div>
+  </section>
+</div>
+<script>
+let meta = { width_pt: 402, height_pt: 874, appearance: 'Dark' };
+function showTab(t) {
+  ['code','ax','sys'].forEach(k => {
+    document.getElementById('pane-' + k).style.display = k === t ? 'block' : 'none';
+    document.getElementById('tab-' + k).classList.toggle('active', k === t);
+  });
+}
+async function refreshFrame() {
+  const t0 = performance.now();
+  const img = document.getElementById('screen');
+  img.onload = () => {
+    document.getElementById('latency').textContent = Math.round(performance.now() - t0) + ' ms';
+  };
+  img.src = '/api/frame.png?t=' + Date.now();
+}
+async function refreshSnapshot() {
+  const res = await fetch('/api/snapshot');
+  const data = await res.json();
+  meta = data;
+  document.getElementById('device-pill').textContent = data.device_name + ' • ' + data.width_pt + 'x' + data.height_pt + 'pt';
+  const list = document.getElementById('ax-list');
+  list.innerHTML = '';
+  (data.elements || []).forEach(el => {
+    const row = document.createElement('div');
+    row.className = 'ax-item';
+    const left = document.createElement('div');
+    left.innerHTML = '<span class=\"ax-ref\">' + el.ref_id + '</span> ' + el.role + ' \"' + (el.label || el.value || '') + '\"';
+    row.appendChild(left);
+    if (el.interactive) {
+      const b = document.createElement('button');
+      b.textContent = 'Tap';
+      b.onclick = () => tapRef(el.ref_id);
+      row.appendChild(b);
+    }
+    list.appendChild(row);
+  });
+}
+async function refreshAll() {
+  await refreshFrame();
+  await refreshSnapshot();
+}
+async function onScreenClick(ev) {
+  const img = document.getElementById('screen');
+  const rect = img.getBoundingClientRect();
+  const x_pt = Math.round((ev.clientX - rect.left) / rect.width * meta.width_pt);
+  const y_pt = Math.round((ev.clientY - rect.top) / rect.height * meta.height_pt);
+  await fetch('/api/tap?x=' + x_pt + '&y=' + y_pt, { method: 'POST' });
+  await refreshAll();
+}
+async function tapRef(ref) {
+  await fetch('/api/tap?ref=' + encodeURIComponent(ref), { method: 'POST' });
+  await refreshAll();
+}
+async function launchApp(bid) {
+  await fetch('/api/launch?bundle=' + encodeURIComponent(bid), { method: 'POST' });
+  await refreshAll();
+}
+async function setModel(m) {
+  await fetch('/api/model?name=' + encodeURIComponent(m), { method: 'POST' });
+  await refreshAll();
+}
+async function setAppearance(mode) {
+  await fetch('/api/appearance?mode=' + encodeURIComponent(mode), { method: 'POST' });
+  await refreshAll();
+}
+async function sendType() {
+  const box = document.getElementById('type-box');
+  await fetch('/api/type', { method: 'POST', body: box.value });
+  box.value = '';
+  await refreshAll();
+}
+async function hotReloadSwift() {
+  const src = document.getElementById('swift-editor').value;
+  await fetch('/api/swiftui', { method: 'POST', body: src });
+  await refreshAll();
+}
+async function bootInit() {
+  const s = await fetch('/api/swiftui');
+  document.getElementById('swift-editor').value = await s.text();
+  const v = await fetch('/api/verify');
+  document.getElementById('sys-out').textContent = await v.text();
+  await refreshAll();
+}
+bootInit();
+</script>
+</body>
+</html>
+"
+}

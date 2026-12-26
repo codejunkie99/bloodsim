@@ -1,0 +1,906 @@
+namespace bloodsim.render
+
+// Crisp 5x7 bitmap font (full printable ASCII 32..126 + common iOS punctuation)
+// and analytic SDF vector SF Symbols renderer. Zero unsafe, pure safe Blood.
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    x
+}
+
+priv fn min_f32(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+priv fn max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn abs_f32(x: f32) -> f32 {
+    if x < 0.0f32 { 0.0f32 - x } else { x }
+}
+
+priv fn min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+priv fn max_i32(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+priv fn max_u32(a: u32, b: u32) -> u32 {
+    if a > b { a } else { b }
+}
+
+priv fn min_u32(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+/// Alpha-blend a single RGBA pixel onto an RGBA8 framebuffer (safe bounds checked).
+priv fn blend_pixel_rgba(
+    mut pixels: Vec<u8>,
+    buf_w: u32,
+    buf_h: u32,
+    x: i32,
+    y: i32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    if a == 0u8 || x < 0i32 || y < 0i32 {
+        return
+    }
+    let ux = x.to_u32()
+    let uy = y.to_u32()
+    if ux >= buf_w || uy >= buf_h {
+        return
+    }
+    let idx = (uy.to_u64() * buf_w.to_u64() + ux.to_u64()) * 4u64
+    if idx + 3u64 >= pixels.len() {
+        return
+    }
+    if a == 255u8 {
+        pixels[idx] = r
+        pixels[idx + 1u64] = g
+        pixels[idx + 2u64] = b
+        pixels[idx + 3u64] = 255u8
+        return
+    }
+    let sa = a.to_u32()
+    let inv = 255u32 - sa
+    let dr = pixels[idx].to_u32()
+    let dg = pixels[idx + 1u64].to_u32()
+    let db = pixels[idx + 2u64].to_u32()
+    let da = pixels[idx + 3u64].to_u32()
+    if da == 255u8 {
+        pixels[idx] = ((r.to_u32() * sa + dr * inv + 127u32) / 255u32).to_u8()
+        pixels[idx + 1u64] = ((g.to_u32() * sa + dg * inv + 127u32) / 255u32).to_u8()
+        pixels[idx + 2u64] = ((b.to_u32() * sa + db * inv + 127u32) / 255u32).to_u8()
+        pixels[idx + 3u64] = 255u8
+    } else {
+        let da_inv = (da * inv + 127u32) / 255u32
+        let out_a = sa + da_inv
+        if out_a == 0u32 {
+            return
+        }
+        let half = out_a / 2u32
+        let out_r = min_u32(255u32, (r.to_u32() * sa + dr * da_inv + half) / out_a)
+        let out_g = min_u32(255u32, (g.to_u32() * sa + dg * da_inv + half) / out_a)
+        let out_b = min_u32(255u32, (b.to_u32() * sa + db * da_inv + half) / out_a)
+        pixels[idx] = out_r.to_u8()
+        pixels[idx + 1u64] = out_g.to_u8()
+        pixels[idx + 2u64] = out_b.to_u8()
+        pixels[idx + 3u64] = min_u32(255u32, out_a).to_u8()
+    }
+}
+
+/// Compute crisp integer scale factor for a target pixel font size.
+priv fn font_scale_for_px(font_size_px: u32) -> u32 {
+    if font_size_px <= 14u32 {
+        return 1u32
+    }
+    let s = (font_size_px + 4u32) / 10u32
+    if s < 1u32 { 1u32 } else { s }
+}
+
+priv fn pack5x7(r0: u8, r1: u8, r2: u8, r3: u8, r4: u8, r5: u8, r6: u8) -> u64 {
+    ((r0.to_u64() & 31u64) << 30u64)
+        | ((r1.to_u64() & 31u64) << 25u64)
+        | ((r2.to_u64() & 31u64) << 20u64)
+        | ((r3.to_u64() & 31u64) << 15u64)
+        | ((r4.to_u64() & 31u64) << 10u64)
+        | ((r5.to_u64() & 31u64) << 5u64)
+        | (r6.to_u64() & 31u64)
+}
+
+/// Returns packed 5x7 glyph bitmap (35 bits: row 0 in bits 34..30, row 6 in bits 4..0)
+/// for printable ASCII 32..126 plus extra common symbols mapped above 127.
+priv fn glyph_bitmap(ch: u8) -> u64 {
+    match ch {
+        32u8 => pack5x7(0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8) // ' '
+        33u8 => pack5x7(0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x00u8, 0x04u8) // '!'
+        34u8 => pack5x7(0x0Au8, 0x0Au8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8, 0x00u8) // '"'
+        35u8 => pack5x7(0x0Au8, 0x0Au8, 0x1Fu8, 0x0Au8, 0x1Fu8, 0x0Au8, 0x0Au8) // '#'
+        36u8 => pack5x7(0x04u8, 0x0Fu8, 0x14u8, 0x0Eu8, 0x05u8, 0x1Eu8, 0x04u8) // '$'
+        37u8 => pack5x7(0x18u8, 0x19u8, 0x02u8, 0x04u8, 0x08u8, 0x13u8, 0x03u8) // '%'
+        38u8 => pack5x7(0x0Cu8, 0x12u8, 0x14u8, 0x08u8, 0x15u8, 0x12u8, 0x0Du8) // '&'
+        39u8 => pack5x7(0x04u8, 0x04u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8) // '\''
+        40u8 => pack5x7(0x02u8, 0x04u8, 0x08u8, 0x08u8, 0x08u8, 0x04u8, 0x02u8) // '('
+        41u8 => pack5x7(0x08u8, 0x04u8, 0x02u8, 0x02u8, 0x02u8, 0x04u8, 0x08u8) // ')'
+        42u8 => pack5x7(0x00u8, 0x04u8, 0x15u8, 0x0Eu8, 0x15u8, 0x04u8, 0x00u8) // '*'
+        43u8 => pack5x7(0x00u8, 0x04u8, 0x04u8, 0x1Fu8, 0x04u8, 0x04u8, 0x00u8) // '+'
+        44u8 => pack5x7(0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x0Cu8, 0x04u8, 0x08u8) // ','
+        45u8 => pack5x7(0x00u8, 0x00u8, 0x00u8, 0x1Fu8, 0x00u8, 0x00u8, 0x00u8) // '-'
+        46u8 => pack5x7(0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x0Cu8, 0x0Cu8) // '.'
+        47u8 => pack5x7(0x01u8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x10u8) // '/'
+
+        48u8 => pack5x7(0x0Eu8, 0x11u8, 0x13u8, 0x15u8, 0x19u8, 0x11u8, 0x0Eu8) // '0'
+        49u8 => pack5x7(0x04u8, 0x0Cu8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x0Eu8) // '1'
+        50u8 => pack5x7(0x0Eu8, 0x11u8, 0x01u8, 0x06u8, 0x08u8, 0x10u8, 0x1Fu8) // '2'
+        51u8 => pack5x7(0x0Eu8, 0x11u8, 0x01u8, 0x06u8, 0x01u8, 0x11u8, 0x0Eu8) // '3'
+        52u8 => pack5x7(0x02u8, 0x06u8, 0x0Au8, 0x12u8, 0x1Fu8, 0x02u8, 0x02u8) // '4'
+        53u8 => pack5x7(0x1Fu8, 0x10u8, 0x1Eu8, 0x01u8, 0x01u8, 0x11u8, 0x0Eu8) // '5'
+        54u8 => pack5x7(0x06u8, 0x08u8, 0x10u8, 0x1Eu8, 0x11u8, 0x11u8, 0x0Eu8) // '6'
+        55u8 => pack5x7(0x1Fu8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x08u8, 0x08u8) // '7'
+        56u8 => pack5x7(0x0Eu8, 0x11u8, 0x11u8, 0x0Eu8, 0x11u8, 0x11u8, 0x0Eu8) // '8'
+        57u8 => pack5x7(0x0Eu8, 0x11u8, 0x11u8, 0x0Fu8, 0x01u8, 0x02u8, 0x0Cu8) // '9'
+
+        58u8 => pack5x7(0x00u8, 0x0Cu8, 0x0Cu8, 0x00u8, 0x0Cu8, 0x0Cu8, 0x00u8) // ':'
+        59u8 => pack5x7(0x00u8, 0x0Cu8, 0x0Cu8, 0x00u8, 0x0Cu8, 0x04u8, 0x08u8) // ';'
+        60u8 => pack5x7(0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x08u8, 0x04u8, 0x02u8) // '<'
+        61u8 => pack5x7(0x00u8, 0x00u8, 0x1Fu8, 0x00u8, 0x1Fu8, 0x00u8, 0x00u8) // '='
+        62u8 => pack5x7(0x08u8, 0x04u8, 0x02u8, 0x01u8, 0x02u8, 0x04u8, 0x08u8) // '>'
+        63u8 => pack5x7(0x0Eu8, 0x11u8, 0x01u8, 0x02u8, 0x04u8, 0x00u8, 0x04u8) // '?'
+        64u8 => pack5x7(0x0Eu8, 0x11u8, 0x17u8, 0x15u8, 0x17u8, 0x10u8, 0x0Eu8) // '@'
+
+        65u8 => pack5x7(0x0Eu8, 0x11u8, 0x11u8, 0x1Fu8, 0x11u8, 0x11u8, 0x11u8) // 'A'
+        66u8 => pack5x7(0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8) // 'B'
+        67u8 => pack5x7(0x0Eu8, 0x11u8, 0x10u8, 0x10u8, 0x10u8, 0x11u8, 0x0Eu8) // 'C'
+        68u8 => pack5x7(0x1Cu8, 0x12u8, 0x11u8, 0x11u8, 0x11u8, 0x12u8, 0x1Cu8) // 'D'
+        69u8 => pack5x7(0x1Fu8, 0x10u8, 0x10u8, 0x1Eu8, 0x10u8, 0x10u8, 0x1Fu8) // 'E'
+        70u8 => pack5x7(0x1Fu8, 0x10u8, 0x10u8, 0x1Eu8, 0x10u8, 0x10u8, 0x10u8) // 'F'
+        71u8 => pack5x7(0x0Eu8, 0x11u8, 0x10u8, 0x17u8, 0x11u8, 0x11u8, 0x0Fu8) // 'G'
+        72u8 => pack5x7(0x11u8, 0x11u8, 0x11u8, 0x1Fu8, 0x11u8, 0x11u8, 0x11u8) // 'H'
+        73u8 => pack5x7(0x0Eu8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x0Eu8) // 'I'
+        74u8 => pack5x7(0x07u8, 0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x12u8, 0x0Cu8) // 'J'
+        75u8 => pack5x7(0x11u8, 0x12u8, 0x14u8, 0x18u8, 0x14u8, 0x12u8, 0x11u8) // 'K'
+        76u8 => pack5x7(0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x1Fu8) // 'L'
+        77u8 => pack5x7(0x11u8, 0x1Bu8, 0x15u8, 0x15u8, 0x11u8, 0x11u8, 0x11u8) // 'M'
+        78u8 => pack5x7(0x11u8, 0x19u8, 0x15u8, 0x13u8, 0x11u8, 0x11u8, 0x11u8) // 'N'
+        79u8 => pack5x7(0x0Eu8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x0Eu8) // 'O'
+        80u8 => pack5x7(0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8, 0x10u8, 0x10u8, 0x10u8) // 'P'
+        81u8 => pack5x7(0x0Eu8, 0x11u8, 0x11u8, 0x11u8, 0x15u8, 0x12u8, 0x0Du8) // 'Q'
+        82u8 => pack5x7(0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8, 0x14u8, 0x12u8, 0x11u8) // 'R'
+        83u8 => pack5x7(0x0Fu8, 0x10u8, 0x10u8, 0x0Eu8, 0x01u8, 0x01u8, 0x1Eu8) // 'S'
+        84u8 => pack5x7(0x1Fu8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8) // 'T'
+        85u8 => pack5x7(0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x0Eu8) // 'U'
+        86u8 => pack5x7(0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x0Au8, 0x04u8) // 'V'
+        87u8 => pack5x7(0x11u8, 0x11u8, 0x11u8, 0x15u8, 0x15u8, 0x1Bu8, 0x11u8) // 'W'
+        88u8 => pack5x7(0x11u8, 0x11u8, 0x0Au8, 0x04u8, 0x0Au8, 0x11u8, 0x11u8) // 'X'
+        89u8 => pack5x7(0x11u8, 0x11u8, 0x0Au8, 0x04u8, 0x04u8, 0x04u8, 0x04u8) // 'Y'
+        90u8 => pack5x7(0x1Fu8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x1Fu8) // 'Z'
+
+        91u8 => pack5x7(0x0Eu8, 0x08u8, 0x08u8, 0x08u8, 0x08u8, 0x08u8, 0x0Eu8) // '['
+        92u8 => pack5x7(0x10u8, 0x10u8, 0x08u8, 0x04u8, 0x02u8, 0x01u8, 0x01u8) // '\\'
+        93u8 => pack5x7(0x0Eu8, 0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x0Eu8) // ']'
+        94u8 => pack5x7(0x04u8, 0x0Au8, 0x11u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8) // '^'
+        95u8 => pack5x7(0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x1Fu8) // '_'
+        96u8 => pack5x7(0x08u8, 0x04u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8) // '`'
+
+        97u8 => pack5x7(0x00u8, 0x00u8, 0x0Eu8, 0x01u8, 0x0Fu8, 0x11u8, 0x0Fu8) // 'a'
+        98u8 => pack5x7(0x10u8, 0x10u8, 0x1Eu8, 0x11u8, 0x11u8, 0x11u8, 0x1Eu8) // 'b'
+        99u8 => pack5x7(0x00u8, 0x00u8, 0x0Eu8, 0x10u8, 0x10u8, 0x11u8, 0x0Eu8) // 'c'
+        100u8 => pack5x7(0x01u8, 0x01u8, 0x0Fu8, 0x11u8, 0x11u8, 0x11u8, 0x0Fu8) // 'd'
+        101u8 => pack5x7(0x00u8, 0x00u8, 0x0Eu8, 0x11u8, 0x1Fu8, 0x10u8, 0x0Eu8) // 'e'
+        102u8 => pack5x7(0x06u8, 0x08u8, 0x1Eu8, 0x08u8, 0x08u8, 0x08u8, 0x08u8) // 'f'
+        103u8 => pack5x7(0x00u8, 0x00u8, 0x0Fu8, 0x11u8, 0x0Fu8, 0x01u8, 0x0Eu8) // 'g'
+        104u8 => pack5x7(0x10u8, 0x10u8, 0x1Eu8, 0x11u8, 0x11u8, 0x11u8, 0x11u8) // 'h'
+        105u8 => pack5x7(0x04u8, 0x00u8, 0x0Cu8, 0x04u8, 0x04u8, 0x04u8, 0x0Eu8) // 'i'
+        106u8 => pack5x7(0x02u8, 0x00u8, 0x06u8, 0x02u8, 0x02u8, 0x12u8, 0x0Cu8) // 'j'
+        107u8 => pack5x7(0x10u8, 0x10u8, 0x12u8, 0x14u8, 0x18u8, 0x14u8, 0x12u8) // 'k'
+        108u8 => pack5x7(0x0Cu8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x0Eu8) // 'l'
+        109u8 => pack5x7(0x00u8, 0x00u8, 0x1Au8, 0x15u8, 0x15u8, 0x11u8, 0x11u8) // 'm'
+        110u8 => pack5x7(0x00u8, 0x00u8, 0x1Eu8, 0x11u8, 0x11u8, 0x11u8, 0x11u8) // 'n'
+        111u8 => pack5x7(0x00u8, 0x00u8, 0x0Eu8, 0x11u8, 0x11u8, 0x11u8, 0x0Eu8) // 'o'
+        112u8 => pack5x7(0x00u8, 0x00u8, 0x1Eu8, 0x11u8, 0x1Eu8, 0x10u8, 0x10u8) // 'p'
+        113u8 => pack5x7(0x00u8, 0x00u8, 0x0Fu8, 0x11u8, 0x0Fu8, 0x01u8, 0x01u8) // 'q'
+        114u8 => pack5x7(0x00u8, 0x00u8, 0x16u8, 0x19u8, 0x10u8, 0x10u8, 0x10u8) // 'r'
+        115u8 => pack5x7(0x00u8, 0x00u8, 0x0Fu8, 0x10u8, 0x0Eu8, 0x01u8, 0x1Eu8) // 's'
+        116u8 => pack5x7(0x08u8, 0x08u8, 0x1Eu8, 0x08u8, 0x08u8, 0x09u8, 0x06u8) // 't'
+        117u8 => pack5x7(0x00u8, 0x00u8, 0x11u8, 0x11u8, 0x11u8, 0x13u8, 0x0Du8) // 'u'
+        118u8 => pack5x7(0x00u8, 0x00u8, 0x11u8, 0x11u8, 0x11u8, 0x0Au8, 0x04u8) // 'v'
+        119u8 => pack5x7(0x00u8, 0x00u8, 0x11u8, 0x11u8, 0x15u8, 0x15u8, 0x0Au8) // 'w'
+        120u8 => pack5x7(0x00u8, 0x00u8, 0x11u8, 0x0Au8, 0x04u8, 0x0Au8, 0x11u8) // 'x'
+        121u8 => pack5x7(0x00u8, 0x00u8, 0x11u8, 0x11u8, 0x0Fu8, 0x01u8, 0x0Eu8) // 'y'
+        122u8 => pack5x7(0x00u8, 0x00u8, 0x1Fu8, 0x02u8, 0x04u8, 0x08u8, 0x1Fu8) // 'z'
+
+        123u8 => pack5x7(0x02u8, 0x04u8, 0x04u8, 0x08u8, 0x04u8, 0x04u8, 0x02u8) // '{'
+        124u8 => pack5x7(0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8) // '|'
+        125u8 => pack5x7(0x08u8, 0x04u8, 0x04u8, 0x02u8, 0x04u8, 0x04u8, 0x08u8) // '}'
+        126u8 => pack5x7(0x00u8, 0x00u8, 0x08u8, 0x15u8, 0x02u8, 0x00u8, 0x00u8) // '~'
+
+        // Extra synthetic glyphs mapped for common UTF-8 punctuation
+        128u8 => pack5x7(0x00u8, 0x00u8, 0x04u8, 0x0Eu8, 0x04u8, 0x00u8, 0x00u8) // middle dot / bullet
+        129u8 => pack5x7(0x06u8, 0x09u8, 0x09u8, 0x06u8, 0x00u8, 0x00u8, 0x00u8) // degree '°'
+        130u8 => pack5x7(0x00u8, 0x04u8, 0x00u8, 0x1Fu8, 0x00u8, 0x04u8, 0x00u8) // division '÷'
+        131u8 => pack5x7(0x00u8, 0x11u8, 0x0Au8, 0x04u8, 0x0Au8, 0x11u8, 0x00u8) // multiply '×'
+        _ => pack5x7(0x0Eu8, 0x11u8, 0x01u8, 0x02u8, 0x04u8, 0x00u8, 0x04u8)     // fallback '?'
+    }
+}
+
+/// Returns the 5-bit row mask (bits 4..0, left to right) for an ASCII character and row 0..6.
+priv fn glyph_row_bits(ch: u8, row: u32) -> u8 {
+    if row >= 7u32 {
+        return 0u8
+    }
+    let bits = glyph_bitmap(ch)
+    let shift = (6u32 - row).to_u64() * 5u64
+    ((bits >> shift) & 31u64).to_u8()
+}
+
+/// Decodes one glyph codepoint from `text` starting at byte offset `idx`, returning (glyph_id, next_idx).
+priv fn next_glyph_byte(text: str, idx: u64) -> (u8, u64) {
+    let n = text.len()
+    if idx >= n {
+        return (32u8, n)
+    }
+    let b0 = text.byte(idx)
+    if b0 < 128u8 {
+        return (b0, idx + 1u64)
+    }
+    // 2-byte UTF-8 common iOS symbols
+    if b0 == 0xC2u8 && idx + 1u64 < n {
+        let b1 = text.byte(idx + 1u64)
+        if b1 == 0xB7u8 { return (128u8, idx + 2u64) } // middle dot '·'
+        if b1 == 0xB0u8 { return (129u8, idx + 2u64) } // degree '°'
+        if b1 == 0xA0u8 { return (32u8, idx + 2u64) }  // nbsp
+        return (63u8, idx + 2u64)
+    }
+    if b0 == 0xC3u8 && idx + 1u64 < n {
+        let b1 = text.byte(idx + 1u64)
+        if b1 == 0x97u8 { return (131u8, idx + 2u64) } // '×'
+        if b1 == 0xB7u8 { return (130u8, idx + 2u64) } // '÷'
+        return (63u8, idx + 2u64)
+    }
+    // 3-byte UTF-8 common punctuation (en-dash, em-dash, minus, bullet, curly quotes)
+    if b0 == 0xE2u8 && idx + 2u64 < n {
+        let b1 = text.byte(idx + 1u64)
+        let b2 = text.byte(idx + 2u64)
+        if b1 == 0x80u8 && (b2 == 0x93u8 || b2 == 0x94u8) { return (45u8, idx + 3u64) } // – —
+        if b1 == 0x88u8 && b2 == 0x92u8 { return (45u8, idx + 3u64) }                   // −
+        if b1 == 0x80u8 && b2 == 0xA2u8 { return (128u8, idx + 3u64) }                  // •
+        if b1 == 0x80u8 && (b2 == 0x98u8 || b2 == 0x99u8) { return (39u8, idx + 3u64) } // ‘ ’
+        if b1 == 0x80u8 && (b2 == 0x9Cu8 || b2 == 0x9Du8) { return (34u8, idx + 3u64) } // “ ”
+        return (63u8, idx + 3u64)
+    }
+    // Skip remaining continuation bytes for any other multi-byte UTF-8 scalar
+    let step = if (b0 & 0xE0u8) == 0xC0u8 {
+        2u64
+    } else if (b0 & 0xF0u8) == 0xE0u8 {
+        3u64
+    } else if (b0 & 0xF8u8) == 0xF0u8 {
+        4u64
+    } else {
+        1u64
+    }
+    let next = if idx + step <= n { idx + step } else { n }
+    (63u8, next)
+}
+
+/// Measure text pixel bounding box `(width_px, height_px)` for the given `font_size_px`.
+pub fn measure_text_px(text: str, font_size_px: u32) -> (u32, u32) {
+    if text.len() == 0u64 {
+        return (0u32, 0u32)
+    }
+    let s = font_scale_for_px(font_size_px)
+    let max_cols: u32 = 0u32
+    let cur_cols: u32 = 0u32
+    let lines: u32 = 1u32
+    let idx: u64 = 0u64
+    let n = text.len()
+    while idx < n {
+        let pair = next_glyph_byte(text, idx)
+        let ch = pair.0
+        idx = pair.1
+        if ch == 10u8 {
+            if cur_cols > max_cols {
+                max_cols = cur_cols
+            }
+            cur_cols = 0u32
+            lines = lines + 1u32
+        } else if ch != 13u8 {
+            cur_cols = cur_cols + 1u32
+        }
+    }
+    if cur_cols > max_cols {
+        max_cols = cur_cols
+    }
+    let w = if max_cols == 0u32 { 0u32 } else { max_cols * 6u32 * s - s }
+    let h = lines * 9u32 * s - 2u32 * s
+    (w, h)
+}
+
+priv fn draw_glyph_scaled(
+    mut pixels: Vec<u8>,
+    buf_w: u32,
+    buf_h: u32,
+    gx: i32,
+    gy: i32,
+    clip_right: i32,
+    ch: u8,
+    s: u32,
+    weight: bloodsim.types.TextWeight,
+    color: bloodsim.types.SimColor,
+) {
+    if color.a == 0u8 || ch == 32u8 {
+        return
+    }
+    let bits = glyph_bitmap(ch)
+    if bits == 0u64 {
+        return
+    }
+    let si = s.to_i32()
+    let extra_dx = match weight {
+        .Regular => 0i32
+        .Medium => max_i32(1i32, si / 3i32)
+        .Semibold => max_i32(1i32, si / 2i32)
+        .Bold => max_i32(1i32, (si + 1i32) / 2i32)
+    }
+    let extra_alpha: u8 = match weight {
+        .Regular => 0u8
+        .Medium => ((color.a.to_u32() * 110u32) / 255u32).to_u8()
+        .Semibold => ((color.a.to_u32() * 185u32) / 255u32).to_u8()
+        .Bold => color.a
+    }
+
+    for row in 0u32..7u32 {
+        let shift = (6u32 - row).to_u64() * 5u64
+        let rbits = ((bits >> shift) & 31u64).to_u8()
+        if rbits == 0u8 {
+            continue
+        }
+        let py0 = gy + row.to_i32() * si
+        for col in 0u32..5u32 {
+            let mask = (1u32 << (4u32 - col)).to_u8()
+            if (rbits & mask) == 0u8 {
+                continue
+            }
+            let px0 = gx + col.to_i32() * si
+            // Main glyph cell
+            for dy in 0i32..si {
+                let py = py0 + dy
+                for dx in 0i32..si {
+                    let px = px0 + dx
+                    if px < clip_right {
+                        blend_pixel_rgba(mut pixels, buf_w, buf_h, px, py, color.r, color.g, color.b, color.a)
+                    }
+                }
+            }
+            // Faux-bold right stroke extension (only outside already-filled neighbor pixel)
+            if extra_dx > 0i32 && extra_alpha > 0u8 {
+                let next_filled = if col < 4u32 {
+                    let nmask = (1u32 << (3u32 - col)).to_u8()
+                    (rbits & nmask) != 0u8
+                } else {
+                    false
+                }
+                if !next_filled {
+                    for dy in 0i32..si {
+                        let py = py0 + dy
+                        for dx in 0i32..extra_dx {
+                            let px = px0 + si + dx
+                            if px < clip_right {
+                                blend_pixel_rgba(mut pixels, buf_w, buf_h, px, py, color.r, color.g, color.b, extra_alpha)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draw crisp scaled text onto an RGBA8 framebuffer (supports `\n` and faux-bold weights).
+pub fn draw_text_px(
+    mut pixels: Vec<u8>,
+    buf_w: u32,
+    buf_h: u32,
+    x: i32,
+    y: i32,
+    text: str,
+    font_size_px: u32,
+    weight: bloodsim.types.TextWeight,
+    color: bloodsim.types.SimColor,
+) {
+    draw_text_clipped_px(mut pixels, buf_w, buf_h, x, y, buf_w.to_i32() - x, text, font_size_px, weight, color)
+}
+
+/// Draw crisp scaled text clipped horizontally to `max_w` pixels.
+priv fn draw_text_clipped_px(
+    mut pixels: Vec<u8>,
+    buf_w: u32,
+    buf_h: u32,
+    x: i32,
+    y: i32,
+    max_w: i32,
+    text: str,
+    font_size_px: u32,
+    weight: bloodsim.types.TextWeight,
+    color: bloodsim.types.SimColor,
+) {
+    if text.len() == 0u64 || max_w <= 0i32 || color.a == 0u8 {
+        return
+    }
+    let s = font_scale_for_px(font_size_px)
+    let adv_x = (6u32 * s).to_i32()
+    let adv_y = (9u32 * s).to_i32()
+    let clip_right = min_i32(buf_w.to_i32(), x + max_w)
+    let cx = x
+    let cy = y
+    let idx: u64 = 0u64
+    let n = text.len()
+    while idx < n {
+        let pair = next_glyph_byte(text, idx)
+        let ch = pair.0
+        idx = pair.1
+        if ch == 10u8 {
+            cx = x
+            cy = cy + adv_y
+        } else if ch != 13u8 {
+            if cx < clip_right {
+                draw_glyph_scaled(mut pixels, buf_w, buf_h, cx, cy, clip_right, ch, s, weight, color)
+            }
+            cx = cx + adv_x
+        }
+    }
+}
+
+// ============================================================================
+// Analytic SDF Vector SF Symbols
+// ============================================================================
+
+priv fn sdf_circle(u: f32, v: f32, ox: f32, oy: f32, r: f32) -> f32 {
+    let dx = u - ox
+    let dy = v - oy
+    std.f32.sqrt(dx * dx + dy * dy) - r
+}
+
+priv fn sdf_round_box(u: f32, v: f32, ox: f32, oy: f32, hw: f32, hh: f32, r: f32) -> f32 {
+    let qx = abs_f32(u - ox) - (hw - r)
+    let qy = abs_f32(v - oy) - (hh - r)
+    let ox2 = max_f32(qx, 0.0f32)
+    let oy2 = max_f32(qy, 0.0f32)
+    std.f32.sqrt(ox2 * ox2 + oy2 * oy2) + min_f32(max_f32(qx, qy), 0.0f32) - r
+}
+
+priv fn sdf_segment(u: f32, v: f32, ax: f32, ay: f32, bx: f32, by: f32, r: f32) -> f32 {
+    let pax = u - ax
+    let pay = v - ay
+    let bax = bx - ax
+    let bay = by - ay
+    let denom = bax * bax + bay * bay
+    let h = if denom > 0.000001f32 {
+        clamp_f32((pax * bax + pay * bay) / denom, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    let dx = pax - bax * h
+    let dy = pay - bay * h
+    std.f32.sqrt(dx * dx + dy * dy) - r
+}
+
+priv fn sdf_triangle(u: f32, v: f32, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 {
+    let e0x = bx - ax
+    let e0y = by - ay
+    let e1x = cx - bx
+    let e1y = cy - by
+    let e2x = ax - cx
+    let e2y = ay - cy
+
+    let v0x = u - ax
+    let v0y = v - ay
+    let v1x = u - bx
+    let v1y = v - by
+    let v2x = u - cx
+    let v2y = v - cy
+
+    let t0 = clamp_f32((v0x * e0x + v0y * e0y) / max_f32(e0x * e0x + e0y * e0y, 0.000001f32), 0.0f32, 1.0f32)
+    let t1 = clamp_f32((v1x * e1x + v1y * e1y) / max_f32(e1x * e1x + e1y * e1y, 0.000001f32), 0.0f32, 1.0f32)
+    let t2 = clamp_f32((v2x * e2x + v2y * e2y) / max_f32(e2x * e2x + e2y * e2y, 0.000001f32), 0.0f32, 1.0f32)
+
+    let pq0x = v0x - e0x * t0
+    let pq0y = v0y - e0y * t0
+    let pq1x = v1x - e1x * t1
+    let pq1y = v1y - e1y * t1
+    let pq2x = v2x - e2x * t2
+    let pq2y = v2y - e2y * t2
+
+    let s = if e0x * e2y - e0y * e2x >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+    let d0 = pq0x * pq0x + pq0y * pq0y
+    let d1 = pq1x * pq1x + pq1y * pq1y
+    let d2 = pq2x * pq2x + pq2y * pq2y
+    let min_d2 = min_f32(d0, min_f32(d1, d2))
+
+    let c0 = s * (v0x * e0y - v0y * e0x)
+    let c1 = s * (v1x * e1y - v1y * e1x)
+    let c2 = s * (v2x * e2y - v2y * e2x)
+    let inside = min_f32(c0, min_f32(c1, c2))
+    let dist = std.f32.sqrt(min_d2)
+    if inside >= 0.0f32 { 0.0f32 - dist } else { dist }
+}
+
+priv fn sdf_4star(u: f32, v: f32, ox: f32, oy: f32, r: f32) -> f32 {
+    let x = abs_f32(u - ox) / max_f32(r, 0.01f32)
+    let y = abs_f32(v - oy) / max_f32(r, 0.01f32)
+    // Concave diamond (astroid-like sparkle) built from 2 narrow diamonds
+    let d1 = sdf_triangle(x, y, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.24f32, 0.24f32)
+    let d2 = sdf_triangle(x, y, 0.0f32, 0.0f32, 0.24f32, 0.24f32, 0.0f32, 1.0f32)
+    min_f32(d1, d2) * r
+}
+
+priv fn sdf_star5(u: f32, v: f32) -> f32 {
+    // 5-pointed star composed of 5 triangles around center + inner pentagon core
+    let r_out = 0.86f32
+    let r_in = 0.36f32
+    let d = sdf_circle(u, v, 0.0f32, 0.0f32, r_in)
+    let step = std.f32.TAU / 5.0f32
+    let half_step = step * 0.5f32
+    for i in 0u32..5u32 {
+        let a = -std.f32.HALF_PI + i.to_f32() * step
+        let a_prev = a - half_step
+        let a_next = a + half_step
+        let tx = std.f32.cos(a) * r_out
+        let ty = std.f32.sin(a) * r_out
+        let px = std.f32.cos(a_prev) * r_in
+        let py = std.f32.sin(a_prev) * r_in
+        let nx = std.f32.cos(a_next) * r_in
+        let ny = std.f32.sin(a_next) * r_in
+        let tri = sdf_triangle(u, v, tx, ty, px, py, nx, ny)
+        d = min_f32(d, tri)
+    }
+    d - 0.03f32
+}
+
+priv fn sdf_gear(u: f32, v: f32) -> f32 {
+    let body = sdf_circle(u, v, 0.0f32, 0.0f32, 0.62f32)
+    let d = body
+    // 8 radial teeth
+    let step = std.f32.TAU / 8.0f32
+    for i in 0u32..8u32 {
+        let a = i.to_f32() * step
+        let ca = std.f32.cos(a)
+        let sa = std.f32.sin(a)
+        let tooth = sdf_segment(u, v, ca * 0.45f32, sa * 0.45f32, ca * 0.78f32, sa * 0.78f32, 0.14f32)
+        d = min_f32(d, tooth)
+    }
+    let hole = sdf_circle(u, v, 0.0f32, 0.0f32, 0.28f32)
+    max_f32(d, 0.0f32 - hole)
+}
+
+priv fn sdf_heart(u: f32, v: f32) -> f32 {
+    let ax = abs_f32(u)
+    let lobe = sdf_circle(ax, v, 0.34f32, -0.22f32, 0.38f32)
+    let tip = sdf_triangle(ax, v, 0.0f32, -0.22f32, 0.70f32, -0.10f32, 0.0f32, 0.76f32)
+    min_f32(lobe, tip) - 0.02f32
+}
+
+priv fn sdf_wifi(u: f32, v: f32) -> f32 {
+    // Bottom dot
+    let cy = 0.62f32
+    let dot = sdf_circle(u, v, 0.0f32, cy, 0.13f32)
+    let d = dot
+    let dx = u
+    let dy = v - cy
+    let dist = std.f32.sqrt(dx * dx + dy * dy)
+    // Upper 90-degree wedge: dy < 0 and |dx| <= -dy * 1.05
+    if dy < 0.0f32 && abs_f32(dx) <= (0.0f32 - dy) * 1.08f32 {
+        let a1 = abs_f32(dist - 0.44f32) - 0.075f32
+        let a2 = abs_f32(dist - 0.78f32) - 0.075f32
+        let a3 = abs_f32(dist - 1.12f32) - 0.075f32
+        let arcs = min_f32(a1, min_f32(a2, a3))
+        // Soft round endcaps on the 45-degree boundary
+        let edge_dist = (abs_f32(dx) - (0.0f32 - dy) * 0.96f32) * 0.707f32
+        d = min_f32(d, max_f32(arcs, edge_dist))
+    }
+    d
+}
+
+priv fn sdf_cpu(u: f32, v: f32) -> f32 {
+    let outer = sdf_round_box(u, v, 0.0f32, 0.0f32, 0.56f32, 0.56f32, 0.12f32)
+    let inner_cut = sdf_round_box(u, v, 0.0f32, 0.0f32, 0.40f32, 0.40f32, 0.06f32)
+    let core = sdf_round_box(u, v, 0.0f32, 0.0f32, 0.25f32, 0.25f32, 0.05f32)
+    let d = min_f32(max_f32(outer, 0.0f32 - inner_cut), core)
+    // 3 pins per side
+    let p0 = -0.30f32
+    let p1 = 0.0f32
+    let p2 = 0.30f32
+    let pins = min_f32(
+        min_f32(
+            min_f32(sdf_segment(u, v, p0, -0.56f32, p0, -0.84f32, 0.06f32), sdf_segment(u, v, p1, -0.56f32, p1, -0.84f32, 0.06f32)),
+            min_f32(sdf_segment(u, v, p2, -0.56f32, p2, -0.84f32, 0.06f32), sdf_segment(u, v, p0, 0.56f32, p0, 0.84f32, 0.06f32)),
+        ),
+        min_f32(
+            min_f32(sdf_segment(u, v, p1, 0.56f32, p1, 0.84f32, 0.06f32), sdf_segment(u, v, p2, 0.56f32, p2, 0.84f32, 0.06f32)),
+            min_f32(
+                min_f32(sdf_segment(u, v, -0.56f32, p0, -0.84f32, p0, 0.06f32), sdf_segment(u, v, -0.56f32, p1, -0.84f32, p1, 0.06f32)),
+                min_f32(
+                    min_f32(sdf_segment(u, v, -0.56f32, p2, -0.84f32, p2, 0.06f32), sdf_segment(u, v, 0.56f32, p0, 0.84f32, p0, 0.06f32)),
+                    min_f32(sdf_segment(u, v, 0.56f32, p1, 0.84f32, p1, 0.06f32), sdf_segment(u, v, 0.56f32, p2, 0.84f32, p2, 0.06f32)),
+                ),
+            ),
+        ),
+    )
+    min_f32(d, pins)
+}
+
+priv fn sdf_iphone(u: f32, v: f32) -> f32 {
+    let body = sdf_round_box(u, v, 0.0f32, 0.0f32, 0.48f32, 0.84f32, 0.16f32)
+    let screen = sdf_round_box(u, v, 0.0f32, 0.0f32, 0.37f32, 0.72f32, 0.09f32)
+    let island = sdf_round_box(u, v, 0.0f32, -0.56f32, 0.15f32, 0.045f32, 0.04f32)
+    let home = sdf_segment(u, v, -0.14f32, 0.62f32, 0.14f32, 0.62f32, 0.03f32)
+    min_f32(max_f32(body, 0.0f32 - screen), min_f32(island, home))
+}
+
+priv fn sdf_swift(u: f32, v: f32) -> f32 {
+    // Stylized Swift bird silhouette: sweeping curved wings + pointed tail/beak
+    let body = sdf_circle(u, v, 0.12f32, 0.08f32, 0.62f32)
+    let upper_cut = sdf_circle(u, v, -0.22f32, -0.44f32, 0.54f32)
+    let lower_cut = sdf_circle(u, v, -0.28f32, 0.62f32, 0.58f32)
+    let wing_base = max_f32(body, 0.0f32 - min_f32(upper_cut, lower_cut))
+    let upper_wing = sdf_triangle(u, v, -0.68f32, -0.48f32, 0.42f32, 0.10f32, 0.02f32, 0.24f32)
+    let mid_wing = sdf_triangle(u, v, -0.78f32, -0.12f32, 0.56f32, 0.34f32, 0.06f32, 0.44f32)
+    let tail = sdf_triangle(u, v, 0.16f32, 0.22f32, 0.84f32, 0.56f32, 0.42f32, 0.68f32)
+    min_f32(min_f32(wing_base, upper_wing), min_f32(mid_wing, tail)) - 0.03f32
+}
+
+priv fn sdf_symbol_eval(name: str, u: f32, v: f32) -> f32 {
+    if name == "plus" || name == "plus.circle" || name == "plus.circle.fill" {
+        let h = sdf_segment(u, v, -0.62f32, 0.0f32, 0.62f32, 0.0f32, 0.13f32)
+        let vert = sdf_segment(u, v, 0.0f32, -0.62f32, 0.0f32, 0.62f32, 0.13f32)
+        return min_f32(h, vert)
+    }
+    if name == "minus" || name == "minus.circle" || name == "minus.circle.fill" {
+        return sdf_segment(u, v, -0.62f32, 0.0f32, 0.62f32, 0.0f32, 0.13f32)
+    }
+    if name == "xmark" || name == "multiply" {
+        let d1 = sdf_segment(u, v, -0.54f32, -0.54f32, 0.54f32, 0.54f32, 0.12f32)
+        let d2 = sdf_segment(u, v, -0.54f32, 0.54f32, 0.54f32, -0.54f32, 0.12f32)
+        return min_f32(d1, d2)
+    }
+    if name == "play.fill" || name == "play" {
+        return sdf_triangle(u, v, -0.45f32, -0.66f32, 0.66f32, 0.0f32, -0.45f32, 0.66f32) - 0.06f32
+    }
+    if name == "heart.fill" || name == "heart" {
+        return sdf_heart(u, v)
+    }
+    if name == "star.fill" || name == "star" {
+        return sdf_star5(u, v)
+    }
+    if name == "checkmark" || name == "checkmark.circle.fill" || name == "checkmark.circle" {
+        let d1 = sdf_segment(u, v, -0.64f32, 0.06f32, -0.18f32, 0.52f32, 0.13f32)
+        let d2 = sdf_segment(u, v, -0.18f32, 0.52f32, 0.66f32, -0.46f32, 0.13f32)
+        return min_f32(d1, d2)
+    }
+    if name == "magnifyingglass" {
+        let ring = abs_f32(sdf_circle(u, v, -0.14f32, -0.14f32, 0.44f32)) - 0.10f32
+        let handle = sdf_segment(u, v, 0.20f32, 0.20f32, 0.70f32, 0.70f32, 0.11f32)
+        return min_f32(ring, handle)
+    }
+    if name == "house.fill" || name == "house" {
+        let roof = sdf_triangle(u, v, 0.0f32, -0.78f32, -0.82f32, -0.02f32, 0.82f32, -0.02f32)
+        let body = sdf_round_box(u, v, 0.0f32, 0.34f32, 0.56f32, 0.44f32, 0.06f32)
+        let door = sdf_round_box(u, v, 0.0f32, 0.52f32, 0.18f32, 0.28f32, 0.04f32)
+        return max_f32(min_f32(roof, body), 0.0f32 - door)
+    }
+    if name == "bolt.fill" || name == "bolt" {
+        let top = sdf_triangle(u, v, 0.18f32, -0.82f32, -0.52f32, 0.10f32, 0.14f32, 0.10f32)
+        let bot = sdf_triangle(u, v, -0.16f32, 0.82f32, 0.52f32, -0.10f32, -0.14f32, -0.10f32)
+        return min_f32(top, bot) - 0.02f32
+    }
+    if name == "gear" || name == "gearshape" || name == "gearshape.fill" {
+        return sdf_gear(u, v)
+    }
+    if name == "iphone" || name == "iphone.gen3" || name == "ipad" || name == "applewatch" {
+        return sdf_iphone(u, v)
+    }
+    if name == "cpu" || name == "cpu.fill" {
+        return sdf_cpu(u, v)
+    }
+    if name == "sparkles" {
+        let big = sdf_4star(u, v, -0.14f32, 0.06f32, 0.72f32)
+        let sm1 = sdf_4star(u, v, 0.54f32, -0.48f32, 0.34f32)
+        let sm2 = sdf_4star(u, v, 0.48f32, 0.52f32, 0.24f32)
+        return min_f32(big, min_f32(sm1, sm2))
+    }
+    if name == "bell.fill" || name == "bell" {
+        let dome = sdf_circle(u, v, 0.0f32, -0.18f32, 0.46f32)
+        let skirt = sdf_round_box(u, v, 0.0f32, 0.14f32, 0.48f32, 0.32f32, 0.06f32)
+        let lip = sdf_round_box(u, v, 0.0f32, 0.44f32, 0.66f32, 0.11f32, 0.09f32)
+        let top_knob = sdf_circle(u, v, 0.0f32, -0.68f32, 0.11f32)
+        let clapper = sdf_circle(u, v, 0.0f32, 0.66f32, 0.15f32)
+        return min_f32(min_f32(dome, skirt), min_f32(lip, min_f32(top_knob, clapper)))
+    }
+    if name == "wifi" || name == "wifi.slash" {
+        let base = sdf_wifi(u, v)
+        if name == "wifi.slash" {
+            return min_f32(base, sdf_segment(u, v, -0.72f32, -0.72f32, 0.72f32, 0.72f32, 0.09f32))
+        }
+        return base
+    }
+    if name == "trash" || name == "trash.fill" {
+        let lid = sdf_round_box(u, v, 0.0f32, -0.52f32, 0.64f32, 0.08f32, 0.06f32)
+        let handle = sdf_round_box(u, v, 0.0f32, -0.68f32, 0.22f32, 0.10f32, 0.05f32)
+        let bin = sdf_round_box(u, v, 0.0f32, 0.14f32, 0.48f32, 0.56f32, 0.10f32)
+        let cut1 = sdf_segment(u, v, -0.18f32, -0.22f32, -0.16f32, 0.48f32, 0.06f32)
+        let cut2 = sdf_segment(u, v, 0.18f32, -0.22f32, 0.16f32, 0.48f32, 0.06f32)
+        let carved = max_f32(bin, 0.0f32 - min_f32(cut1, cut2))
+        return min_f32(carved, min_f32(lid, handle))
+    }
+    if name == "chevron.right" || name == "arrow.right" {
+        let d1 = sdf_segment(u, v, -0.22f32, -0.58f32, 0.34f32, 0.0f32, 0.13f32)
+        let d2 = sdf_segment(u, v, 0.34f32, 0.0f32, -0.22f32, 0.58f32, 0.13f32)
+        return min_f32(d1, d2)
+    }
+    if name == "chevron.left" {
+        let d1 = sdf_segment(u, v, 0.22f32, -0.58f32, -0.34f32, 0.0f32, 0.13f32)
+        let d2 = sdf_segment(u, v, -0.34f32, 0.0f32, 0.22f32, 0.58f32, 0.13f32)
+        return min_f32(d1, d2)
+    }
+    if name == "swift" {
+        return sdf_swift(u, v)
+    }
+    if name == "moon.fill" {
+        let outer = sdf_circle(u, v, 0.0f32, 0.0f32, 0.68f32)
+        let cut = sdf_circle(u, v, 0.34f32, -0.24f32, 0.56f32)
+        return max_f32(outer, 0.0f32 - cut)
+    }
+    if name == "sun.max.fill" {
+        let core = sdf_circle(u, v, 0.0f32, 0.0f32, 0.38f32)
+        let d = core
+        let step = std.f32.TAU / 8.0f32
+        for i in 0u32..8u32 {
+            let a = i.to_f32() * step
+            let ca = std.f32.cos(a)
+            let sa = std.f32.sin(a)
+            d = min_f32(d, sdf_segment(u, v, ca * 0.56f32, sa * 0.56f32, ca * 0.80f32, sa * 0.80f32, 0.07f32))
+        }
+        return d
+    }
+    if name == "airplane" {
+        let fuse = sdf_segment(u, v, -0.68f32, 0.0f32, 0.72f32, 0.0f32, 0.12f32)
+        let wing = sdf_triangle(u, v, 0.24f32, 0.0f32, -0.18f32, -0.76f32, -0.18f32, 0.76f32)
+        let tail = sdf_triangle(u, v, -0.46f32, 0.0f32, -0.72f32, -0.34f32, -0.72f32, 0.34f32)
+        return min_f32(fuse, min_f32(wing, tail))
+    }
+    if name == "note.text" || name == "doc.text" {
+        let page = sdf_round_box(u, v, 0.0f32, 0.0f32, 0.56f32, 0.72f32, 0.12f32)
+        let l1 = sdf_segment(u, v, -0.32f32, -0.26f32, 0.32f32, -0.26f32, 0.06f32)
+        let l2 = sdf_segment(u, v, -0.32f32, 0.04f32, 0.32f32, 0.04f32, 0.06f32)
+        let l3 = sdf_segment(u, v, -0.32f32, 0.34f32, 0.16f32, 0.34f32, 0.06f32)
+        return max_f32(page, 0.0f32 - min_f32(l1, min_f32(l2, l3)))
+    }
+    if name == "plus.forwardslash.minus" {
+        let p1 = sdf_segment(u, v, -0.58f32, -0.34f32, -0.14f32, -0.34f32, 0.08f32)
+        let p2 = sdf_segment(u, v, -0.36f32, -0.56f32, -0.36f32, -0.12f32, 0.08f32)
+        let sl = sdf_segment(u, v, -0.48f32, 0.56f32, 0.48f32, -0.56f32, 0.08f32)
+        let mn = sdf_segment(u, v, 0.12f32, 0.38f32, 0.58f32, 0.38f32, 0.08f32)
+        return min_f32(min_f32(p1, p2), min_f32(sl, mn))
+    }
+    if name == "lock.fill" {
+        let shackle = abs_f32(sdf_circle(u, v, 0.0f32, -0.30f32, 0.34f32)) - 0.10f32
+        let shackle_top = max_f32(shackle, v + 0.10f32)
+        let body = sdf_round_box(u, v, 0.0f32, 0.30f32, 0.54f32, 0.42f32, 0.12f32)
+        return min_f32(shackle_top, body)
+    }
+    if name == "person.fill" {
+        let head = sdf_circle(u, v, 0.0f32, -0.34f32, 0.30f32)
+        let shoulders = sdf_round_box(u, v, 0.0f32, 0.46f32, 0.60f32, 0.32f32, 0.28f32)
+        return min_f32(head, shoulders)
+    }
+    if name == "slider.horizontal.3" {
+        let l1 = sdf_segment(u, v, -0.68f32, -0.44f32, 0.68f32, -0.44f32, 0.06f32)
+        let l2 = sdf_segment(u, v, -0.68f32, 0.0f32, 0.68f32, 0.0f32, 0.06f32)
+        let l3 = sdf_segment(u, v, -0.68f32, 0.44f32, 0.68f32, 0.44f32, 0.06f32)
+        let k1 = sdf_circle(u, v, -0.22f32, -0.44f32, 0.15f32)
+        let k2 = sdf_circle(u, v, 0.28f32, 0.0f32, 0.15f32)
+        let k3 = sdf_circle(u, v, -0.10f32, 0.44f32, 0.15f32)
+        return min_f32(min_f32(l1, min_f32(l2, l3)), min_f32(k1, min_f32(k2, k3)))
+    }
+    // Fallback crisp rounded app glyph
+    let box = sdf_round_box(u, v, 0.0f32, 0.0f32, 0.64f32, 0.64f32, 0.20f32)
+    let inner = sdf_circle(u, v, 0.0f32, 0.0f32, 0.24f32)
+    max_f32(box, 0.0f32 - inner)
+}
+
+/// Returns true if `name` is one of the built-in SF Symbols.
+pub fn sf_symbol_supported(name: str) -> bool {
+    name == "gear"
+        || name == "gearshape"
+        || name == "gearshape.fill"
+        || name == "plus"
+        || name == "minus"
+        || name == "play.fill"
+        || name == "play"
+        || name == "heart.fill"
+        || name == "heart"
+        || name == "star.fill"
+        || name == "star"
+        || name == "checkmark"
+        || name == "magnifyingglass"
+        || name == "house.fill"
+        || name == "house"
+        || name == "bolt.fill"
+        || name == "bolt"
+        || name == "iphone"
+        || name == "cpu"
+        || name == "sparkles"
+        || name == "bell.fill"
+        || name == "bell"
+        || name == "wifi"
+        || name == "wifi.slash"
+        || name == "trash"
+        || name == "trash.fill"
+        || name == "chevron.right"
+        || name == "chevron.left"
+        || name == "swift"
+        || name == "xmark"
+        || name == "moon.fill"
+        || name == "sun.max.fill"
+        || name == "airplane"
+        || name == "note.text"
+        || name == "plus.forwardslash.minus"
+        || name == "lock.fill"
+        || name == "person.fill"
+        || name == "slider.horizontal.3"
+}
+
+/// Draw a crisp anti-aliased vector SF Symbol centered at `(cx, cy)` with pixel diameter `size_px`.
+pub fn draw_sf_symbol(
+    mut pixels: Vec<u8>,
+    buf_w: u32,
+    buf_h: u32,
+    cx: i32,
+    cy: i32,
+    size_px: u32,
+    name: str,
+    color: bloodsim.types.SimColor,
+) {
+    if size_px == 0u32 || color.a == 0u8 {
+        return
+    }
+    let half = max_f32(size_px.to_f32() * 0.5f32, 1.0f32)
+    let r_i = (size_px / 2u32 + 2u32).to_i32()
+    let x0 = max_i32(0i32, cx - r_i)
+    let y0 = max_i32(0i32, cy - r_i)
+    let x1 = min_i32(buf_w.to_i32() - 1i32, cx + r_i)
+    let y1 = min_i32(buf_h.to_i32() - 1i32, cy + r_i)
+    if x0 > x1 || y0 > y1 {
+        return
+    }
+    let inv_half = 1.0f32 / half
+    let aa = 1.35f32 * inv_half
+    let fcx = cx.to_f32()
+    let fcy = cy.to_f32()
+    let base_a = color.a.to_f32()
+
+    let py = y0
+    while py <= y1 {
+        let v = (py.to_f32() + 0.5f32 - fcy) * inv_half
+        let px = x0
+        while px <= x1 {
+            let u = (px.to_f32() + 0.5f32 - fcx) * inv_half
+            let d = sdf_symbol_eval(name, u, v)
+            if d < aa {
+                let cov = clamp_f32(0.5f32 - d / aa, 0.0f32, 1.0f32)
+                let a_u8 = (base_a * cov + 0.5f32).to_u8()
+                if a_u8 > 0u8 {
+                    blend_pixel_rgba(mut pixels, buf_w, buf_h, px, py, color.r, color.g, color.b, a_u8)
+                }
+            }
+            px = px + 1i32
+        }
+        py = py + 1i32
+    }
+}

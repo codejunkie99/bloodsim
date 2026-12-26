@@ -1,0 +1,599 @@
+namespace bloodsim
+
+priv fn print_out(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s).view_of()) ?? ()
+}
+
+priv fn collect_args() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while true {
+        match std.sys.Env.arg(i) {
+            .Some(a) => {
+                out.push(move a)
+                i += 1u64
+            }
+            .None => break
+        }
+    }
+    out
+}
+
+priv fn parse_u16_arg(s: str, fallback: u16) -> u16 {
+    if s.len() == 0u64 {
+        return fallback
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return fallback
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        i += 1u64
+    }
+    if acc > 65535u64 { fallback } else { acc.to_u16() }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    print_out("BloodSim v0.1.0 — Zero-Unsafe iOS Simulator rebuilt in Blood (v0.0.23)\n\n")
+    print_out("Usage:\n")
+    print_out("  bloodsim doctor                                  Audit local toolchains (Blood, Swift 6.4, Clang, iOS SDK, Rust, x86Sim)\n")
+    print_out("  bloodsim device list                             List simulated devices\n")
+    print_out("  bloodsim device create <name> [--model M]        Create a device (iphone17pro|iphone16|iphonese|ipadpro|watchultra|appletv)\n")
+    print_out("  bloodsim device delete <name>                    Delete a device\n")
+    print_out("  bloodsim boot <name> [--model M]                 Boot a simulated iOS device\n")
+    print_out("  bloodsim shutdown <name>                         Shut down a simulated device\n")
+    print_out("  bloodsim erase <name>                            Erase a stopped simulated device\n")
+    print_out("  bloodsim build <file> [--mode fast|arm64] [--out DIR] [--bundle-id ID]\n")
+    print_out("                                                   Build Swift/SwiftUI/ObjC/C/Rust/Blood for iOS\n")
+    print_out("  bloodsim run <file.swift> [--device D] [--model M] [--appearance dark|light] [--tap Q] [--screenshot OUT.png]\n")
+    print_out("                                                   Build, launch, interact, snapshot & screenshot in milliseconds\n")
+    print_out("  bloodsim inspect <macho|.app|.ipa>               Inspect real Mach-O 64/Fat binary, .app bundle, or .ipa\n")
+    print_out("  bloodsim retag <in-macho> <out-macho>            Retag iOS device Mach-O (PLATFORM_IOS -> PLATFORM_IOSSIMULATOR)\n")
+    print_out("  bloodsim arm64-demo [--screenshot OUT.png]       Execute real ARM64 fib(20) + Darwin SVC + UIKit HLE app\n")
+    print_out("  bloodsim screenshot <device> <out.png> [--app BUNDLE|FILE] [--model M] [--appearance dark|light]\n")
+    print_out("  bloodsim verify                                  Run exhaustive formal verification models (2,827 states / 34,971 transitions)\n")
+    print_out("  bloodsim bench                                   Run live end-to-end performance benchmarks\n")
+    print_out("  bloodsim serve [--port 7480] [--device D] [--swift FILE]\n")
+    print_out("                                                   Start live interactive Web Simulator Hub\n")
+    print_out("  bloodsim mcp [--device D]                        Start stdio MCP server for AI coding agents\n")
+}
+
+priv fn cmd_inspect(target: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if target.ends_with(".app") {
+        try {
+            let bundle = bloodsim.macho.load_app_bundle(target)?
+            print_out("App Bundle: ${bundle.display_name} (${bundle.bundle_id})\n")
+            print_out("  Version    : ${bundle.version} (${bundle.build_number})\n")
+            print_out("  Executable : ${bundle.executable}\n")
+            print_out("  Min iOS    : ${bundle.min_ios}\n")
+            print_out("  Platform   : ${bundle.platform} (device_build=${bundle.is_device_build})\n")
+            if bundle.binary_path != "" {
+                let bytes = std.sys.Fs.read(bundle.binary_path) ?? []
+                if bytes.len() > 0u64 {
+                    try {
+                        let info = bloodsim.macho.parse_macho(bytes.view_of())?
+                        print_out("\n${bloodsim.macho.format_macho_report(info)}\n")
+                    } catch {
+                        _ => ()
+                    }
+                }
+            }
+            return 0u8
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("inspect .app failed: ${err}")
+                return 1u8
+            }
+        }
+    }
+    let bytes = try {
+        std.sys.Fs.read(target)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("cannot read ${target}: ${err}")
+            return 1u8
+        }
+    }
+    if target.ends_with(".ipa") {
+        try {
+            let (bundle, info) = bloodsim.macho.inspect_ipa(bytes.view_of())?
+            print_out("IPA Bundle: ${bundle.display_name} (${bundle.bundle_id})\n")
+            print_out(bloodsim.macho.format_macho_report(info))
+            print_out("\n")
+            return 0u8
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("inspect .ipa failed: ${err}")
+                return 1u8
+            }
+        }
+    }
+    try {
+        let info = bloodsim.macho.parse_macho(bytes.view_of())?
+        print_out(bloodsim.macho.format_macho_report(info))
+        print_out("\n")
+        0u8
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("inspect Mach-O failed: ${err}")
+            1u8
+        }
+    }
+}
+
+priv fn cmd_bench() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    print_out("=== BloodSim Live Benchmarks (Linux x86-64, Pure Zero-Unsafe Blood) ===\n\n")
+
+    // 1. SwiftUI parse + layout + full iPhone 17 Pro RGBA8 Liquid Glass raster + PNG encode
+    let src = std.sys.Fs.read_text("examples/SwiftPulse.swift") ?? bloodsim.swiftui.stock_counter_demo_swift()
+    let t0 = std.sys.Clock.now()
+    let rt = try { bloodsim.swiftui.parse_swiftui_app(src, "com.bloodsim.swiftpulse")? } catch { _ => return 1u8 }
+    let t1 = std.sys.Clock.now()
+    let tree = bloodsim.swiftui.render_ui_tree(rt, .Dark)
+    let spec = bloodsim.types.device_spec(.IPhone17Pro)
+    let frame = bloodsim.render.render_frame(tree, "bench", spec, .Dark, bloodsim.types.StatusBar {}, 1.0f32)
+    let t2 = std.sys.Clock.now()
+    let png = bloodsim.render.encode_png(frame) ?? []
+    let t3 = std.sys.Clock.now()
+
+    let parse_us = (t1 - t0) / 1000u64
+    let render_ms = (t2 - t1) / 1000000u64
+    let png_ms = (t3 - t2) / 1000000u64
+    let total_ms = (t3 - t0) / 1000000u64
+    print_out("1. Cold-Start SwiftUI -> iPhone 17 Pro (804x1748 RGBA8 Liquid Glass + PNG):\n")
+    print_out("   SwiftUI parse + AST : ${parse_us} us\n")
+    print_out("   Layout + Rasterize  : ${render_ms} ms\n")
+    print_out("   PNG Encode          : ${png_ms} ms (${png.len()} bytes)\n")
+    print_out("   Total Cold-to-PNG   : ${total_ms} ms\n\n")
+
+    // 2. Interactive state mutation + AX snapshot latency (100 iterations)
+    let t4 = std.sys.Clock.now()
+    let iter: u64 = 0u64
+    while iter < 100u64 {
+        let _ = bloodsim.swiftui.dispatch_action(mut rt, "exec:count += 1")
+        let tr = bloodsim.swiftui.render_ui_tree(rt, .Dark)
+        let _ = bloodsim.render.layout_tree(tr, "bench", spec, .Dark)
+        iter += 1u64
+    }
+    let t5 = std.sys.Clock.now()
+    let tap_avg_us = (t5 - t4) / 100000u64
+    print_out("2. Interactive Tap + @State Mutation + AX Layout (100 iters):\n")
+    print_out("   Avg latency         : ${tap_avg_us} us/tap\n\n")
+
+    // 3. ARM64 VM CPU + Darwin SVC + UIKit HLE execution (10 runs)
+    let t6 = std.sys.Clock.now()
+    let total_steps: u64 = 0u64
+    let r_i: u64 = 0u64
+    while r_i < 10u64 {
+        let res = bloodsim.arm64.run_demo_arm64_uikit_app()
+        total_steps += res.steps
+        r_i += 1u64
+    }
+    let t7 = std.sys.Clock.now()
+    let arm_us = (t7 - t6) / 1000u64
+    let mips = if arm_us > 0u64 { total_steps / arm_us } else { 0u64 }
+    print_out("3. Pure-Blood ARM64 CPU VM (10x recursive fib(20) + FP + Darwin SVC + UIKit HLE):\n")
+    print_out("   Total instructions  : ${total_steps}\n")
+    print_out("   Elapsed             : ${arm_us} us (~${mips} MIPS interpreted in zero-unsafe Blood)\n\n")
+
+    // 4. Exhaustive Formal Verification (2,827 states / 34,971 transitions)
+    let t8 = std.sys.Clock.now()
+    let reports = bloodsim.verify.run_all_runtime_proofs()
+    let t9 = std.sys.Clock.now()
+    let verify_ms = (t9 - t8) / 1000000u64
+    print_out("4. Exhaustive Formal State-Space Verification:\n")
+    print_out("   Elapsed             : ${verify_ms} ms\n")
+    print_out(bloodsim.verify.format_verify_report(reports.view_of()))
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let args = collect_args()
+    if args.len() == 0u64 || args[0u64] == "--help" || args[0u64] == "-h" || args[0u64] == "help" {
+        print_usage()
+        return 0u8
+    }
+
+    let cmd = args[0u64].clone()
+
+    if cmd == "doctor" {
+        let st = bloodsim.build.detect_toolchains()
+        print_out(bloodsim.build.format_toolchains(st))
+        return 0u8
+    }
+
+    if cmd == "verify" {
+        let reports = bloodsim.verify.run_all_runtime_proofs()
+        print_out(bloodsim.verify.format_verify_report(reports.view_of()))
+        let i: u64 = 0u64
+        while i < reports.len() {
+            if !reports[i].passed {
+                return 1u8
+            }
+            i += 1u64
+        }
+        return 0u8
+    }
+
+    if cmd == "bench" {
+        return cmd_bench()
+    }
+
+    if cmd == "inspect" {
+        if args.len() < 2u64 {
+            std.sys.Stdio.eprintln("usage: bloodsim inspect <macho|.app|.ipa>")
+            return 2u8
+        }
+        return cmd_inspect(args[1u64])
+    }
+
+    if cmd == "retag" {
+        if args.len() < 3u64 {
+            std.sys.Stdio.eprintln("usage: bloodsim retag <in-macho> <out-macho>")
+            return 2u8
+        }
+        let raw = try {
+            std.sys.Fs.read(args[1u64])?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("read failed: ${err}")
+                return 1u8
+            }
+        }
+        let out = try {
+            bloodsim.macho.retag_ios_to_simulator(raw.view_of())?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("retag failed: ${err}")
+                return 1u8
+            }
+        }
+        try {
+            std.sys.Fs.write(args[2u64], out)?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("write failed: ${err}")
+                return 1u8
+            }
+        }
+        let info = try { bloodsim.macho.parse_macho(out.view_of())? } catch { _ => return 0u8 }
+        print_out("Retagged ${args[1u64]} -> ${args[2u64]} (platform=${bloodsim.macho.platform_name(info.platform)})\n")
+        return 0u8
+    }
+
+    if cmd == "arm64-demo" {
+        let shot_path = ""
+        let i: u64 = 1u64
+        while i < args.len() {
+            if args[i] == "--screenshot" && i + 1u64 < args.len() {
+                shot_path = args[i + 1u64].clone()
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        }
+        let t0 = std.sys.Clock.now()
+        let res = bloodsim.arm64.run_demo_arm64_uikit_app()
+        let exec_us = (std.sys.Clock.now() - t0) / 1000u64
+        print_out("=== BloodSim ARM64 CPU + Darwin SVC + UIKit HLE Demo ===\n")
+        print_out("Exit code    : ${res.exit_code}\n")
+        print_out("Instructions : ${res.steps} (${exec_us} us)\n")
+        print_out("UI nodes     : ${res.ui_tree.nodes.len()}\n")
+        print_out("Darwin stdout:\n${res.stdout}\n")
+        let spec = bloodsim.types.device_spec(.IPhone17Pro)
+        let frame = bloodsim.render.render_frame(res.ui_tree, "arm64-demo", spec, .Dark, bloodsim.types.StatusBar {}, 1.0f32)
+        print_out("Accessibility snapshot:\n${bloodsim.render.format_snapshot_text(frame.snapshot)}\n")
+        if shot_path != "" {
+            let png = bloodsim.render.encode_png(frame) ?? []
+            try {
+                std.sys.Fs.write(shot_path, png)?
+                print_out("Saved screenshot (${png.len()} bytes) -> ${shot_path}\n")
+            } catch {
+                err => std.sys.Stdio.eprintln("screenshot failed: ${err}")
+            }
+        }
+        return 0u8
+    }
+
+    if cmd == "device" {
+        if args.len() < 2u64 || args[1u64] == "list" {
+            let devs = bloodsim.sim.list_devices()
+            if devs.len() == 0u64 {
+                print_out("No devices yet. Create one with: bloodsim device create dev1 --model iphone17pro\n")
+                return 0u8
+            }
+            let i: u64 = 0u64
+            while i < devs.len() {
+                let d = devs[i].clone()
+                print_out("${d.name}  ${bloodsim.types.device_model_name(d.model)}  ${d.os_version}  [${d.state}]  ${d.udid}  front=${d.front_bundle_id}\n")
+                i += 1u64
+            }
+            return 0u8
+        }
+        if args[1u64] == "create" && args.len() >= 3u64 {
+            let name = args[2u64].clone()
+            let model = bloodsim.types.DeviceModel.IPhone17Pro
+            let i: u64 = 3u64
+            while i + 1u64 < args.len() {
+                if args[i] == "--model" {
+                    model = bloodsim.types.parse_device_model(args[i + 1u64])
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+            }
+            try {
+                let dev = bloodsim.sim.create_device(name, model)?
+                print_out("Created ${dev.name} (${bloodsim.types.device_model_name(dev.model)}) UDID=${dev.udid}\n")
+                return 0u8
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("create failed: ${err}")
+                    return 1u8
+                }
+            }
+        }
+        if args[1u64] == "delete" && args.len() >= 3u64 {
+            try {
+                bloodsim.sim.delete_device(args[2u64])?
+                print_out("Deleted ${args[2u64]}\n")
+                return 0u8
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("delete failed: ${err}")
+                    return 1u8
+                }
+            }
+        }
+    }
+
+    if cmd == "boot" && args.len() >= 2u64 {
+        let name = args[1u64].clone()
+        let model = bloodsim.types.DeviceModel.IPhone17Pro
+        let has_model = false
+        let i: u64 = 2u64
+        while i + 1u64 < args.len() {
+            if args[i] == "--model" {
+                model = bloodsim.types.parse_device_model(args[i + 1u64])
+                has_model = true
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        }
+        let t0 = std.sys.Clock.now()
+        try {
+            if has_model {
+                let _ = bloodsim.sim.ensure_device(name, model)?
+            }
+            let dev = bloodsim.sim.boot_device(name)?
+            let ms = (std.sys.Clock.now() - t0) / 1000000u64
+            print_out("Booted ${dev.name} (${bloodsim.types.device_model_name(dev.model)}, ${dev.os_version}) in ${ms} ms\n")
+            return 0u8
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("boot failed: ${err}")
+                return 1u8
+            }
+        }
+    }
+
+    if cmd == "shutdown" && args.len() >= 2u64 {
+        try {
+            let dev = bloodsim.sim.shutdown_device(args[1u64])?
+            print_out("Shut down ${dev.name}\n")
+            return 0u8
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("shutdown failed: ${err}")
+                return 1u8
+            }
+        }
+    }
+
+    if cmd == "erase" && args.len() >= 2u64 {
+        try {
+            let dev = bloodsim.sim.erase_device(args[1u64])?
+            print_out("Erased ${dev.name}\n")
+            return 0u8
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("erase failed: ${err}")
+                return 1u8
+            }
+        }
+    }
+
+    if cmd == "build" && args.len() >= 2u64 {
+        let src = args[1u64].clone()
+        let mode = "fast"
+        let out_dir = "build"
+        let bid = ""
+        let i: u64 = 2u64
+        while i + 1u64 < args.len() {
+            if args[i] == "--mode" {
+                mode = args[i + 1u64].clone()
+                i += 2u64
+            } else if args[i] == "--out" {
+                out_dir = args[i + 1u64].clone()
+                i += 2u64
+            } else if args[i] == "--bundle-id" {
+                bid = args[i + 1u64].clone()
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        }
+        let res = bloodsim.build.build_app(src, out_dir, mode, bid)
+        print_out("Build ${if res.ok { "OK" } else { "FAILED" }} (${res.kind}, mode=${res.mode}, ${res.elapsed_ms} ms)\n")
+        print_out("  Bundle : ${res.app_dir} (${res.bundle_id})\n")
+        print_out("  Output : ${res.binary_path}\n")
+        print_out("  Note   : ${res.message}\n")
+        if res.stderr != "" {
+            print_out("stderr:\n${res.stderr}\n")
+        }
+        return if res.ok { 0u8 } else { 1u8 }
+    }
+
+    if cmd == "run" && args.len() >= 2u64 {
+        let src_path = args[1u64].clone()
+        let dev_name = "default"
+        let model = bloodsim.types.DeviceModel.IPhone17Pro
+        let appearance = bloodsim.types.Appearance.Dark
+        let shot_path = ""
+        let taps: Vec<str> = []
+        let i: u64 = 2u64
+        while i + 1u64 < args.len() {
+            if args[i] == "--device" {
+                dev_name = args[i + 1u64].clone()
+                i += 2u64
+            } else if args[i] == "--model" {
+                model = bloodsim.types.parse_device_model(args[i + 1u64])
+                i += 2u64
+            } else if args[i] == "--appearance" {
+                appearance = if args[i + 1u64] == "light" { .Light } else { .Dark }
+                i += 2u64
+            } else if args[i] == "--screenshot" {
+                shot_path = args[i + 1u64].clone()
+                i += 2u64
+            } else if args[i] == "--tap" {
+                taps.push(args[i + 1u64].clone())
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        }
+        let t0 = std.sys.Clock.now()
+        let src = try {
+            std.sys.Fs.read_text(src_path)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("cannot read ${src_path}")
+                return 1u8
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("invalid utf-8 in ${src_path}")
+                return 1u8
+            }
+        }
+        let rt = try {
+            bloodsim.swiftui.parse_swiftui_app(src, "com.bloodsim.app")?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("SwiftUI parse error: ${err}")
+                return 1u8
+            }
+        }
+        let spec = bloodsim.types.device_spec(model)
+        let ti: u64 = 0u64
+        while ti < taps.len() {
+            let tr = bloodsim.swiftui.render_ui_tree(rt, appearance)
+            let laid = bloodsim.render.layout_tree(tr, dev_name, spec, appearance)
+            match bloodsim.render.find_element(laid.snapshot, taps[ti]) {
+                .Some(el) => {
+                    let _ = bloodsim.swiftui.dispatch_action(mut rt, el.action)
+                    print_out("Tapped '${taps[ti]}' -> ${el.ref_id} (${el.label})\n")
+                }
+                .None => print_out("Tap miss: '${taps[ti]}'\n")
+            }
+            ti += 1u64
+        }
+        let final_tree = bloodsim.swiftui.render_ui_tree(rt, appearance)
+        let frame = bloodsim.render.render_frame(final_tree, dev_name, spec, appearance, bloodsim.types.StatusBar {}, 1.0f32)
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
+        print_out("Ran ${src_path} on ${bloodsim.types.device_model_name(model)} in ${elapsed_ms} ms\n")
+        print_out(bloodsim.render.format_snapshot_text(frame.snapshot))
+        print_out("\n")
+        if shot_path != "" {
+            let png = bloodsim.render.encode_png(frame) ?? []
+            try {
+                std.sys.Fs.write(shot_path, png)?
+                print_out("Saved PNG (${png.len()} bytes) -> ${shot_path}\n")
+            } catch {
+                err => std.sys.Stdio.eprintln("screenshot write failed: ${err}")
+            }
+        }
+        return 0u8
+    }
+
+    if cmd == "screenshot" && args.len() >= 3u64 {
+        let dev_name = args[1u64].clone()
+        let out_png = args[2u64].clone()
+        let app_spec = "com.apple.springboard"
+        let model = bloodsim.types.DeviceModel.IPhone17Pro
+        let appearance = bloodsim.types.Appearance.Dark
+        let i: u64 = 3u64
+        while i + 1u64 < args.len() {
+            if args[i] == "--app" {
+                app_spec = args[i + 1u64].clone()
+                i += 2u64
+            } else if args[i] == "--model" {
+                model = bloodsim.types.parse_device_model(args[i + 1u64])
+                i += 2u64
+            } else if args[i] == "--appearance" {
+                appearance = if args[i + 1u64] == "light" { .Light } else { .Dark }
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        }
+        let hub = bloodsim.hub.HubSession.new(dev_name, "")
+        hub.device.model = model
+        hub.device.appearance = appearance
+        if app_spec.ends_with(".swift") {
+            let src = std.sys.Fs.read_text(app_spec) ?? ""
+            hub.custom_swift_src = src.clone()
+            hub.launch("com.bloodsim.swiftpulse")
+        } else {
+            hub.launch(app_spec)
+        }
+        let png = hub.render_png()
+        try {
+            std.sys.Fs.write(out_png, png)?
+            print_out("Saved ${png.len()} bytes PNG -> ${out_png}\n")
+            return 0u8
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("write failed: ${err}")
+                return 1u8
+            }
+        }
+    }
+
+    if cmd == "serve" {
+        let port: u16 = 7480u16
+        let dev_name = "default"
+        let swift_file = ""
+        let i: u64 = 1u64
+        while i + 1u64 < args.len() {
+            if args[i] == "--port" {
+                port = parse_u16_arg(args[i + 1u64], 7480u16)
+                i += 2u64
+            } else if args[i] == "--device" {
+                dev_name = args[i + 1u64].clone()
+                i += 2u64
+            } else if args[i] == "--swift" {
+                swift_file = args[i + 1u64].clone()
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        }
+        return bloodsim.hub.serve_hub(port, dev_name, swift_file)
+    }
+
+    if cmd == "mcp" {
+        let dev_name = "default"
+        if args.len() >= 3u64 && args[1u64] == "--device" {
+            dev_name = args[2u64].clone()
+        }
+        return bloodsim.mcp.serve_mcp(dev_name)
+    }
+
+    std.sys.Stdio.eprintln("Unknown command: ${cmd}")
+    print_usage()
+    2u8
+}

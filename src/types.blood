@@ -1,0 +1,406 @@
+namespace bloodsim.types
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum DeviceModel {
+    IPhone17Pro
+    IPhone17ProMax
+    IPhone16
+    IPhoneSE
+    IPadPro13
+    AppleWatchUltra3
+    AppleTV4K
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct DeviceSpec {
+    pub model: DeviceModel
+    pub width_pt: u32
+    pub height_pt: u32
+    pub scale: u32
+    pub corner_radius_pt: u32
+    pub has_dynamic_island: bool
+    pub safe_top_pt: u32
+    pub safe_bottom_pt: u32
+    pub is_tablet: bool
+    pub is_watch: bool
+    pub is_tv: bool
+}
+
+pub fn device_spec(model: DeviceModel) -> DeviceSpec {
+    match model {
+        .IPhone17Pro => DeviceSpec {
+            model: .IPhone17Pro
+            width_pt: 402u32
+            height_pt: 874u32
+            scale: 2u32
+            corner_radius_pt: 55u32
+            has_dynamic_island: true
+            safe_top_pt: 59u32
+            safe_bottom_pt: 34u32
+            is_tablet: false
+            is_watch: false
+            is_tv: false
+        }
+        .IPhone17ProMax => DeviceSpec {
+            model: .IPhone17ProMax
+            width_pt: 440u32
+            height_pt: 956u32
+            scale: 2u32
+            corner_radius_pt: 55u32
+            has_dynamic_island: true
+            safe_top_pt: 59u32
+            safe_bottom_pt: 34u32
+            is_tablet: false
+            is_watch: false
+            is_tv: false
+        }
+        .IPhone16 => DeviceSpec {
+            model: .IPhone16
+            width_pt: 393u32
+            height_pt: 852u32
+            scale: 2u32
+            corner_radius_pt: 55u32
+            has_dynamic_island: true
+            safe_top_pt: 59u32
+            safe_bottom_pt: 34u32
+            is_tablet: false
+            is_watch: false
+            is_tv: false
+        }
+        .IPhoneSE => DeviceSpec {
+            model: .IPhoneSE
+            width_pt: 375u32
+            height_pt: 667u32
+            scale: 2u32
+            corner_radius_pt: 0u32
+            has_dynamic_island: false
+            safe_top_pt: 20u32
+            safe_bottom_pt: 0u32
+            is_tablet: false
+            is_watch: false
+            is_tv: false
+        }
+        .IPadPro13 => DeviceSpec {
+            model: .IPadPro13
+            width_pt: 1032u32
+            height_pt: 1376u32
+            scale: 1u32
+            corner_radius_pt: 18u32
+            has_dynamic_island: false
+            safe_top_pt: 24u32
+            safe_bottom_pt: 20u32
+            is_tablet: true
+            is_watch: false
+            is_tv: false
+        }
+        .AppleWatchUltra3 => DeviceSpec {
+            model: .AppleWatchUltra3
+            width_pt: 211u32
+            height_pt: 257u32
+            scale: 2u32
+            corner_radius_pt: 44u32
+            has_dynamic_island: false
+            safe_top_pt: 28u32
+            safe_bottom_pt: 18u32
+            is_tablet: false
+            is_watch: true
+            is_tv: false
+        }
+        .AppleTV4K => DeviceSpec {
+            model: .AppleTV4K
+            width_pt: 960u32
+            height_pt: 540u32
+            scale: 1u32
+            corner_radius_pt: 0u32
+            has_dynamic_island: false
+            safe_top_pt: 30u32
+            safe_bottom_pt: 30u32
+            is_tablet: false
+            is_watch: false
+            is_tv: true
+        }
+    }
+}
+
+pub fn device_model_name(model: DeviceModel) -> str {
+    match model {
+        .IPhone17Pro => "iPhone 17 Pro"
+        .IPhone17ProMax => "iPhone 17 Pro Max"
+        .IPhone16 => "iPhone 16"
+        .IPhoneSE => "iPhone SE (3rd generation)"
+        .IPadPro13 => "iPad Pro 13-inch"
+        .AppleWatchUltra3 => "Apple Watch Ultra 3"
+        .AppleTV4K => "Apple TV 4K"
+    }
+}
+
+pub fn parse_device_model(name: str) -> DeviceModel {
+    if name == "iphone17pro" || name == "iPhone 17 Pro" || name == "iphone-17-pro" {
+        return .IPhone17Pro
+    }
+    if name == "iphone17promax" || name == "iPhone 17 Pro Max" || name == "iphone-17-pro-max" {
+        return .IPhone17ProMax
+    }
+    if name == "iphone16" || name == "iPhone 16" || name == "iphone-16" {
+        return .IPhone16
+    }
+    if name == "iphonese" || name == "iPhone SE" || name == "iphone-se" {
+        return .IPhoneSE
+    }
+    if name == "ipad" || name == "ipadpro" || name == "iPad Pro 13-inch" || name == "ipad-pro-13" {
+        return .IPadPro13
+    }
+    if name == "watch" || name == "watchultra" || name == "Apple Watch Ultra 3" {
+        return .AppleWatchUltra3
+    }
+    if name == "tv" || name == "appletv" || name == "Apple TV 4K" {
+        return .AppleTV4K
+    }
+    .IPhone17Pro
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum DeviceState {
+    Shutdown
+    Booting
+    Booted
+    Suspended
+    Crashed
+    Erased
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Appearance {
+    Light
+    Dark
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Orientation {
+    Portrait
+    LandscapeLeft
+    LandscapeRight
+    PortraitUpsideDown
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SimColor {
+    pub r: u8 = 0u8
+    pub g: u8 = 0u8
+    pub b: u8 = 0u8
+    pub a: u8 = 255u8
+}
+
+pub fn SimColor.rgba(r: u8, g: u8, b: u8, a: u8) -> SimColor {
+    SimColor { r: r, g: g, b: b, a: a }
+}
+
+pub fn SimColor.rgb(r: u8, g: u8, b: u8) -> SimColor {
+    SimColor { r: r, g: g, b: b, a: 255u8 }
+}
+
+pub fn SimColor.clear() -> SimColor {
+    SimColor { r: 0u8, g: 0u8, b: 0u8, a: 0u8 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SimRect {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+    pub w: i32 = 0i32
+    pub h: i32 = 0i32
+}
+
+pub fn SimRect.contains(rect: SimRect, px: i32, py: i32) -> bool {
+    px >= rect.x && py >= rect.y && px < rect.x + rect.w && py < rect.y + rect.h
+}
+
+pub fn SimRect.center_x(rect: SimRect) -> i32 {
+    rect.x + rect.w / 2i32
+}
+
+pub fn SimRect.center_y(rect: SimRect) -> i32 {
+    rect.y + rect.h / 2i32
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StatusBar {
+    pub time_text: str = "9:41"
+    pub battery_pct: u8 = 100u8
+    pub wifi_bars: u8 = 3u8
+    pub signal_bars: u8 = 4u8
+    pub carrier: str = "5G"
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum UiKind {
+    Root
+    VStack
+    HStack
+    ZStack
+    ScrollView
+    List
+    NavigationStack
+    Text
+    Button
+    TextField
+    Toggle
+    Slider
+    ProgressView
+    Image
+    Spacer
+    Divider
+    Card
+    RoundedRect
+    Circle
+    Badge
+    Canvas
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum TextWeight {
+    Regular
+    Medium
+    Semibold
+    Bold
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Align {
+    Leading
+    Center
+    Trailing
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UiNode {
+    pub id: u32 = 0u32
+    pub kind: UiKind = .VStack
+    pub label: str = ""
+    pub value: str = ""
+    pub identifier: str = ""
+    pub action: str = ""
+    pub symbol: str = ""
+    pub font_size: u32 = 16u32
+    pub weight: TextWeight = .Regular
+    pub align: Align = .Leading
+    pub fg: SimColor = SimColor { r: 255u8, g: 255u8, b: 255u8, a: 255u8 }
+    pub bg: SimColor = SimColor { r: 0u8, g: 0u8, b: 0u8, a: 0u8 }
+    pub bg2: SimColor = SimColor { r: 0u8, g: 0u8, b: 0u8, a: 0u8 }
+    pub has_bg: bool = false
+    pub has_gradient: bool = false
+    pub has_glass: bool = false
+    pub border_color: SimColor = SimColor { r: 0u8, g: 0u8, b: 0u8, a: 0u8 }
+    pub border_width: u32 = 0u32
+    pub corner_radius: u32 = 0u32
+    pub pad_x: u32 = 0u32
+    pub pad_y: u32 = 0u32
+    pub spacing: u32 = 8u32
+    pub fixed_w: u32 = 0u32
+    pub fixed_h: u32 = 0u32
+    pub flex: bool = false
+    pub toggled: bool = false
+    pub progress: u32 = 50u32
+    pub interactive: bool = false
+    pub enabled: bool = true
+    pub children: Vec<u32> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UiTree {
+    pub app_title: str = "BloodSim"
+    pub bundle_id: str = "com.bloodsim.app"
+    pub root: u32 = 0u32
+    pub nodes: Vec<UiNode> = []
+}
+
+pub fn UiTree.new(app_title: str, bundle_id: str) -> UiTree {
+    UiTree { app_title: app_title.clone(), bundle_id: bundle_id.clone(), root: 0u32, nodes: [] }
+}
+
+pub fn UiTree.add(mut tree: UiTree, move node: UiNode) -> u32 {
+    let idx = tree.nodes.len().to_u32()
+    let n = move node
+    n.id = idx
+    tree.nodes.push(move n)
+    idx
+}
+
+pub fn UiTree.attach(mut tree: UiTree, parent_id: u32, child_id: u32) {
+    let pi = parent_id.to_u64()
+    if pi < tree.nodes.len() {
+        tree.nodes[pi].children.push(child_id)
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AxNode {
+    pub ref_id: str = ""
+    pub node_id: u32 = 0u32
+    pub role: str = ""
+    pub label: str = ""
+    pub value: str = ""
+    pub identifier: str = ""
+    pub action: str = ""
+    pub frame: SimRect = SimRect {}
+    pub interactive: bool = false
+    pub enabled: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FrameSnapshot {
+    pub device_name: str = ""
+    pub model: DeviceModel = .IPhone17Pro
+    pub appearance: Appearance = .Dark
+    pub bundle_id: str = ""
+    pub width_pt: u32 = 402u32
+    pub height_pt: u32 = 874u32
+    pub scale: u32 = 2u32
+    pub elements: Vec<AxNode> = []
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum TouchPhase {
+    Began
+    Moved
+    Ended
+    Cancelled
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TouchEvent {
+    pub phase: TouchPhase
+    pub x_pt: i32
+    pub y_pt: i32
+    pub finger: u8 = 0u8
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AppBundleInfo {
+    pub bundle_id: str = ""
+    pub display_name: str = ""
+    pub executable: str = ""
+    pub version: str = "1.0"
+    pub build_number: str = "1"
+    pub min_ios: str = "17.0"
+    pub platform: str = "iPhoneSimulator"
+    pub bundle_path: str = ""
+    pub binary_path: str = ""
+    pub is_device_build: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SimDeviceRecord {
+    pub name: str = "default"
+    pub udid: str = ""
+    pub model: DeviceModel = .IPhone17Pro
+    pub os_version: str = "iOS 27.2"
+    pub state: DeviceState = .Shutdown
+    pub appearance: Appearance = .Dark
+    pub orientation: Orientation = .Portrait
+    pub status_bar: StatusBar = StatusBar {}
+    pub front_bundle_id: str = "com.apple.springboard"
+    pub installed_apps: Vec<AppBundleInfo> = []
+    pub location_lat_e6: i64 = 37774900i64
+    pub location_lon_e6: i64 = -122419400i64
+}

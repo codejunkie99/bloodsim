@@ -1,0 +1,1183 @@
+namespace bloodsim.swiftui
+
+@derive(Eq, Show, std.Json)
+pub enum StateVal {
+    Int(i64)
+    Float(f64)
+    Bool(bool)
+    Str(str)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StateVar {
+    pub name: str = ""
+    pub val: StateVal = .Int(0i64)
+}
+
+@derive(Eq, Show, std.Json)
+pub enum SwiftModifier {
+    Padding { px: u32, py: u32 }
+    Font { size: u32, weight: bloodsim.types.TextWeight }
+    Bold
+    FontWeight(bloodsim.types.TextWeight)
+    ForegroundStyle(str)
+    Background(str)
+    Tint(str)
+    CornerRadius(u32)
+    Frame { w: u32, h: u32, flex: bool }
+    NavigationTitle(str)
+    AccessibilityId(str)
+    AccessibilityLabel(str)
+    GlassEffect
+    ButtonStyle(str)
+    TextAlign(bloodsim.types.Align)
+    Border { color: str, width: u32 }
+    Disabled(str)
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SwiftNodeKind {
+    NavigationStack
+    VStack
+    HStack
+    ZStack
+    List
+    ScrollView
+    Section
+    Group
+    ForEach
+    IfBranch
+    Text
+    Button
+    TextField
+    Toggle
+    Slider
+    ProgressView
+    Image
+    Spacer
+    Divider
+    RoundedRectangle
+    Circle
+    ColorFill
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SwiftNode {
+    pub kind: SwiftNodeKind = .VStack
+    pub text: str = ""
+    pub binding: str = ""
+    pub action_code: str = ""
+    pub expr: str = ""
+    pub expr2: str = ""
+    pub iter_var: str = ""
+    pub align: bloodsim.types.Align = .Center
+    pub spacing: u32 = 8u32
+    pub corner_radius: u32 = 0u32
+    pub inclusive: bool = false
+    pub modifiers: Vec<SwiftModifier> = []
+    pub children: Vec<SwiftNode> = []
+    pub else_children: Vec<SwiftNode> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SwiftAppRuntime {
+    pub app_title: str = "SwiftUI App"
+    pub bundle_id: str = "com.bloodsim.app"
+    pub source: str = ""
+    pub states: Vec<StateVar> = []
+    pub nav_title: str = ""
+    pub active_route: str = ""
+    pub action_log: Vec<str> = []
+    pub body: Vec<SwiftNode> = []
+}
+
+// ---------------------------------------------------------------------------
+// Byte & string helpers (pure safe UTF-8 via std.bytes.Bytes)
+// ---------------------------------------------------------------------------
+
+pub fn slice_str(s: str, from: u64, to: u64) -> str {
+    let n = s.len()
+    let a = if from > n { n } else { from }
+    let b = if to > n { n } else { to }
+    if a >= b {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    let i = a
+    while i < b {
+        out.push_byte(s.byte(i))
+        i = i + 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_space_b(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_digit_b(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ident_start_b(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn is_ident_cont_b(b: u8) -> bool {
+    is_ident_start_b(b) || is_digit_b(b)
+}
+
+priv fn fmt_i64(n: i64) -> str {
+    let out = ""
+    std.text.push_i64(mut out, n)
+    out
+}
+
+priv fn fmt_f64_clean(x: f64) -> str {
+    let out = ""
+    std.text.push_f64_trimmed(mut out, x, 4u8)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// StateVal conversions and state store helpers
+// ---------------------------------------------------------------------------
+
+pub fn StateVal.as_str(v: StateVal) -> str {
+    match v {
+        .Int(n) => fmt_i64(n)
+        .Float(f) => fmt_f64_clean(f)
+        .Bool(b) => if b { "true" } else { "false" }
+        .Str(s) => s.clone()
+    }
+}
+
+pub fn StateVal.as_i64(v: StateVal) -> i64 {
+    match v {
+        .Int(n) => n
+        .Float(f) => f.to_i64()
+        .Bool(b) => if b { 1i64 } else { 0i64 }
+        .Str(s) => {
+            let t = s.trim()
+            try {
+                std.num.parse_i64(t)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    let fv = std.num.parse_f64(t) ?? 0.0f64
+                    fv.to_i64()
+                }
+            }
+        }
+    }
+}
+
+pub fn StateVal.as_f64(v: StateVal) -> f64 {
+    match v {
+        .Int(n) => n.to_f64()
+        .Float(f) => f
+        .Bool(b) => if b { 1.0f64 } else { 0.0f64 }
+        .Str(s) => std.num.parse_f64(s.trim()) ?? 0.0f64
+    }
+}
+
+pub fn StateVal.as_bool(v: StateVal) -> bool {
+    match v {
+        .Bool(b) => b
+        .Int(n) => n != 0i64
+        .Float(f) => f != 0.0f64
+        .Str(s) => !s.is_empty() && s != "false" && s != "0"
+    }
+}
+
+pub fn get_state(states: [StateVar], name: str) -> Option<StateVal> {
+    let i = 0u64
+    while i < states.len() {
+        if states[i].name == name {
+            return .Some(states[i].val.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn set_state(mut states: Vec<StateVar>, name: str, move val: StateVal) {
+    let i = 0u64
+    while i < states.len() {
+        if states[i].name == name {
+            states[i].val = move val
+            return
+        }
+        i = i + 1u64
+    }
+    states.push(StateVar { name: name.clone(), val: move val })
+}
+
+// ---------------------------------------------------------------------------
+// Swift string interpolation: "Count: \(count + 1), \(isOn ? "ON" : "OFF")"
+// ---------------------------------------------------------------------------
+
+priv fn find_interp_close(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start
+    let depth = 1u32
+    while i < n && depth > 0u32 {
+        let b = s.byte(i)
+        if b == 34u8 {
+            // Skip nested string literal inside \(...)
+            i = i + 1u64
+            while i < n {
+                let sb = s.byte(i)
+                if sb == 92u8 && i + 1u64 < n {
+                    if s.byte(i + 1u64) == 40u8 {
+                        i = find_interp_close(s, i + 2u64)
+                    } else {
+                        i = i + 2u64
+                    }
+                } else if sb == 34u8 {
+                    i = i + 1u64
+                    break
+                } else {
+                    i = i + 1u64
+                }
+            }
+        } else if b == 40u8 {
+            depth = depth + 1u32
+            i = i + 1u64
+        } else if b == 41u8 {
+            depth = depth - 1u32
+            i = i + 1u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    i
+}
+
+pub fn eval_string_interp(template: str, states: [StateVar]) -> str {
+    let n = template.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let b = template.byte(i)
+        if b == 92u8 && i + 1u64 < n {
+            let nxt = template.byte(i + 1u64)
+            if nxt == 40u8 {
+                let close_after = find_interp_close(template, i + 2u64)
+                let expr_end = if close_after > i + 2u64 && template.byte(close_after - 1u64) == 41u8 {
+                    close_after - 1u64
+                } else {
+                    close_after
+                }
+                let expr_src = slice_str(template, i + 2u64, expr_end)
+                let val = eval_expr(expr_src, states)
+                out.push_str(val.as_str())
+                i = close_after
+            } else if nxt == 110u8 {
+                out.push_byte(10u8)
+                i = i + 2u64
+            } else if nxt == 116u8 {
+                out.push_byte(9u8)
+                i = i + 2u64
+            } else if nxt == 114u8 {
+                out.push_byte(13u8)
+                i = i + 2u64
+            } else if nxt == 34u8 {
+                out.push_byte(34u8)
+                i = i + 2u64
+            } else if nxt == 92u8 {
+                out.push_byte(92u8)
+                i = i + 2u64
+            } else {
+                out.push_byte(nxt)
+                i = i + 2u64
+            }
+        } else {
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Recursive-descent Swift expression evaluator
+// ---------------------------------------------------------------------------
+
+priv struct ExprCursor {
+    src: str
+    pos: u64
+}
+
+priv fn ExprCursor.skip_ws(mut c: ExprCursor) {
+    while c.pos < c.src.len() && is_space_b(c.src.byte(c.pos)) {
+        c.pos = c.pos + 1u64
+    }
+}
+
+priv fn ExprCursor.peek(c: ExprCursor) -> u8 {
+    if c.pos < c.src.len() { c.src.byte(c.pos) } else { 0u8 }
+}
+
+priv fn ExprCursor.peek2(c: ExprCursor, offset: u64) -> u8 {
+    let idx = c.pos + offset
+    if idx < c.src.len() { c.src.byte(idx) } else { 0u8 }
+}
+
+priv fn ExprCursor.match_two(mut c: ExprCursor, a: u8, b: u8) -> bool {
+    c.skip_ws()
+    if c.pos + 1u64 < c.src.len() && c.src.byte(c.pos) == a && c.src.byte(c.pos + 1u64) == b {
+        c.pos = c.pos + 2u64
+        return true
+    }
+    false
+}
+
+priv fn ExprCursor.match_one(mut c: ExprCursor, a: u8) -> bool {
+    c.skip_ws()
+    if c.pos < c.src.len() && c.src.byte(c.pos) == a {
+        c.pos = c.pos + 1u64
+        return true
+    }
+    false
+}
+
+pub fn eval_expr(expr: str, states: [StateVar]) -> StateVal {
+    let cur = ExprCursor { src: expr.trim(), pos: 0u64 }
+    if cur.src.is_empty() {
+        return .Int(0i64)
+    }
+    eval_ternary(mut cur, states)
+}
+
+priv fn eval_ternary(mut c: ExprCursor, states: [StateVar]) -> StateVal {
+    let cond = eval_or(mut c, states)
+    c.skip_ws()
+    if c.peek() == 63u8 {
+        // '?'
+        c.pos = c.pos + 1u64
+        let then_val = eval_ternary(mut c, states)
+        c.skip_ws()
+        if c.peek() == 58u8 {
+            // ':'
+            c.pos = c.pos + 1u64
+            let else_val = eval_ternary(mut c, states)
+            if cond.as_bool() {
+                return then_val
+            }
+            return else_val
+        }
+        return then_val
+    }
+    cond
+}
+
+priv fn eval_or(mut c: ExprCursor, states: [StateVar]) -> StateVal {
+    let lhs = eval_and(mut c, states)
+    while c.match_two(124u8, 124u8) {
+        let rhs = eval_and(mut c, states)
+        lhs = .Bool(lhs.as_bool() || rhs.as_bool())
+    }
+    lhs
+}
+
+priv fn eval_and(mut c: ExprCursor, states: [StateVar]) -> StateVal {
+    let lhs = eval_eq(mut c, states)
+    while c.match_two(38u8, 38u8) {
+        let rhs = eval_eq(mut c, states)
+        lhs = .Bool(lhs.as_bool() && rhs.as_bool())
+    }
+    lhs
+}
+
+priv fn state_vals_equal(a: StateVal, b: StateVal) -> bool {
+    match (a, b) {
+        (.Int(x), .Int(y)) => x == y
+        (.Float(x), .Float(y)) => x == y
+        (.Int(x), .Float(y)) => x.to_f64() == y
+        (.Float(x), .Int(y)) => x == y.to_f64()
+        (.Bool(x), .Bool(y)) => x == y
+        (.Str(x), .Str(y)) => x == y
+        _ => a.as_str() == b.as_str()
+    }
+}
+
+priv fn eval_eq(mut c: ExprCursor, states: [StateVar]) -> StateVal {
+    let lhs = eval_rel(mut c, states)
+    while true {
+        if c.match_two(61u8, 61u8) {
+            let rhs = eval_rel(mut c, states)
+            lhs = .Bool(state_vals_equal(lhs, rhs))
+        } else if c.match_two(33u8, 61u8) {
+            let rhs = eval_rel(mut c, states)
+            lhs = .Bool(!state_vals_equal(lhs, rhs))
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn eval_rel(mut c: ExprCursor, states: [StateVar]) -> StateVal {
+    let lhs = eval_add(mut c, states)
+    while true {
+        c.skip_ws()
+        if c.match_two(60u8, 61u8) {
+            let rhs = eval_add(mut c, states)
+            lhs = .Bool(lhs.as_f64() <= rhs.as_f64())
+        } else if c.match_two(62u8, 61u8) {
+            let rhs = eval_add(mut c, states)
+            lhs = .Bool(lhs.as_f64() >= rhs.as_f64())
+        } else if c.peek() == 60u8 && c.peek2(1u64) != 60u8 {
+            c.pos = c.pos + 1u64
+            let rhs = eval_add(mut c, states)
+            lhs = .Bool(lhs.as_f64() < rhs.as_f64())
+        } else if c.peek() == 62u8 && c.peek2(1u64) != 62u8 {
+            c.pos = c.pos + 1u64
+            let rhs = eval_add(mut c, states)
+            lhs = .Bool(lhs.as_f64() > rhs.as_f64())
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn add_vals(lhs: StateVal, rhs: StateVal) -> StateVal {
+    match (lhs, rhs) {
+        (.Str(a), b) => {
+            let out = a.clone()
+            out.push(b.as_str())
+            .Str(out)
+        }
+        (a, .Str(b)) => {
+            let out = a.as_str()
+            out.push(b)
+            .Str(out)
+        }
+        (.Float(_), _) => .Float(lhs.as_f64() + rhs.as_f64())
+        (_, .Float(_)) => .Float(lhs.as_f64() + rhs.as_f64())
+        _ => .Int(lhs.as_i64() + rhs.as_i64())
+    }
+}
+
+priv fn sub_vals(lhs: StateVal, rhs: StateVal) -> StateVal {
+    if lhs is .Float(_) || rhs is .Float(_) {
+        return .Float(lhs.as_f64() - rhs.as_f64())
+    }
+    .Int(lhs.as_i64() - rhs.as_i64())
+}
+
+priv fn mul_vals(lhs: StateVal, rhs: StateVal) -> StateVal {
+    if lhs is .Float(_) || rhs is .Float(_) {
+        return .Float(lhs.as_f64() * rhs.as_f64())
+    }
+    .Int(lhs.as_i64() * rhs.as_i64())
+}
+
+priv fn div_vals(lhs: StateVal, rhs: StateVal) -> StateVal {
+    if lhs is .Float(_) || rhs is .Float(_) {
+        let d = rhs.as_f64()
+        if d == 0.0f64 {
+            return .Float(0.0f64)
+        }
+        return .Float(lhs.as_f64() / d)
+    }
+    let d = rhs.as_i64()
+    if d == 0i64 {
+        return .Int(0i64)
+    }
+    .Int(lhs.as_i64() / d)
+}
+
+priv fn mod_vals(lhs: StateVal, rhs: StateVal) -> StateVal {
+    let d = rhs.as_i64()
+    if d == 0i64 {
+        return .Int(0i64)
+    }
+    .Int(lhs.as_i64() % d)
+}
+
+priv fn eval_add(mut c: ExprCursor, states: [StateVar]) -> StateVal {
+    let lhs = eval_mul(mut c, states)
+    while true {
+        c.skip_ws()
+        let b = c.peek()
+        if b == 43u8 {
+            c.pos = c.pos + 1u64
+            let rhs = eval_mul(mut c, states)
+            lhs = add_vals(lhs, rhs)
+        } else if b == 45u8 {
+            c.pos = c.pos + 1u64
+            let rhs = eval_mul(mut c, states)
+            lhs = sub_vals(lhs, rhs)
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn eval_mul(mut c: ExprCursor, states: [StateVar]) -> StateVal {
+    let lhs = eval_unary(mut c, states)
+    while true {
+        c.skip_ws()
+        let b = c.peek()
+        if b == 42u8 {
+            c.pos = c.pos + 1u64
+            let rhs = eval_unary(mut c, states)
+            lhs = mul_vals(lhs, rhs)
+        } else if b == 47u8 {
+            c.pos = c.pos + 1u64
+            let rhs = eval_unary(mut c, states)
+            lhs = div_vals(lhs, rhs)
+        } else if b == 37u8 {
+            c.pos = c.pos + 1u64
+            let rhs = eval_unary(mut c, states)
+            lhs = mod_vals(lhs, rhs)
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn eval_unary(mut c: ExprCursor, states: [StateVar]) -> StateVal {
+    c.skip_ws()
+    let b = c.peek()
+    if b == 33u8 {
+        // '!'
+        c.pos = c.pos + 1u64
+        let v = eval_unary(mut c, states)
+        return .Bool(!v.as_bool())
+    }
+    if b == 45u8 {
+        // '-'
+        c.pos = c.pos + 1u64
+        let v = eval_unary(mut c, states)
+        if v is .Float(f) {
+            return .Float(-f)
+        }
+        return .Int(-v.as_i64())
+    }
+    if b == 43u8 {
+        c.pos = c.pos + 1u64
+        return eval_unary(mut c, states)
+    }
+    eval_primary(mut c, states)
+}
+
+priv fn eval_primary(mut c: ExprCursor, states: [StateVar]) -> StateVal {
+    c.skip_ws()
+    if c.pos >= c.src.len() {
+        return .Int(0i64)
+    }
+    let b = c.peek()
+
+    // Parenthesized expression
+    if b == 40u8 {
+        c.pos = c.pos + 1u64
+        let v = eval_ternary(mut c, states)
+        let _ = c.match_one(41u8)
+        return eval_postfix(mut c, move v, states)
+    }
+
+    // String literal with Swift \(...) interpolation support
+    if b == 34u8 {
+        c.pos = c.pos + 1u64
+        let start = c.pos
+        while c.pos < c.src.len() {
+            let sb = c.src.byte(c.pos)
+            if sb == 92u8 && c.pos + 1u64 < c.src.len() {
+                if c.src.byte(c.pos + 1u64) == 40u8 {
+                    c.pos = find_interp_close(c.src, c.pos + 2u64)
+                } else {
+                    c.pos = c.pos + 2u64
+                }
+            } else if sb == 34u8 {
+                let raw = slice_str(c.src, start, c.pos)
+                c.pos = c.pos + 1u64
+                let evaluated = eval_string_interp(raw, states)
+                return eval_postfix(mut c, .Str(evaluated), states)
+            } else {
+                c.pos = c.pos + 1u64
+            }
+        }
+        let raw = slice_str(c.src, start, c.pos)
+        return .Str(eval_string_interp(raw, states))
+    }
+
+    // Number literal (int or float)
+    if is_digit_b(b) {
+        let start = c.pos
+        let has_dot = false
+        while c.pos < c.src.len() {
+            let nb = c.src.byte(c.pos)
+            if is_digit_b(nb) {
+                c.pos = c.pos + 1u64
+            } else if nb == 46u8 && !has_dot && c.pos + 1u64 < c.src.len() && is_digit_b(c.src.byte(c.pos + 1u64)) {
+                has_dot = true
+                c.pos = c.pos + 1u64
+            } else {
+                break
+            }
+        }
+        let num_s = slice_str(c.src, start, c.pos)
+        if has_dot {
+            let fv = std.num.parse_f64(num_s) ?? 0.0f64
+            return .Float(fv)
+        }
+        let iv = std.num.parse_i64(num_s) ?? 0i64
+        return .Int(iv)
+    }
+
+    // Leading-dot symbol (e.g. .green, .blue, .secondary)
+    if b == 46u8 {
+        let start = c.pos
+        c.pos = c.pos + 1u64
+        while c.pos < c.src.len() && is_ident_cont_b(c.src.byte(c.pos)) {
+            c.pos = c.pos + 1u64
+        }
+        // Optional .opacity(0.5) suffix on dot color
+        let tag = slice_str(c.src, start, c.pos)
+        return .Str(tag)
+    }
+
+    // Identifier, keywords, or built-in function calls
+    if is_ident_start_b(b) {
+        let start = c.pos
+        while c.pos < c.src.len() && is_ident_cont_b(c.src.byte(c.pos)) {
+            c.pos = c.pos + 1u64
+        }
+        let ident = slice_str(c.src, start, c.pos)
+        if ident == "true" {
+            return .Bool(true)
+        }
+        if ident == "false" {
+            return .Bool(false)
+        }
+        if ident == "Color" {
+            c.skip_ws()
+            if c.peek() == 46u8 {
+                c.pos = c.pos + 1u64
+                let cs = c.pos
+                while c.pos < c.src.len() && is_ident_cont_b(c.src.byte(c.pos)) {
+                    c.pos = c.pos + 1u64
+                }
+                let cname = slice_str(c.src, cs, c.pos)
+                return .Str("Color.$cname")
+            }
+        }
+        // Built-in function call: Int(x), Double(x), String(x), abs(x), min(a,b), max(a,b)
+        c.skip_ws()
+        if c.peek() == 40u8 {
+            c.pos = c.pos + 1u64
+            let args: Vec<StateVal> = []
+            c.skip_ws()
+            if c.peek() != 41u8 {
+                while true {
+                    args.push(eval_ternary(mut c, states))
+                    c.skip_ws()
+                    if c.peek() == 44u8 {
+                        c.pos = c.pos + 1u64
+                    } else {
+                        break
+                    }
+                }
+            }
+            let _ = c.match_one(41u8)
+            let res = eval_builtin_call(ident, args)
+            return eval_postfix(mut c, move res, states)
+        }
+
+        // State lookup
+        let found = get_state(states, ident)
+        let base_val: StateVal = match found {
+            .Some(v) => v
+            .None => StateVal.Int(0i64)
+        }
+        return eval_postfix(mut c, move base_val, states)
+    }
+
+    c.pos = c.pos + 1u64
+    .Int(0i64)
+}
+
+priv fn eval_builtin_call(name: str, args: [StateVal]) -> StateVal {
+    if args.len() == 0u64 {
+        return .Int(0i64)
+    }
+    if name == "Int" {
+        return .Int(args[0].as_i64())
+    }
+    if name == "Double" || name == "Float" || name == "CGFloat" {
+        return .Float(args[0].as_f64())
+    }
+    if name == "String" {
+        return .Str(args[0].as_str())
+    }
+    if name == "abs" {
+        if args[0] is .Float(f) {
+            return .Float(if f < 0.0f64 { -f } else { f })
+        }
+        let n = args[0].as_i64()
+        return .Int(if n < 0i64 { -n } else { n })
+    }
+    if name == "min" && args.len() >= 2u64 {
+        if args[0] is .Float(_) || args[1] is .Float(_) {
+            let a = args[0].as_f64()
+            let b = args[1].as_f64()
+            return .Float(if a < b { a } else { b })
+        }
+        let a = args[0].as_i64()
+        let b = args[1].as_i64()
+        return .Int(if a < b { a } else { b })
+    }
+    if name == "max" && args.len() >= 2u64 {
+        if args[0] is .Float(_) || args[1] is .Float(_) {
+            let a = args[0].as_f64()
+            let b = args[1].as_f64()
+            return .Float(if a > b { a } else { b })
+        }
+        let a = args[0].as_i64()
+        let b = args[1].as_i64()
+        return .Int(if a > b { a } else { b })
+    }
+    args[0].clone()
+}
+
+priv fn eval_postfix(mut c: ExprCursor, move val: StateVal, states: [StateVar]) -> StateVal {
+    let cur = move val
+    while true {
+        c.skip_ws()
+        if c.peek() != 46u8 {
+            break
+        }
+        // Only consume dot if followed by identifier
+        if !is_ident_start_b(c.peek2(1u64)) {
+            break
+        }
+        c.pos = c.pos + 1u64
+        let start = c.pos
+        while c.pos < c.src.len() && is_ident_cont_b(c.src.byte(c.pos)) {
+            c.pos = c.pos + 1u64
+        }
+        let prop = slice_str(c.src, start, c.pos)
+        // Consume optional ()
+        c.skip_ws()
+        let has_parens = false
+        if c.peek() == 40u8 {
+            has_parens = true
+            c.pos = c.pos + 1u64
+            let _ = c.match_one(41u8)
+        }
+        let _ = has_parens
+        let _ = states.len()
+        if prop == "count" {
+            let s = cur.as_str()
+            cur = .Int(s.len().to_i64())
+        } else if prop == "isEmpty" {
+            let s = cur.as_str()
+            cur = .Bool(s.is_empty())
+        } else if prop == "uppercased" {
+            cur = .Str(std.text.upper(cur.as_str()))
+        } else if prop == "lowercased" {
+            cur = .Str(std.text.lower(cur.as_str()))
+        } else if prop == "description" {
+            cur = .Str(cur.as_str())
+        }
+    }
+    cur
+}
+
+// ---------------------------------------------------------------------------
+// Action Statement Engine
+// Supports: x += expr, x -= expr, x *= expr, x /= expr, x = expr,
+//           flag.toggle(), x.append(expr), if cond { ... } else { ... },
+//           multiple ; or newline-separated statements, local let/var.
+// ---------------------------------------------------------------------------
+
+pub fn exec_action(mut rt: SwiftAppRuntime, action_code: str) {
+    let trimmed = action_code.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    rt.action_log.push(trimmed.clone())
+    let locals: Vec<StateVar> = []
+    exec_block(mut rt.states, mut locals, trimmed, mut rt.action_log)
+}
+
+priv fn merge_env(states: [StateVar], locals: [StateVar]) -> Vec<StateVar> {
+    let env: Vec<StateVar> = []
+    let i = 0u64
+    while i < locals.len() {
+        env.push(locals[i].clone())
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < states.len() {
+        env.push(states[j].clone())
+        j = j + 1u64
+    }
+    env
+}
+
+priv fn has_var(vars: [StateVar], name: str) -> bool {
+    let i = 0u64
+    while i < vars.len() {
+        if vars[i].name == name {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn skip_stmt_ws_and_seps(s: str, mut pos: u64) {
+    let n = s.len()
+    while pos < n {
+        let b = s.byte(pos)
+        if is_space_b(b) || b == 59u8 {
+            pos = pos + 1u64
+        } else if b == 47u8 && pos + 1u64 < n && s.byte(pos + 1u64) == 47u8 {
+            // // line comment
+            pos = pos + 2u64
+            while pos < n && s.byte(pos) != 10u8 {
+                pos = pos + 1u64
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn skip_string_in_code(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start + 1u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 92u8 && i + 1u64 < n {
+            if s.byte(i + 1u64) == 40u8 {
+                i = find_interp_close(s, i + 2u64)
+            } else {
+                i = i + 2u64
+            }
+        } else if b == 34u8 {
+            return i + 1u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    n
+}
+
+priv fn find_brace_close(s: str, open_pos: u64) -> u64 {
+    let n = s.len()
+    let i = open_pos + 1u64
+    let depth = 1u32
+    while i < n && depth > 0u32 {
+        let b = s.byte(i)
+        if b == 34u8 {
+            i = skip_string_in_code(s, i)
+        } else if b == 123u8 {
+            depth = depth + 1u32
+            i = i + 1u64
+        } else if b == 125u8 {
+            depth = depth - 1u32
+            i = i + 1u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    i
+}
+
+priv fn starts_kw_at(s: str, pos: u64, kw: str) -> bool {
+    let kl = kw.len()
+    if pos + kl > s.len() {
+        return false
+    }
+    let i = 0u64
+    while i < kl {
+        if s.byte(pos + i) != kw.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    if pos + kl < s.len() && is_ident_cont_b(s.byte(pos + kl)) {
+        return false
+    }
+    true
+}
+
+priv fn exec_block(mut states: Vec<StateVar>, mut locals: Vec<StateVar>, code: str, mut log: Vec<str>) {
+    let n = code.len()
+    let pos = 0u64
+    while pos < n {
+        skip_stmt_ws_and_seps(code, mut pos)
+        if pos >= n {
+            break
+        }
+
+        // Handle: if cond { ... } [else if cond { ... }]* [else { ... }]
+        if starts_kw_at(code, pos, "if") {
+            let done_branch = false
+            while pos < n {
+                if starts_kw_at(code, pos, "if") {
+                    pos = pos + 2u64
+                    // Read condition up to '{'
+                    let cond_start = pos
+                    while pos < n {
+                        let cb = code.byte(pos)
+                        if cb == 34u8 {
+                            pos = skip_string_in_code(code, pos)
+                        } else if cb == 123u8 {
+                            break
+                        } else {
+                            pos = pos + 1u64
+                        }
+                    }
+                    let cond_str = slice_str(code, cond_start, pos).trim()
+                    if pos >= n || code.byte(pos) != 123u8 {
+                        break
+                    }
+                    let block_end_after = find_brace_close(code, pos)
+                    let block_inner_end = if block_end_after > pos + 1u64 && code.byte(block_end_after - 1u64) == 125u8 {
+                        block_end_after - 1u64
+                    } else {
+                        block_end_after
+                    }
+                    let body_str = slice_str(code, pos + 1u64, block_inner_end)
+                    pos = block_end_after
+
+                    if !done_branch {
+                        let env = merge_env(states, locals)
+                        if eval_expr(cond_str, env).as_bool() {
+                            exec_block(mut states, mut locals, body_str, mut log)
+                            done_branch = true
+                        }
+                    }
+
+                    // Check for trailing else
+                    let save_pos = pos
+                    while save_pos < n && is_space_b(code.byte(save_pos)) {
+                        save_pos = save_pos + 1u64
+                    }
+                    if starts_kw_at(code, save_pos, "else") {
+                        pos = save_pos + 4u64
+                        while pos < n && is_space_b(code.byte(pos)) {
+                            pos = pos + 1u64
+                        }
+                        if starts_kw_at(code, pos, "if") {
+                            // Continue loop for else if
+                        } else if pos < n && code.byte(pos) == 123u8 {
+                            let else_end_after = find_brace_close(code, pos)
+                            let else_inner_end = if else_end_after > pos + 1u64 && code.byte(else_end_after - 1u64) == 125u8 {
+                                else_end_after - 1u64
+                            } else {
+                                else_end_after
+                            }
+                            let else_body = slice_str(code, pos + 1u64, else_inner_end)
+                            pos = else_end_after
+                            if !done_branch {
+                                exec_block(mut states, mut locals, else_body, mut log)
+                                done_branch = true
+                            }
+                            break
+                        } else {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+        } else {
+            // Read one simple statement until ';' or newline (outside parens/strings)
+            let stmt_start = pos
+            let pdepth = 0u32
+            while pos < n {
+                let b = code.byte(pos)
+                if b == 34u8 {
+                    pos = skip_string_in_code(code, pos)
+                } else if b == 40u8 {
+                    pdepth = pdepth + 1u32
+                    pos = pos + 1u64
+                } else if b == 41u8 {
+                    if pdepth > 0u32 {
+                        pdepth = pdepth - 1u32
+                    }
+                    pos = pos + 1u64
+                } else if pdepth == 0u32 && (b == 59u8 || b == 10u8 || b == 13u8) {
+                    break
+                } else {
+                    pos = pos + 1u64
+                }
+            }
+            let stmt = slice_str(code, stmt_start, pos).trim()
+            if !stmt.is_empty() {
+                exec_simple_stmt(mut states, mut locals, stmt, mut log)
+            }
+        }
+    }
+}
+
+priv fn strip_self_prefix(s: str) -> str {
+    if s.starts_with("self.") {
+        return slice_str(s, 5u64, s.len())
+    }
+    s.clone()
+}
+
+priv fn exec_simple_stmt(mut states: Vec<StateVar>, mut locals: Vec<StateVar>, raw_stmt: str, mut log: Vec<str>) {
+    let stmt = strip_self_prefix(raw_stmt.trim())
+    if stmt.is_empty() {
+        return
+    }
+
+    // print(expr)
+    if stmt.starts_with("print(") && stmt.ends_with(")") {
+        let inner = slice_str(stmt, 6u64, stmt.len() - 1u64)
+        let env = merge_env(states, locals)
+        let v = eval_expr(inner, env).as_str()
+        log.push("print:$v")
+        return
+    }
+
+    // Local declaration: let x = expr / var x = expr
+    let is_local_decl = false
+    if starts_kw_at(stmt, 0u64, "let") {
+        is_local_decl = true
+        stmt = slice_str(stmt, 3u64, stmt.len()).trim()
+    } else if starts_kw_at(stmt, 0u64, "var") {
+        is_local_decl = true
+        stmt = slice_str(stmt, 3u64, stmt.len()).trim()
+    }
+
+    // flag.toggle()
+    if stmt.ends_with(".toggle()") {
+        let var_name = slice_str(stmt, 0u64, stmt.len() - 9u64).trim()
+        let cur = get_state(states, var_name)
+        let next_b = match cur {
+            .Some(v) => !v.as_bool()
+            .None => true
+        }
+        set_state(mut states, var_name, .Bool(next_b))
+        return
+    }
+
+    // name.append(expr)
+    let append_idx = std.text.find_sub_in(stmt, 0u64, stmt.len(), ".append(")
+    if append_idx is .Some(ai) && stmt.ends_with(")") {
+        let var_name = slice_str(stmt, 0u64, ai).trim()
+        let arg_src = slice_str(stmt, ai + 8u64, stmt.len() - 1u64)
+        let env = merge_env(states, locals)
+        let add_s = eval_expr(arg_src, env).as_str()
+        let cur_s = match get_state(states, var_name) {
+            .Some(v) => v.as_str()
+            .None => ""
+        }
+        let next_s = cur_s.clone()
+        next_s.push(add_s)
+        set_state(mut states, var_name, .Str(next_s))
+        return
+    }
+
+    // Find assignment operator (+=, -=, *=, /=, =) outside strings/parens
+    let n = stmt.len()
+    let i = 0u64
+    let pdepth = 0u32
+    while i < n {
+        let b = stmt.byte(i)
+        if b == 34u8 {
+            i = skip_string_in_code(stmt, i)
+        } else if b == 40u8 {
+            pdepth = pdepth + 1u32
+            i = i + 1u64
+        } else if b == 41u8 {
+            if pdepth > 0u32 { pdepth = pdepth - 1u32 }
+            i = i + 1u64
+        } else if pdepth == 0u32 && b == 61u8 {
+            // Skip '==' or '!=' or '<=' or '>='
+            let prev = if i > 0u64 { stmt.byte(i - 1u64) } else { 0u8 }
+            let next = if i + 1u64 < n { stmt.byte(i + 1u64) } else { 0u8 }
+            if next == 61u8 || prev == 33u8 || prev == 60u8 || prev == 62u8 {
+                i = i + 1u64
+            } else {
+                let op: u8 = 61u8
+                let lhs_end = i
+                if prev == 43u8 || prev == 45u8 || prev == 42u8 || prev == 47u8 {
+                    op = prev
+                    lhs_end = i - 1u64
+                }
+                let lhs_name = slice_str(stmt, 0u64, lhs_end).trim()
+                let rhs_src = slice_str(stmt, i + 1u64, n).trim()
+                let env = merge_env(states, locals)
+                let rhs_val = eval_expr(rhs_src, env)
+
+                if is_local_decl {
+                    set_state(mut locals, lhs_name, move rhs_val)
+                    return
+                }
+
+                let cur_val = if has_var(locals, lhs_name) {
+                    get_state(locals, lhs_name) ?? .Int(0i64)
+                } else {
+                    get_state(states, lhs_name) ?? .Int(0i64)
+                }
+
+                let next_val = if op == 43u8 {
+                    add_vals(cur_val, rhs_val)
+                } else if op == 45u8 {
+                    sub_vals(cur_val, rhs_val)
+                } else if op == 42u8 {
+                    mul_vals(cur_val, rhs_val)
+                } else if op == 47u8 {
+                    div_vals(cur_val, rhs_val)
+                } else {
+                    move rhs_val
+                }
+
+                if has_var(locals, lhs_name) {
+                    set_state(mut locals, lhs_name, move next_val)
+                } else {
+                    set_state(mut states, lhs_name, move next_val)
+                }
+                return
+            }
+        } else {
+            i = i + 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Two-way $binding helpers
+// ---------------------------------------------------------------------------
+
+pub fn set_text_binding(mut rt: SwiftAppRuntime, name: str, value: str) {
+    set_state(mut rt.states, name, .Str(value.clone()))
+    rt.action_log.push("input:$name:$value")
+}
+
+pub fn toggle_binding(mut rt: SwiftAppRuntime, name: str) {
+    let cur = get_state(rt.states, name)
+    let next_b = match cur {
+        .Some(v) => !v.as_bool()
+        .None => true
+    }
+    set_state(mut rt.states, name, .Bool(next_b))
+    rt.action_log.push("toggle:$name")
+}
+
+pub fn set_slider_binding(mut rt: SwiftAppRuntime, name: str, pct: u32) {
+    let clamped = if pct > 100u32 { 100u32 } else { pct }
+    let cur = get_state(rt.states, name)
+    match cur {
+        .Some(.Int(_)) => set_state(mut rt.states, name, .Int(clamped.to_i64()))
+        _ => set_state(mut rt.states, name, .Float(clamped.to_f64() / 100.0f64))
+    }
+    let p_str = fmt_i64(clamped.to_i64())
+    rt.action_log.push("slider:$name:$p_str")
+}

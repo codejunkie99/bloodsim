@@ -1,0 +1,683 @@
+namespace bloodsim.arm64
+
+// Helper to append a little-endian u32/u64/fixed-string into a Vec<u8> for synthetic Mach-O tests
+priv fn push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xFFu32).to_u8())
+    buf.push(((v >> 8u32) & 0xFFu32).to_u8())
+    buf.push(((v >> 16u32) & 0xFFu32).to_u8())
+    buf.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_u64_le(mut buf: Vec<u8>, v: u64) {
+    push_u32_le(mut buf, (v & 0xFFFFFFFFu64).to_u32())
+    push_u32_le(mut buf, ((v >> 32u64) & 0xFFFFFFFFu64).to_u32())
+}
+
+priv fn push_fixed16(mut buf: Vec<u8>, s: str) {
+    let raw = std.bytes.of_str(s)
+    for i in 0u64..16u64 {
+        if i < raw.len() {
+            buf.push(raw[i])
+        } else {
+            buf.push(0u8)
+        }
+    }
+}
+
+test "asm_encodings_match_aarch64_spec" {
+    std.test.assert_eq("nop", enc_nop(), 0xD503201Fu32)
+    std.test.assert_eq("ret", enc_ret(), 0xD65F03C0u32)
+    std.test.assert_eq("svc_darwin", enc_svc(0x80u16), 0xD4001001u32)
+    std.test.assert_eq("stp_pre_prologue", enc_stp_pre(REG_FP, REG_LR, REG_SP, -16i32), 0xA9BF7BFDu32)
+    std.test.assert_eq("ldp_post_epilogue", enc_ldp_post(REG_FP, REG_LR, REG_SP, 16i32), 0xA8C17BFDu32)
+    std.test.assert_eq("movk_hw_norm", enc_movk(0u32, 0x1234u32, 1u32), enc_movk(0u32, 0x1234u32, 16u32))
+
+    let b = AsmBuilder.new()
+    b.emit(enc_nop())
+    b.emit(enc_ret())
+    let bytes = b.to_bytes()
+    std.test.assert_eq("byte_len", bytes.len(), 8u64)
+    std.test.assert_eq("nop_b0", bytes[0u64], 0x1Fu8)
+    std.test.assert_eq("nop_b1", bytes[1u64], 0x20u8)
+    std.test.assert_eq("nop_b2", bytes[2u64], 0x03u8)
+    std.test.assert_eq("nop_b3", bytes[3u64], 0xD5u8)
+    std.test.assert_eq("ret_b0", bytes[4u64], 0xC0u8)
+    std.test.assert_eq("ret_b3", bytes[7u64], 0xD6u8)
+}
+
+test "guest_mem_bounds_and_heap" {
+    let mem = GuestMem.new(0x10000u64, 65536u64)
+    mem.write_u8(0x10000u64, 0xABu8)?
+    mem.write_u16(0x10002u64, 0xBEEFu16)?
+    mem.write_u32(0x10004u64, 0xCAFEBABEu32)?
+    mem.write_u64(0x10008u64, 0x0123456789ABCDEFu64)?
+
+    std.test.assert_eq("u8", mem.read_u8(0x10000u64)?, 0xABu8)
+    std.test.assert_eq("u16", mem.read_u16(0x10002u64)?, 0xBEEFu16)
+    std.test.assert_eq("u32", mem.read_u32(0x10004u64)?, 0xCAFEBABEu32)
+    std.test.assert_eq("u64", mem.read_u64(0x10008u64)?, 0x0123456789ABCDEFu64)
+
+    let _ = mem.write_cstr(0x10100u64, "BloodSim AArch64")?
+    std.test.assert_eq_str("cstr", mem.read_cstr(0x10100u64)?, "BloodSim AArch64")
+
+    let p1 = mem.alloc_heap(13u64)?
+    let p2 = mem.alloc_heap(32u64)?
+    std.test.assert_eq("heap_align_16", p1 & 15u64, 0u64)
+    std.test.assert_eq("heap_bump_16", p2 - p1, 16u64)
+
+    let below_ok = try {
+        let _ = mem.read_u32(0xFFFCu64)?
+        true
+    } catch {
+        MemError { .. } => false
+    }
+    assert !below_ok
+
+    let above_ok = try {
+        let _ = mem.read_u64(0x1FFFCu64)?
+        true
+    } catch {
+        MemError { .. } => false
+    }
+    assert !above_ok
+}
+
+test "arm64_alu_flags_shifts_mul_div_csel" {
+    let vm = DarwinVm.new()
+    let b = AsmBuilder.new()
+
+    // Load 64-bit constant 0x0001_0002_0003_0004 via MOVZ + MOVK
+    b.emit_mov_u64(1u32, 0x0001000200030004u64)
+    // Arithmetic: X2 = 100, X3 = 25 -> X4 = 125, X5 = 75, X6 = 2500, X7 = 4
+    b.emit(enc_movz(2u32, 100u32, 0u32))
+    b.emit(enc_movz(3u32, 25u32, 0u32))
+    b.emit(enc_add_reg(4u32, 2u32, 3u32))
+    b.emit(enc_sub_reg(5u32, 2u32, 3u32))
+    b.emit(enc_mul(6u32, 2u32, 3u32))
+    b.emit(enc_sdiv(7u32, 2u32, 3u32))
+
+    // Signed division with negative dividend: X8 = -100 / 7 = -14
+    b.emit(enc_sub_reg(8u32, REG_XZR, 2u32))
+    b.emit(enc_movz(9u32, 7u32, 0u32))
+    b.emit(enc_sdiv(8u32, 8u32, 9u32))
+
+    // Divide by zero returns 0 (never traps in AArch64)
+    b.emit(enc_sdiv(9u32, 2u32, REG_XZR))
+
+    // Bitwise: AND / ORR / EOR
+    b.emit(enc_movz(10u32, 0x00FFu32, 0u32))
+    b.emit(enc_movz(11u32, 0x0F0Fu32, 0u32))
+    b.emit(enc_and_reg(12u32, 10u32, 11u32)) // 0x000F
+    b.emit(enc_orr_reg(13u32, 10u32, 11u32)) // 0x0FFF
+    b.emit(enc_eor_reg(14u32, 10u32, 11u32)) // 0x0FF0
+
+    // Shifted register ADD: X15 = X3 + (X7 << 3) = 25 + 32 = 57
+    b.emit(enc_add_reg_shift(15u32, 3u32, 7u32, SHIFT_LSL, 3u32))
+
+    // Variable shifts: LSLV / LSRV / ASRV
+    b.emit(enc_movz(17u32, 3u32, 0u32))
+    b.emit(enc_lslv(18u32, 7u32, 17u32)) // 4 << 3 = 32
+    b.emit(enc_lsrv(19u32, 18u32, 17u32)) // 32 >> 3 = 4
+    b.emit(enc_movz(20u32, 16u32, 0u32))
+    b.emit(enc_sub_reg(20u32, REG_XZR, 20u32)) // -16
+    b.emit(enc_movz(21u32, 2u32, 0u32))
+    b.emit(enc_asrv(20u32, 20u32, 21u32)) // -16 >> 2 = -4
+
+    // Flags & CSEL: CMP 5, 10 -> LT is true, GT is false
+    b.emit(enc_movz(22u32, 5u32, 0u32))
+    b.emit(enc_movz(23u32, 10u32, 0u32))
+    b.emit(enc_cmp_reg(22u32, 23u32))
+    b.emit(enc_csel(24u32, 22u32, 23u32, COND_LT)) // selects 5
+    b.emit(enc_csel(25u32, 22u32, 23u32, COND_GT)) // selects 10
+
+    // TBZ/TBNZ test: bit 2 of X7 (4 = 0b100) is 1, so TBNZ skips next instruction
+    b.emit(enc_movz(26u32, 1u32, 0u32))
+    b.emit(enc_tbnz(7u32, 2u32, 8i32))
+    b.emit(enc_movz(26u32, 99u32, 0u32)) // skipped!
+
+    // Exit 0 via RET (trampoline)
+    b.emit(enc_movz(0u32, 0u32, 0u32))
+    b.emit(enc_ret())
+
+    let _ = vm.load_raw_code(b.to_bytes())
+    let res = vm.run()
+    std.test.assert_eq_str("no_fault", res.fault, "")
+    std.test.assert_eq("exit_code", res.exit_code, 0i32)
+    std.test.assert_eq("mov64", vm.cpu.get_x(1u32), 0x0001000200030004u64)
+    std.test.assert_eq("add", vm.cpu.get_x(4u32), 125u64)
+    std.test.assert_eq("sub", vm.cpu.get_x(5u32), 75u64)
+    std.test.assert_eq("mul", vm.cpu.get_x(6u32), 2500u64)
+    std.test.assert_eq("sdiv_pos", vm.cpu.get_x(7u32), 4u64)
+    std.test.assert_eq("sdiv_neg", vm.cpu.get_x(8u32).to_i64(), -14i64)
+    std.test.assert_eq("sdiv_zero", vm.cpu.get_x(9u32), 0u64)
+    std.test.assert_eq("and", vm.cpu.get_x(12u32), 0x000Fu64)
+    std.test.assert_eq("orr", vm.cpu.get_x(13u32), 0x0FFFu64)
+    std.test.assert_eq("eor", vm.cpu.get_x(14u32), 0x0FF0u64)
+    std.test.assert_eq("add_shift", vm.cpu.get_x(15u32), 57u64)
+    std.test.assert_eq("lslv", vm.cpu.get_x(18u32), 32u64)
+    std.test.assert_eq("lsrv", vm.cpu.get_x(19u32), 4u64)
+    std.test.assert_eq("asrv_neg", vm.cpu.get_x(20u32).to_i64(), -4i64)
+    std.test.assert_eq("csel_lt", vm.cpu.get_x(24u32), 5u64)
+    std.test.assert_eq("csel_gt", vm.cpu.get_x(25u32), 10u64)
+    std.test.assert_eq("tbnz_skip", vm.cpu.get_x(26u32), 1u64)
+}
+
+test "arm64_memory_load_store_and_adr" {
+    let vm = DarwinVm.new()
+    let b = AsmBuilder.new()
+
+    // Push pair onto stack, store 8/16/32/64-bit values, reload & verify, plus ADR to embedded word
+    b.emit(enc_movz(1u32, 0x1122u32, 0u32))
+    b.emit(enc_movz(2u32, 0x3344u32, 0u32))
+    b.emit(enc_stp_pre(1u32, 2u32, REG_SP, -32i32))
+    b.emit(enc_strb_uoff(1u32, REG_SP, 16u32))
+    b.emit(enc_strh_uoff(2u32, REG_SP, 18u32))
+    b.emit(enc_strw_uoff(1u32, REG_SP, 20u32))
+    b.emit(enc_ldrb_uoff(3u32, REG_SP, 16u32)) // 0x22
+    b.emit(enc_ldrh_uoff(4u32, REG_SP, 18u32)) // 0x3344
+    b.emit(enc_ldrw_uoff(5u32, REG_SP, 20u32)) // 0x1122
+    b.emit(enc_ldp_post(6u32, 7u32, REG_SP, 32i32))
+
+    // ADR X8 pointing to embedded 64-bit constant after RET
+    let adr_idx = b.len_words()
+    b.emit(enc_nop())
+    b.emit(enc_ldr_uoff(9u32, 8u32, 0u32))
+    b.emit(enc_movz(0u32, 0u32, 0u32))
+    b.emit(enc_ret())
+
+    let data_pos = b.pos_bytes()
+    b.patch(adr_idx, enc_adr(8u32, data_pos.to_i32() - (adr_idx.to_i32() * 4i32)))
+    // Emit 64-bit literal 0xDEADBEEF_12345678
+    b.emit(0x12345678u32)
+    b.emit(0xDEADBEEFu32)
+
+    let _ = vm.load_raw_code(b.to_bytes())
+    let res = vm.run()
+    std.test.assert_eq_str("no_fault", res.fault, "")
+    std.test.assert_eq("ldrb", vm.cpu.get_x(3u32), 0x22u64)
+    std.test.assert_eq("ldrh", vm.cpu.get_x(4u32), 0x3344u64)
+    std.test.assert_eq("ldrw", vm.cpu.get_x(5u32), 0x1122u64)
+    std.test.assert_eq("ldp_1", vm.cpu.get_x(6u32), 0x1122u64)
+    std.test.assert_eq("ldp_2", vm.cpu.get_x(7u32), 0x3344u64)
+    std.test.assert_eq("adr_ldr", vm.cpu.get_x(9u32), 0xDEADBEEF12345678u64)
+    std.test.assert_eq("sp_balanced", vm.cpu.sp, vm.mem.stack_top)
+}
+
+test "arm64_recursive_fib_20_with_stack_frames" {
+    let vm = DarwinVm.new()
+    let b = AsmBuilder.new()
+
+    // Non-leaf main: preserve LR trampoline across BL fib, then RET with X0 = 6765
+    b.emit(enc_stp_pre(REG_FP, REG_LR, REG_SP, -16i32))
+    b.emit(enc_mov_sp(REG_FP, REG_SP))
+    b.emit(enc_movz(0u32, 20u32, 0u32))
+    let bl_idx = b.len_words()
+    b.emit(enc_nop())
+    b.emit(enc_ldp_post(REG_FP, REG_LR, REG_SP, 16i32))
+    b.emit(enc_ret())
+
+    let fib_pos = b.pos_bytes()
+    b.patch(bl_idx, enc_bl(fib_pos.to_i32() - (bl_idx.to_i32() * 4i32)))
+
+    // fib(n) with real AArch64 prologue/epilogue
+    b.emit(enc_cmp_imm(0u32, 1u32))
+    let ble_idx = b.len_words()
+    b.emit(enc_nop())
+    b.emit(enc_stp_pre(REG_FP, REG_LR, REG_SP, -32i32))
+    b.emit(enc_mov_sp(REG_FP, REG_SP))
+    b.emit(enc_str_uoff(19u32, REG_SP, 16u32))
+    b.emit(enc_str_uoff(20u32, REG_SP, 24u32))
+    b.emit(enc_mov_reg(19u32, 0u32))
+    b.emit(enc_sub_imm(0u32, 19u32, 1u32))
+    b.emit(enc_bl(fib_pos.to_i32() - b.pos_bytes().to_i32()))
+    b.emit(enc_mov_reg(20u32, 0u32))
+    b.emit(enc_sub_imm(0u32, 19u32, 2u32))
+    b.emit(enc_bl(fib_pos.to_i32() - b.pos_bytes().to_i32()))
+    b.emit(enc_add_reg(0u32, 20u32, 0u32))
+    b.emit(enc_ldr_uoff(19u32, REG_SP, 16u32))
+    b.emit(enc_ldr_uoff(20u32, REG_SP, 24u32))
+    b.emit(enc_ldp_post(REG_FP, REG_LR, REG_SP, 32i32))
+    b.emit(enc_ret())
+
+    let base_pos = b.pos_bytes()
+    b.patch(ble_idx, enc_b_cond(COND_LE, base_pos.to_i32() - (ble_idx.to_i32() * 4i32)))
+    b.emit(enc_ret())
+
+    let _ = vm.load_raw_code(b.to_bytes())
+    let res = vm.run()
+    std.test.assert_eq_str("no_fault", res.fault, "")
+    std.test.assert_eq("fib20_x0", vm.cpu.get_x(0u32), 6765u64)
+    std.test.assert_eq("fib20_exit", res.exit_code, 6765i32)
+    std.test.assert_eq("sp_restored", vm.cpu.sp, vm.mem.stack_top)
+    assert res.steps > 100000u64
+}
+
+test "arm64_scalar_fp_math_and_compare" {
+    let vm = DarwinVm.new()
+    let b = AsmBuilder.new()
+
+    // Compute ((10.0 + 5.0) * 3.0) / 2.0 - 0.5 = 22.0, then FCVTZS -> 22
+    b.emit(enc_movz(1u32, 10u32, 0u32))
+    b.emit(enc_movz(2u32, 5u32, 0u32))
+    b.emit(enc_movz(3u32, 3u32, 0u32))
+    b.emit(enc_movz(4u32, 2u32, 0u32))
+    b.emit(enc_movz(5u32, 1u32, 0u32))
+    b.emit(enc_scvtf_d(0u32, 1u32)) // D0 = 10.0
+    b.emit(enc_scvtf_d(1u32, 2u32)) // D1 = 5.0
+    b.emit(enc_scvtf_d(2u32, 3u32)) // D2 = 3.0
+    b.emit(enc_scvtf_d(3u32, 4u32)) // D3 = 2.0
+    b.emit(enc_scvtf_d(4u32, 5u32)) // D4 = 1.0
+    b.emit(enc_fdiv_d(4u32, 4u32, 3u32)) // D4 = 0.5
+    b.emit(enc_fadd_d(5u32, 0u32, 1u32)) // D5 = 15.0
+    b.emit(enc_fmul_d(5u32, 5u32, 2u32)) // D5 = 45.0
+    b.emit(enc_fdiv_d(5u32, 5u32, 3u32)) // D5 = 22.5
+    b.emit(enc_fsub_d(5u32, 5u32, 4u32)) // D5 = 22.0
+    b.emit(enc_fcvtzs_d(6u32, 5u32))     // X6 = 22
+
+    // FCMP D5 (22.0) vs D0 (10.0) -> GT is true
+    b.emit(enc_fcmp_d(5u32, 0u32))
+    b.emit(enc_movz(7u32, 0u32, 0u32))
+    b.emit(enc_b_cond(COND_LE, 8i32))
+    b.emit(enc_movz(7u32, 1u32, 0u32))
+
+    // FMOV D->X->D roundtrip
+    b.emit(enc_fmov_d_to_x(8u32, 5u32))
+    b.emit(enc_fmov_x_to_d(9u32, 8u32))
+
+    b.emit(enc_mov_reg(0u32, 6u32))
+    b.emit(enc_ret())
+
+    let _ = vm.load_raw_code(b.to_bytes())
+    let res = vm.run()
+    std.test.assert_eq_str("no_fault", res.fault, "")
+    std.test.assert_eq("fp_result", res.exit_code, 22i32)
+    std.test.assert_eq("fp_x6", vm.cpu.get_x(6u32), 22u64)
+    std.test.assert_eq("fcmp_gt", vm.cpu.get_x(7u32), 1u64)
+    std.test.assert_eq("fmov_roundtrip", vm.cpu.get_d(9u32).to_bits(), (22.0f64).to_bits())
+}
+
+test "darwin_syscalls_write_getpid_mmap_sysctl_time_exit" {
+    let vm = DarwinVm.new()
+    let b = AsmBuilder.new()
+
+    // 1. getpid -> X19
+    b.emit(enc_movz(16u32, 20u32, 0u32))
+    b.emit(enc_svc(0x80u16))
+    b.emit(enc_mov_reg(19u32, 0u32))
+
+    // 2. mmap(0, 64) -> X20
+    b.emit(enc_movz(0u32, 0u32, 0u32))
+    b.emit(enc_movz(1u32, 64u32, 0u32))
+    b.emit(enc_movz(16u32, 197u32, 0u32))
+    b.emit(enc_svc(0x80u16))
+    b.emit(enc_mov_reg(20u32, 0u32))
+
+    // Store "Hi!\n" into mmap'd heap buffer at X20
+    b.emit(enc_movz(1u32, 0x6948u32, 0u32)) // 'H', 'i'
+    b.emit(enc_movk(1u32, 0x0A21u32, 1u32)) // '!', '\n'
+    b.emit(enc_strw_uoff(1u32, 20u32, 0u32))
+
+    // 3. write(1, X20, 4)
+    b.emit(enc_movz(0u32, 1u32, 0u32))
+    b.emit(enc_mov_reg(1u32, 20u32))
+    b.emit(enc_movz(2u32, 4u32, 0u32))
+    b.emit(enc_movz(16u32, 4u32, 0u32))
+    b.emit(enc_svc(0x80u16))
+
+    // 4. sysctl(..., oldp=X20+16, oldlenp=X20+24) with *oldlenp = 4
+    b.emit(enc_movz(1u32, 4u32, 0u32))
+    b.emit(enc_str_uoff(1u32, 20u32, 24u32))
+    b.emit(enc_add_imm(2u32, 20u32, 16u32))
+    b.emit(enc_add_imm(3u32, 20u32, 24u32))
+    b.emit(enc_movz(16u32, 202u32, 0u32))
+    b.emit(enc_svc(0x80u16))
+    b.emit(enc_ldrw_uoff(21u32, 20u32, 16u32)) // expects 16384
+
+    // 5. mach_absolute_time (338) -> X22
+    b.emit(enc_movz(16u32, 338u32, 0u32))
+    b.emit(enc_svc(0x80u16))
+    b.emit(enc_mov_reg(22u32, 0u32))
+
+    // 6. exit(42)
+    b.emit(enc_movz(0u32, 42u32, 0u32))
+    b.emit(enc_movz(16u32, 1u32, 0u32))
+    b.emit(enc_svc(0x80u16))
+
+    let _ = vm.load_raw_code(b.to_bytes())
+    let res = vm.run()
+    std.test.assert_eq_str("no_fault", res.fault, "")
+    std.test.assert_eq("exit_42", res.exit_code, 42i32)
+    std.test.assert_eq_str("stdout", res.stdout, "Hi!\n")
+    std.test.assert_eq("getpid", vm.cpu.get_x(19u32), 1337u64)
+    std.test.assert_eq("sysctl_pagesize", vm.cpu.get_x(21u32), 16384u64)
+    assert vm.cpu.get_x(22u32) > 0u64
+}
+
+test "mach_ipc_port_fifo_capacity_and_destroy" {
+    let vm = DarwinVm.new()
+    let pid = vm.port_create(2u32)
+    std.test.assert_eq("port_id", pid, 1u32)
+
+    let m1 = std.bytes.of_str("first")
+    let m2 = std.bytes.of_str("second")
+    let m3 = std.bytes.of_str("overflow")
+    std.test.assert_eq("send1", vm.port_send(pid, move m1), 0i64)
+    std.test.assert_eq("send2", vm.port_send(pid, move m2), 0i64)
+    std.test.assert_eq("send3_full", vm.port_send(pid, move m3), -2i64)
+
+    let r1 = vm.port_recv(pid)
+    let r2 = vm.port_recv(pid)
+    let r3 = vm.port_recv(pid)
+    assert r1 is .Some(_)
+    assert r2 is .Some(_)
+    assert r3 is .None
+    if r1 is .Some(b1) {
+        std.test.assert_eq_str("fifo_1", std.text.from_utf8_slice(b1)?, "first")
+    }
+    if r2 is .Some(b2) {
+        std.test.assert_eq_str("fifo_2", std.text.from_utf8_slice(b2)?, "second")
+    }
+
+    std.test.assert_eq("destroy_ok", vm.port_destroy(pid), 0i64)
+    let m4 = std.bytes.of_str("dead")
+    std.test.assert_eq("send_dead", vm.port_send(pid, move m4), -1i64)
+    assert vm.port_recv(pid) is .None
+
+    // Also test Mach IPC directly from guest ARM64 via SVC #0x80
+    let vm2 = DarwinVm.new()
+    let msg_addr = vm2.mem.base_addr + 0x7000u64
+    let dst_addr = vm2.mem.base_addr + 0x7100u64
+    let _ = vm2.mem.write_cstr(msg_addr, "PING")?
+    let b = AsmBuilder.new()
+    // Allocate port (cap=4)
+    b.emit(enc_movz(0u32, 4u32, 0u32))
+    b.emit(enc_movz(16u32, 0x900u32, 0u32))
+    b.emit(enc_svc(0x80u16))
+    b.emit(enc_mov_reg(19u32, 0u32))
+    // Send "PING" (4 bytes)
+    b.emit(enc_mov_reg(0u32, 19u32))
+    b.emit_mov_u64(1u32, msg_addr)
+    b.emit(enc_movz(2u32, 4u32, 0u32))
+    b.emit(enc_movz(16u32, 0x901u32, 0u32))
+    b.emit(enc_svc(0x80u16))
+    // Recv into dst_addr
+    b.emit(enc_mov_reg(0u32, 19u32))
+    b.emit_mov_u64(1u32, dst_addr)
+    b.emit(enc_movz(2u32, 16u32, 0u32))
+    b.emit(enc_movz(16u32, 0x902u32, 0u32))
+    b.emit(enc_svc(0x80u16))
+    // Write received bytes to stdout
+    b.emit(enc_mov_reg(2u32, 0u32))
+    b.emit(enc_movz(0u32, 1u32, 0u32))
+    b.emit_mov_u64(1u32, dst_addr)
+    b.emit(enc_movz(16u32, 4u32, 0u32))
+    b.emit(enc_svc(0x80u16))
+    // Destroy port
+    b.emit(enc_mov_reg(0u32, 19u32))
+    b.emit(enc_movz(16u32, 0x903u32, 0u32))
+    b.emit(enc_svc(0x80u16))
+    b.emit(enc_movz(0u32, 0u32, 0u32))
+    b.emit(enc_ret())
+
+    let _ = vm2.load_raw_code(b.to_bytes())
+    let res2 = vm2.run()
+    std.test.assert_eq_str("mach_guest_no_fault", res2.fault, "")
+    std.test.assert_eq_str("mach_guest_stdout", res2.stdout, "PING")
+}
+
+test "macho_64_segment_and_lc_main_loader" {
+    // Build ARM64 code that writes __DATA string at 0x100004000 to stdout and returns 77 via RET
+    let b = AsmBuilder.new()
+    b.emit(enc_movz(0u32, 1u32, 0u32))
+    b.emit_mov_u64(1u32, 0x100004000u64)
+    b.emit(enc_movz(2u32, 11u32, 0u32))
+    b.emit(enc_movz(16u32, 4u32, 0u32))
+    b.emit(enc_svc(0x80u16))
+    b.emit(enc_movz(0u32, 77u32, 0u32))
+    b.emit(enc_ret())
+    let code = b.to_bytes()
+    let data = std.bytes.of_str("Mach-O OK!\n")
+
+    // Synthesize valid 64-bit ARM64 Mach-O image:
+    // Header (32B) + 3x LC_SEGMENT_64 (3*72 = 216B) + LC_MAIN (24B) = 272B
+    // Code placed at fileoff 0x200; __DATA placed at fileoff 0x300
+    let sizeofcmds: u32 = 72u32 * 3u32 + 24u32
+    let img: Vec<u8> = []
+
+    // mach_header_64 (32 bytes)
+    push_u32_le(mut img, 0xFEEDFACFu32) // MH_MAGIC_64
+    push_u32_le(mut img, 0x0100000Cu32) // CPU_TYPE_ARM64
+    push_u32_le(mut img, 0u32)          // cpusubtype
+    push_u32_le(mut img, 2u32)          // MH_EXECUTE
+    push_u32_le(mut img, 4u32)          // ncmds
+    push_u32_le(mut img, sizeofcmds)
+    push_u32_le(mut img, 0u32)          // flags
+    push_u32_le(mut img, 0u32)          // reserved
+
+    // LC_SEGMENT_64: __PAGEZERO
+    push_u32_le(mut img, 0x19u32)
+    push_u32_le(mut img, 72u32)
+    push_fixed16(mut img, "__PAGEZERO")
+    push_u64_le(mut img, 0u64)
+    push_u64_le(mut img, 0x100000000u64)
+    push_u64_le(mut img, 0u64)
+    push_u64_le(mut img, 0u64)
+    push_u32_le(mut img, 0u32)
+    push_u32_le(mut img, 0u32)
+    push_u32_le(mut img, 0u32)
+    push_u32_le(mut img, 0u32)
+
+    // LC_SEGMENT_64: __TEXT at 0x100000000 (maps file 0..0x300)
+    push_u32_le(mut img, 0x19u32)
+    push_u32_le(mut img, 72u32)
+    push_fixed16(mut img, "__TEXT")
+    push_u64_le(mut img, 0x100000000u64)
+    push_u64_le(mut img, 0x4000u64)
+    push_u64_le(mut img, 0u64)
+    push_u64_le(mut img, 0x300u64)
+    push_u32_le(mut img, 5u32)
+    push_u32_le(mut img, 5u32)
+    push_u32_le(mut img, 0u32)
+    push_u32_le(mut img, 0u32)
+
+    // LC_SEGMENT_64: __DATA at 0x100004000 (maps file 0x300..0x300+data.len)
+    push_u32_le(mut img, 0x19u32)
+    push_u32_le(mut img, 72u32)
+    push_fixed16(mut img, "__DATA")
+    push_u64_le(mut img, 0x100004000u64)
+    push_u64_le(mut img, 0x4000u64)
+    push_u64_le(mut img, 0x300u64)
+    push_u64_le(mut img, data.len())
+    push_u32_le(mut img, 3u32)
+    push_u32_le(mut img, 3u32)
+    push_u32_le(mut img, 0u32)
+    push_u32_le(mut img, 0u32)
+
+    // LC_MAIN (24 bytes): entryoff = 0x200
+    push_u32_le(mut img, 0x80000028u32)
+    push_u32_le(mut img, 24u32)
+    push_u64_le(mut img, 0x200u64)
+    push_u64_le(mut img, 0u64)
+
+    while img.len() < 0x200u64 {
+        img.push(0u8)
+    }
+    for byte in code {
+        img.push(byte)
+    }
+    while img.len() < 0x300u64 {
+        img.push(0u8)
+    }
+    for byte in data {
+        img.push(byte)
+    }
+
+    let vm = DarwinVm.new()
+    let entry = vm.load_macho_bytes(img)?
+    std.test.assert_eq("macho_entry", entry, 0x100000200u64)
+    let res = vm.run()
+    std.test.assert_eq_str("macho_no_fault", res.fault, "")
+    std.test.assert_eq("macho_exit", res.exit_code, 77i32)
+    std.test.assert_eq_str("macho_stdout", res.stdout, "Mach-O OK!\n")
+
+    // Invalid Mach-O rejected cleanly
+    let bad: Vec<u8> = [0u8, 1u8, 2u8, 3u8]
+    let bad_ok = try {
+        let _ = vm.load_macho_bytes(bad)?
+        true
+    } catch {
+        VmError { .. } => false
+    }
+    assert !bad_ok
+}
+
+test "hle_objc_msgsend_and_uikit_mutations" {
+    let vm = DarwinVm.new()
+    let cur: u64 = vm.mem.base_addr + 0x6000u64
+    let s_title = cur
+    cur = cur + vm.mem.write_cstr(cur, "ObjC App")?
+    let s_bundle = cur
+    cur = cur + vm.mem.write_cstr(cur, "com.bloodsim.objc")?
+    let s_old = cur
+    cur = cur + vm.mem.write_cstr(cur, "Loading...")?
+    let s_new = cur
+    cur = cur + vm.mem.write_cstr(cur, "Ready via objc_msgSend!")?
+    let s_sel_text = cur
+    cur = cur + vm.mem.write_cstr(cur, "setText:")?
+    let s_sel_id = cur
+    cur = cur + vm.mem.write_cstr(cur, "setIdentifier:")?
+    let s_ident = cur
+    cur = cur + vm.mem.write_cstr(cur, "status.label")?
+
+    let b = AsmBuilder.new()
+    b.emit_mov_u64(0u32, s_title)
+    b.emit_mov_u64(1u32, s_bundle)
+    b.emit(enc_svc(HLE_UI_RESET))
+    b.emit(enc_mov_reg(19u32, 0u32)) // root
+
+    b.emit(enc_mov_reg(0u32, 19u32))
+    b.emit_mov_u64(1u32, s_old)
+    b.emit(enc_movz(2u32, 18u32, 0u32))
+    b.emit(enc_movz(3u32, 0u32, 0u32))
+    b.emit(enc_movz(4u32, 0u32, 0u32))
+    b.emit(enc_svc(HLE_UI_LABEL))
+    b.emit(enc_mov_reg(20u32, 0u32)) // label id
+
+    // objc_msgSend(label, "setText:", "Ready via objc_msgSend!")
+    b.emit(enc_mov_reg(0u32, 20u32))
+    b.emit_mov_u64(1u32, s_sel_text)
+    b.emit_mov_u64(2u32, s_new)
+    b.emit(enc_svc(HLE_OBJC_MSGSEND))
+
+    // objc_msgSend(label, "setIdentifier:", "status.label")
+    b.emit(enc_mov_reg(0u32, 20u32))
+    b.emit_mov_u64(1u32, s_sel_id)
+    b.emit_mov_u64(2u32, s_ident)
+    b.emit(enc_svc(HLE_OBJC_MSGSEND))
+
+    b.emit(enc_movz(0u32, 0u32, 0u32))
+    b.emit(enc_svc(HLE_HALT))
+
+    let _ = vm.load_raw_code(b.to_bytes())
+    let res = vm.run()
+    std.test.assert_eq_str("no_fault", res.fault, "")
+    std.test.assert_eq("exit", res.exit_code, 0i32)
+    std.test.assert_eq("node_count", res.ui_tree.nodes.len(), 2u64)
+    std.test.assert_eq_str("mutated_label", res.ui_tree.nodes[1u64].label, "Ready via objc_msgSend!")
+    std.test.assert_eq_str("mutated_ident", res.ui_tree.nodes[1u64].identifier, "status.label")
+}
+
+test "demo_arm64_uikit_app_end_to_end" {
+    let res = run_demo_arm64_uikit_app()
+    std.test.assert_eq_str("demo_no_fault", res.fault, "")
+    std.test.assert_eq("demo_exit", res.exit_code, 0i32)
+    std.test.assert_eq_str("demo_stdout", res.stdout, "BloodSim ARM64: fib(20) = 6765\n")
+    std.test.assert_eq("demo_os_log_count", res.os_logs.len(), 1u64)
+    std.test.assert_eq_str("demo_os_log", res.os_logs[0u64], "ARM64 native fib(20) computed: 6765")
+    std.test.assert_eq_str("demo_bundle", res.ui_tree.bundle_id, "com.bloodsim.arm64.demo")
+    assert res.steps > 100000u64
+    assert res.ui_tree.nodes.len() >= 12u64
+
+    let found_fib_label = false
+    let found_glass_card = false
+    let found_progress_85 = false
+    let interactive_count: u32 = 0u32
+    for node in res.ui_tree.nodes {
+        if node.identifier == "arm64.fib.result" && node.label == "fib(20) = 6765" {
+            found_fib_label = true
+        }
+        if node.kind == .Card && node.has_glass {
+            found_glass_card = true
+        }
+        if node.kind == .ProgressView && node.progress == 85u32 {
+            found_progress_85 = true
+        }
+        if node.interactive {
+            interactive_count = interactive_count + 1u32
+        }
+    }
+    assert found_fib_label
+    assert found_glass_card
+    assert found_progress_85
+    assert interactive_count >= 3u32
+}
+
+test "arm64_flags_all_conds_bitfield_and_indirect_branch" {
+    let vm = DarwinVm.new()
+    let b = AsmBuilder.new()
+
+    // Test ADDS signed overflow (INT64_MAX + 1 -> N=1, Z=0, C=0, V=1)
+    b.emit_mov_u64(1u32, 0x7FFFFFFFFFFFFFFFu64)
+    b.emit(enc_adds_imm(2u32, 1u32, 1u32))
+    b.emit(enc_movz(3u32, 0u32, 0u32))
+    b.emit(enc_b_cond(COND_VC, 8i32))
+    b.emit(enc_movz(3u32, 1u32, 0u32)) // taken since V=1 (VS)
+
+    // Test ADDS unsigned carry (UINT64_MAX + 1 -> N=0, Z=1, C=1, V=0)
+    b.emit_mov_u64(4u32, 0xFFFFFFFFFFFFFFFFu64)
+    b.emit(enc_adds_imm(5u32, 4u32, 1u32))
+    b.emit(enc_movz(6u32, 0u32, 0u32))
+    b.emit(enc_b_cond(COND_CC, 8i32))
+    b.emit(enc_movz(6u32, 1u32, 0u32)) // taken since C=1 (CS)
+
+    // Test logical immediate: ORR X7, XZR, #0xFF (N=1, immr=0, imms=7 -> 0xB2401FE7)
+    b.emit(0xB2401FE7u32)
+
+    // Test bitfield UBFM (LSL X8, X7, #4 -> UBFM X8, X7, #60, #59 -> 0xD37CECE8)
+    b.emit(0xD37CECE8u32)
+
+    // Test ADRP X9, #0 (page of PC = 0x100001000)
+    b.emit(enc_adrp(9u32, 0i32))
+
+    // Test CBZ skipping next instruction when X5 == 0
+    b.emit(enc_movz(10u32, 7u32, 0u32))
+    b.emit(enc_cbz(5u32, 8i32))
+    b.emit(enc_movz(10u32, 99u32, 0u32)) // skipped!
+
+    // Test BLR to inline helper that returns 123 in X11
+    b.emit(enc_stp_pre(REG_FP, REG_LR, REG_SP, -16i32))
+    let adr_fn = b.len_words()
+    b.emit(enc_nop())
+    b.emit(enc_blr(12u32))
+    b.emit(enc_ldp_post(REG_FP, REG_LR, REG_SP, 16i32))
+
+    b.emit(enc_movz(0u32, 0u32, 0u32))
+    b.emit(enc_ret())
+
+    let helper_pos = b.pos_bytes()
+    b.patch(adr_fn, enc_adr(12u32, helper_pos.to_i32() - (adr_fn.to_i32() * 4i32)))
+    b.emit(enc_movz(11u32, 123u32, 0u32))
+    b.emit(enc_ret())
+
+    let _ = vm.load_raw_code(b.to_bytes())
+    let res = vm.run()
+    std.test.assert_eq_str("no_fault", res.fault, "")
+    std.test.assert_eq("exit", res.exit_code, 0i32)
+    std.test.assert_eq("overflow_v_flag", vm.cpu.get_x(3u32), 1u64)
+    std.test.assert_eq("carry_c_flag", vm.cpu.get_x(6u32), 1u64)
+    std.test.assert_eq("orr_imm", vm.cpu.get_x(7u32), 0xFFu64)
+    std.test.assert_eq("ubfm_lsl4", vm.cpu.get_x(8u32), 0xFF0u64)
+    std.test.assert_eq("adrp_page", vm.cpu.get_x(9u32), 0x100001000u64)
+    std.test.assert_eq("cbz_skip", vm.cpu.get_x(10u32), 7u64)
+    std.test.assert_eq("blr_result", vm.cpu.get_x(11u32), 123u64)
+}

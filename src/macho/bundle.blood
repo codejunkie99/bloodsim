@@ -1,0 +1,212 @@
+namespace bloodsim.macho
+
+priv fn dict_get_or(dict: PlistDict, key: str, fallback: str) -> str {
+    match PlistDict.get(dict, key) {
+        .Some(v) => {
+            if v.is_empty() { fallback.clone() } else { move v }
+        }
+        .None => fallback.clone()
+    }
+}
+
+priv fn platform_string_is_device(plat: str) -> bool {
+    plat == "iphoneos" || plat == "iPhoneOS" ||
+    plat == "appletvos" || plat == "AppleTVOS" ||
+    plat == "watchos" || plat == "WatchOS" ||
+    plat == "xros" || plat == "XROS" || plat == "visionos"
+}
+
+priv fn platform_from_macho_name(p: BuildPlatform) -> str {
+    match p {
+        .IOS => "iphoneos"
+        .IOSSimulator => "iphonesimulator"
+        .TvOS => "appletvos"
+        .TvOSSimulator => "appletvsimulator"
+        .WatchOS => "watchos"
+        .WatchOSSimulator => "watchsimulator"
+        .VisionOS => "xros"
+        .VisionOSSimulator => "xrsimulator"
+        .MacOS => "macosx"
+        .Unknown => "iPhoneSimulator"
+    }
+}
+
+priv fn build_bundle_info(
+    dict: PlistDict,
+    bundle_path: str,
+    binary_path: str,
+    macho: Option<MachoInfo>,
+) -> bloodsim.types.AppBundleInfo {
+    let bundle_id = dict_get_or(dict, "CFBundleIdentifier", "")
+    let executable = dict_get_or(dict, "CFBundleExecutable", "")
+    let display_name = match PlistDict.get(dict, "CFBundleDisplayName") {
+        .Some(v) => {
+            if !v.is_empty() {
+                move v
+            } else {
+                dict_get_or(dict, "CFBundleName", executable)
+            }
+        }
+        .None => dict_get_or(dict, "CFBundleName", executable)
+    }
+    let version = dict_get_or(dict, "CFBundleShortVersionString", "1.0")
+    let build_number = dict_get_or(dict, "CFBundleVersion", "1")
+    let has_plist_min = match PlistDict.get(dict, "MinimumOSVersion") {
+        .Some(v) => !v.is_empty()
+        .None => false
+    }
+    let min_ios = dict_get_or(dict, "MinimumOSVersion", "17.0")
+    let has_plist_plat = match PlistDict.get(dict, "DTPlatformName") {
+        .Some(v) => !v.is_empty()
+        .None => false
+    }
+    let platform = dict_get_or(dict, "DTPlatformName", "iPhoneSimulator")
+    let is_device_build = platform_string_is_device(platform)
+
+    match macho {
+        .Some(info) => {
+            if info.platform != .Unknown {
+                is_device_build = is_device_platform(info.platform)
+                if !has_plist_plat {
+                    platform = platform_from_macho_name(info.platform)
+                }
+            }
+            if !has_plist_min && !info.min_os.is_empty() {
+                min_ios = info.min_os.clone()
+            }
+        }
+        .None => ()
+    }
+
+    bloodsim.types.AppBundleInfo {
+        bundle_id: move bundle_id
+        display_name: move display_name
+        executable: move executable
+        version: move version
+        build_number: move build_number
+        min_ios: move min_ios
+        platform: move platform
+        bundle_path: bundle_path.clone()
+        binary_path: binary_path.clone()
+        is_device_build: is_device_build
+    }
+}
+
+priv fn join_bundle_path(dir: str, child: str) -> str {
+    if dir.ends_with("/") {
+        return "${dir}${child}"
+    }
+    "${dir}/${child}"
+}
+
+/// Loads an Apple `.app` bundle directory from disk, reading its `Info.plist` (XML or binary)
+/// and inspecting its Mach-O executable to determine `is_device_build`.
+pub fn load_app_bundle(app_dir: str) -> bloodsim.types.AppBundleInfo needs { std.sys.Fs } fails { MachoError } {
+    let plist_path = join_bundle_path(app_dir, "Info.plist")
+    let plist_bytes = try {
+        std.sys.Fs.read(plist_path)?
+    } catch {
+        err => fail MachoError.IoError { msg: "failed to read Info.plist: ${std.text.show(err)}" }
+    }
+    let dict = parse_plist(plist_bytes)?
+    let executable = dict_get_or(dict, "CFBundleExecutable", "")
+    let binary_path = if executable.is_empty() {
+        ""
+    } else {
+        join_bundle_path(app_dir, executable)
+    }
+
+    let macho_opt: Option<MachoInfo> = .None
+    if !binary_path.is_empty() {
+        let bin_exists = try {
+            std.sys.Fs.exists(binary_path)?
+        } catch {
+            err => fail MachoError.IoError { msg: "failed to stat executable: ${std.text.show(err)}" }
+        }
+        if bin_exists {
+            let bin_bytes = try {
+                std.sys.Fs.read(binary_path)?
+            } catch {
+                err => fail MachoError.IoError { msg: "failed to read executable: ${std.text.show(err)}" }
+            }
+            let info = parse_macho(bin_bytes)?
+            macho_opt = .Some(move info)
+        }
+    }
+
+    build_bundle_info(dict, app_dir, binary_path, macho_opt)
+}
+
+priv fn extract_ipa_app_prefix(entry_path: str) -> Option<str> {
+    if !entry_path.starts_with("Payload/") || !entry_path.ends_with(".app/Info.plist") {
+        return .None
+    }
+    // Strip trailing "/Info.plist" (11 bytes).
+    let prefix_len = entry_path.len() - 11u64
+    let prefix = std.bytes.Bytes.with_capacity(prefix_len)
+    let i = 0u64
+    while i < prefix_len {
+        let ch = entry_path.byte(i)
+        // Must have no extra '/' after "Payload/" (index 8..prefix_len).
+        if i >= 8u64 && ch == 47u8 {
+            return .None
+        }
+        prefix.push_byte(ch)
+        i = i + 1u64
+    }
+    .Some(prefix.into_str_lossy())
+}
+
+/// Inspects an `.ipa` archive in memory using `zip.Archive.from_bytes`, locating
+/// `Payload/*.app/Info.plist` and its Mach-O executable and parsing both without touching disk.
+pub fn inspect_ipa(ipa_bytes: [u8]) -> (bloodsim.types.AppBundleInfo, MachoInfo) fails { MachoError } {
+    let archive = try {
+        zip.Archive.from_bytes(ipa_bytes)?
+    } catch {
+        err => fail MachoError.ZipError { msg: "invalid ipa zip archive: ${std.text.show(err)}" }
+    }
+
+    let entries = archive.entries()
+    let plist_entry_path = ""
+    let app_prefix = ""
+    let i = 0u64
+    while i < entries.len() {
+        match extract_ipa_app_prefix(entries[i].path) {
+            .Some(pref) => {
+                plist_entry_path = entries[i].path.clone()
+                app_prefix = move pref
+                break
+            }
+            .None => ()
+        }
+        i = i + 1u64
+    }
+
+    if plist_entry_path.is_empty() {
+        fail MachoError.BundleError { msg: "no Payload/*.app/Info.plist found in ipa" }
+    }
+
+    let opts = zip.Options.default()
+    let plist_bytes = try {
+        archive.bytes(plist_entry_path, opts)?
+    } catch {
+        err => fail MachoError.ZipError { msg: "failed to extract Info.plist from ipa: ${std.text.show(err)}" }
+    }
+
+    let dict = parse_plist(plist_bytes)?
+    let executable = dict_get_or(dict, "CFBundleExecutable", "")
+    if executable.is_empty() {
+        fail MachoError.BundleError { msg: "Info.plist missing CFBundleExecutable" }
+    }
+
+    let exec_path = "${app_prefix}/${executable}"
+    let exec_bytes = try {
+        archive.bytes(exec_path, opts)?
+    } catch {
+        err => fail MachoError.ZipError { msg: "failed to extract executable ${exec_path} from ipa: ${std.text.show(err)}" }
+    }
+
+    let macho_info = parse_macho(exec_bytes)?
+    let bundle_info = build_bundle_info(dict, app_prefix, exec_path, .Some(macho_info.clone()))
+    (move bundle_info, move macho_info)
+}

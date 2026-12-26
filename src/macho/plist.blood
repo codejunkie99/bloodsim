@@ -1,0 +1,570 @@
+namespace bloodsim.macho
+
+@derive(Eq, Show, std.Json)
+pub struct PlistEntry {
+    pub key: str = ""
+    pub value: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlistDict {
+    pub entries: Vec<PlistEntry> = []
+}
+
+/// Looks up a key in a `PlistDict`, returning its string value if present.
+pub fn PlistDict.get(d: PlistDict, key: str) -> Option<str> {
+    let i = 0u64
+    while i < d.entries.len() {
+        if d.entries[i].key == key {
+            return .Some(d.entries[i].value.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct BplistCtx {
+    offset_int_size: u64
+    object_ref_size: u64
+    num_objects: u64
+    top_object: u64
+    offset_table_offset: u64
+}
+
+@derive(Copy)
+priv struct CountAndPos {
+    count: u64
+    pos: u64
+}
+
+priv fn is_bplist_header(bytes: [u8]) -> bool {
+    if bytes.len() < 8u64 {
+        return false
+    }
+    bytes[0u64] == 98u8 &&
+    bytes[1u64] == 112u8 &&
+    bytes[2u64] == 108u8 &&
+    bytes[3u64] == 105u8 &&
+    bytes[4u64] == 115u8 &&
+    bytes[5u64] == 116u8 &&
+    bytes[6u64] == 48u8 &&
+    bytes[7u64] == 48u8
+}
+
+priv fn bplist_read_be_u64(bytes: [u8], at: u64, size: u64) -> u64 fails { MachoError } {
+    if size == 0u64 || size > 8u64 {
+        fail MachoError.PlistError { msg: "invalid bplist integer width" }
+    }
+    if at > bytes.len() || size > bytes.len() - at {
+        fail MachoError.Truncated { at: at, need: size }
+    }
+    let val = 0u64
+    let i = 0u64
+    while i < size {
+        val = (val << 8u64) | bytes[at + i].to_u64()
+        i = i + 1u64
+    }
+    val
+}
+
+priv fn bplist_obj_offset(bytes: [u8], ctx: BplistCtx, idx: u64) -> u64 fails { MachoError } {
+    if idx >= ctx.num_objects {
+        fail MachoError.PlistError { msg: "bplist object index out of range" }
+    }
+    let entry_at = ctx.offset_table_offset + idx * ctx.offset_int_size
+    let off = bplist_read_be_u64(bytes, entry_at, ctx.offset_int_size)?
+    if off < 8u64 || off >= ctx.offset_table_offset {
+        fail MachoError.PlistError { msg: "bplist object offset out of range" }
+    }
+    off
+}
+
+priv fn bplist_read_count(bytes: [u8], at: u64, lo: u8) -> CountAndPos fails { MachoError } {
+    if lo < 15u8 {
+        return CountAndPos { count: lo.to_u64(), pos: at }
+    }
+    if at >= bytes.len() {
+        fail MachoError.Truncated { at: at, need: 1u64 }
+    }
+    let int_marker = bytes[at]
+    if (int_marker >> 4u8) != 1u8 {
+        fail MachoError.PlistError { msg: "expected integer marker for extended bplist length" }
+    }
+    let exp = int_marker & 0x0Fu8
+    if exp > 3u8 {
+        fail MachoError.PlistError { msg: "unsupported extended length width in bplist" }
+    }
+    let nbytes = 1u64 << exp.to_u64()
+    let count = bplist_read_be_u64(bytes, at + 1u64, nbytes)?
+    CountAndPos { count: count, pos: at + 1u64 + nbytes }
+}
+
+priv fn bplist_format_signed_u64(raw: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    if (raw >> 63u64) == 0u64 {
+        out.push_u64(raw)
+        return out.into_str_lossy()
+    }
+    if raw == 0x8000000000000000u64 {
+        return "-9223372036854775808"
+    }
+    let mag = (0xFFFFFFFFFFFFFFFFu64 - raw) + 1u64
+    out.push_byte(45u8)
+    out.push_u64(mag)
+    out.into_str_lossy()
+}
+
+priv fn bplist_decode_f64(bits: u64) -> str {
+    let neg = (bits >> 63u64) != 0u64
+    let exp_bits = (bits >> 52u64) & 0x7FFu64
+    let frac = bits & 0x000FFFFFFFFFFFFFu64
+    if exp_bits == 0x7FFu64 {
+        if frac != 0u64 { return "NaN" }
+        if neg { return "-inf" }
+        return "inf"
+    }
+    if exp_bits == 0u64 && frac == 0u64 {
+        return "0"
+    }
+    let mant: f64 = if exp_bits == 0u64 {
+        frac.to_f64() * std.f64.exp2(-1074.0f64)
+    } else {
+        let scale = exp_bits.to_i64() - 1023i64
+        (1.0f64 + frac.to_f64() * std.f64.exp2(-52.0f64)) * std.f64.exp2(scale.to_f64())
+    }
+    let val = if neg { -mant } else { mant }
+    std.text.show(val)
+}
+
+priv fn bplist_decode_f32(bits: u32) -> str {
+    let neg = (bits >> 31u32) != 0u32
+    let exp_bits = (bits >> 23u32) & 0xFFu32
+    let frac = bits & 0x007FFFFFu32
+    if exp_bits == 0xFFu32 {
+        if frac != 0u32 { return "NaN" }
+        if neg { return "-inf" }
+        return "inf"
+    }
+    if exp_bits == 0u32 && frac == 0u32 {
+        return "0"
+    }
+    let mant: f64 = if exp_bits == 0u32 {
+        frac.to_f64() * std.f64.exp2(-149.0f64)
+    } else {
+        let scale = exp_bits.to_i64() - 127i64
+        (1.0f64 + frac.to_f64() * std.f64.exp2(-23.0f64)) * std.f64.exp2(scale.to_f64())
+    }
+    let val = if neg { -mant } else { mant }
+    std.text.show(val)
+}
+
+priv fn bplist_decode_ascii(bytes: [u8], start: u64, count: u64) -> str fails { MachoError } {
+    if start > bytes.len() || count > bytes.len() - start {
+        fail MachoError.Truncated { at: start, need: count }
+    }
+    let out = std.bytes.Bytes.with_capacity(count)
+    let i = 0u64
+    while i < count {
+        out.push_byte(bytes[start + i])
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn bplist_decode_utf16be(bytes: [u8], start: u64, units: u64) -> str fails { MachoError } {
+    if units > 0x3FFFFFFFu64 {
+        fail MachoError.PlistError { msg: "utf16 string too large" }
+    }
+    let byte_len = units * 2u64
+    if start > bytes.len() || byte_len > bytes.len() - start {
+        fail MachoError.Truncated { at: start, need: byte_len }
+    }
+    let out = std.bytes.Bytes.with_capacity(units)
+    let i = 0u64
+    while i < units {
+        let b0 = bytes[start + i * 2u64].to_u32()
+        let b1 = bytes[start + i * 2u64 + 1u64].to_u32()
+        let u = (b0 << 8u32) | b1
+        if u >= 0xD800u32 && u <= 0xDBFFu32 && i + 1u64 < units {
+            let n0 = bytes[start + (i + 1u64) * 2u64].to_u32()
+            let n1 = bytes[start + (i + 1u64) * 2u64 + 1u64].to_u32()
+            let u2 = (n0 << 8u32) | n1
+            if u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
+                let cp = 0x10000u32 + ((u - 0xD800u32) << 10u32) + (u2 - 0xDC00u32)
+                out.push_scalar(cp)
+                i = i + 2u64
+                continue
+            }
+        }
+        if u >= 0xD800u32 && u <= 0xDFFFu32 {
+            out.push_scalar(0xFFFDu32)
+        } else {
+            out.push_scalar(u)
+        }
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn bplist_decode_object(bytes: [u8], ctx: BplistCtx, idx: u64, depth: u32) -> str fails { MachoError } {
+    if depth > 16u32 {
+        return "..."
+    }
+    let off = bplist_obj_offset(bytes, ctx, idx)?
+    let marker = bytes[off]
+    let hi = (marker >> 4u8) & 0x0Fu8
+    let lo = marker & 0x0Fu8
+
+    if hi == 0u8 {
+        if lo == 8u8 { return "false" }
+        if lo == 9u8 { return "true" }
+        return ""
+    }
+    if hi == 1u8 {
+        if lo <= 3u8 {
+            let nbytes = 1u64 << lo.to_u64()
+            let raw = bplist_read_be_u64(bytes, off + 1u64, nbytes)?
+            if nbytes == 8u64 {
+                return bplist_format_signed_u64(raw)
+            }
+            let out = std.bytes.Bytes.new()
+            out.push_u64(raw)
+            return out.into_str_lossy()
+        }
+        if lo == 4u8 {
+            // 16-byte integer: use low 8 bytes as signed integer fallback.
+            let raw_lo = bplist_read_be_u64(bytes, off + 9u64, 8u64)?
+            return bplist_format_signed_u64(raw_lo)
+        }
+        fail MachoError.PlistError { msg: "unsupported bplist integer size" }
+    }
+    if hi == 2u8 {
+        if lo == 2u8 {
+            let bits = bplist_read_be_u64(bytes, off + 1u64, 4u64)?.to_u32()
+            return bplist_decode_f32(bits)
+        }
+        if lo == 3u8 {
+            let bits = bplist_read_be_u64(bytes, off + 1u64, 8u64)?
+            return bplist_decode_f64(bits)
+        }
+        fail MachoError.PlistError { msg: "unsupported bplist real size" }
+    }
+    if hi == 3u8 {
+        if lo != 3u8 {
+            fail MachoError.PlistError { msg: "unsupported bplist date size" }
+        }
+        let bits = bplist_read_be_u64(bytes, off + 1u64, 8u64)?
+        return bplist_decode_f64(bits)
+    }
+    if hi == 4u8 {
+        let cp = bplist_read_count(bytes, off + 1u64, lo)?
+        if cp.pos > bytes.len() || cp.count > bytes.len() - cp.pos {
+            fail MachoError.Truncated { at: cp.pos, need: cp.count }
+        }
+        let out = std.bytes.Bytes.new()
+        let limit = if cp.count > 64u64 { 64u64 } else { cp.count }
+        let i = 0u64
+        while i < limit {
+            out.push_hex(bytes[cp.pos + i].to_u64(), 2u64, .Lower)
+            i = i + 1u64
+        }
+        return out.into_str_lossy()
+    }
+    if hi == 5u8 || hi == 7u8 {
+        let cp = bplist_read_count(bytes, off + 1u64, lo)?
+        return bplist_decode_ascii(bytes, cp.pos, cp.count)?
+    }
+    if hi == 6u8 {
+        let cp = bplist_read_count(bytes, off + 1u64, lo)?
+        return bplist_decode_utf16be(bytes, cp.pos, cp.count)?
+    }
+    if hi == 8u8 {
+        let nbytes = lo.to_u64() + 1u64
+        let raw = bplist_read_be_u64(bytes, off + 1u64, nbytes)?
+        let out = std.bytes.Bytes.new()
+        out.push_u64(raw)
+        return out.into_str_lossy()
+    }
+    if hi == 10u8 || hi == 12u8 {
+        let cp = bplist_read_count(bytes, off + 1u64, lo)?
+        if cp.pos > bytes.len() || cp.count > (bytes.len() - cp.pos) / ctx.object_ref_size {
+            fail MachoError.Truncated { at: cp.pos, need: cp.count * ctx.object_ref_size }
+        }
+        let parts: Vec<str> = []
+        let i = 0u64
+        while i < cp.count {
+            let item_ref = bplist_read_be_u64(bytes, cp.pos + i * ctx.object_ref_size, ctx.object_ref_size)?
+            let item = bplist_decode_object(bytes, ctx, item_ref, depth + 1u32)?
+            parts.push(move item)
+            i = i + 1u64
+        }
+        return std.text.join(parts, ",")
+    }
+    if hi == 13u8 {
+        let cp = bplist_read_count(bytes, off + 1u64, lo)?
+        let total_refs = cp.count * 2u64
+        if cp.pos > bytes.len() || total_refs > (bytes.len() - cp.pos) / ctx.object_ref_size {
+            fail MachoError.Truncated { at: cp.pos, need: total_refs * ctx.object_ref_size }
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_byte(123u8)
+        let i = 0u64
+        while i < cp.count {
+            if i > 0u64 {
+                out.push_byte(44u8)
+            }
+            let kref = bplist_read_be_u64(bytes, cp.pos + i * ctx.object_ref_size, ctx.object_ref_size)?
+            let vref = bplist_read_be_u64(bytes, cp.pos + (cp.count + i) * ctx.object_ref_size, ctx.object_ref_size)?
+            let k = bplist_decode_object(bytes, ctx, kref, depth + 1u32)?
+            let v = bplist_decode_object(bytes, ctx, vref, depth + 1u32)?
+            out.push_str(k)
+            out.push_byte(61u8)
+            out.push_str(v)
+            i = i + 1u64
+        }
+        out.push_byte(125u8)
+        return out.into_str_lossy()
+    }
+
+    fail MachoError.PlistError { msg: "unknown bplist object marker" }
+}
+
+priv fn parse_bplist(bytes: [u8]) -> PlistDict fails { MachoError } {
+    if bytes.len() < 40u64 {
+        fail MachoError.Truncated { at: 0u64, need: 40u64 }
+    }
+    let trailer = bytes.len() - 32u64
+    let offset_int_size = bytes[trailer + 6u64].to_u64()
+    let object_ref_size = bytes[trailer + 7u64].to_u64()
+    if offset_int_size == 0u64 || offset_int_size > 8u64 {
+        fail MachoError.PlistError { msg: "invalid bplist offset_int_size" }
+    }
+    if object_ref_size == 0u64 || object_ref_size > 8u64 {
+        fail MachoError.PlistError { msg: "invalid bplist object_ref_size" }
+    }
+
+    let num_objects = bplist_read_be_u64(bytes, trailer + 8u64, 8u64)?
+    let top_object = bplist_read_be_u64(bytes, trailer + 16u64, 8u64)?
+    let offset_table_offset = bplist_read_be_u64(bytes, trailer + 24u64, 8u64)?
+
+    if num_objects == 0u64 || top_object >= num_objects {
+        fail MachoError.PlistError { msg: "invalid bplist top_object or num_objects" }
+    }
+    if offset_table_offset < 8u64 || offset_table_offset > trailer {
+        fail MachoError.PlistError { msg: "invalid bplist offset_table_offset" }
+    }
+    let avail = trailer - offset_table_offset
+    if num_objects > avail / offset_int_size {
+        fail MachoError.PlistError { msg: "bplist offset table exceeds trailer" }
+    }
+
+    let ctx = BplistCtx {
+        offset_int_size: offset_int_size
+        object_ref_size: object_ref_size
+        num_objects: num_objects
+        top_object: top_object
+        offset_table_offset: offset_table_offset
+    }
+
+    let top_off = bplist_obj_offset(bytes, ctx, ctx.top_object)?
+    let marker = bytes[top_off]
+    let hi = (marker >> 4u8) & 0x0Fu8
+    let lo = marker & 0x0Fu8
+    if hi != 13u8 {
+        fail MachoError.PlistError { msg: "bplist top-level object is not a dict" }
+    }
+
+    let cp = bplist_read_count(bytes, top_off + 1u64, lo)?
+    let total_refs = cp.count * 2u64
+    if cp.pos > bytes.len() || total_refs > (bytes.len() - cp.pos) / ctx.object_ref_size {
+        fail MachoError.Truncated { at: cp.pos, need: total_refs * ctx.object_ref_size }
+    }
+
+    let entries: Vec<PlistEntry> = []
+    let i = 0u64
+    while i < cp.count {
+        let key_ref = bplist_read_be_u64(bytes, cp.pos + i * ctx.object_ref_size, ctx.object_ref_size)?
+        let val_ref = bplist_read_be_u64(bytes, cp.pos + (cp.count + i) * ctx.object_ref_size, ctx.object_ref_size)?
+        let key = bplist_decode_object(bytes, ctx, key_ref, 0u32)?
+        let val = bplist_decode_object(bytes, ctx, val_ref, 0u32)?
+        entries.push(PlistEntry { key: move key, value: move val })
+        i = i + 1u64
+    }
+
+    PlistDict { entries: move entries }
+}
+
+priv fn slice_to_str(xs: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(xs.len())
+    b.push_bytes(xs)
+    b.into_str_lossy()
+}
+
+priv fn parse_xml_plist(bytes: [u8]) -> PlistDict fails { MachoError } {
+    if bytes.len() == 0u64 {
+        fail MachoError.PlistError { msg: "empty plist" }
+    }
+    let scanner = xml.Scanner.new()
+    scanner.push(bytes)
+    scanner.finish()
+
+    let entries: Vec<PlistEntry> = []
+    let saw_dict = false
+    let dict_depth = 0u32
+    let array_depth = 0u32
+    let pending_key = ""
+    let has_key = false
+    let in_tag = ""
+    let text_buf = std.bytes.Bytes.new()
+    let array_items: Vec<str> = []
+
+    while true {
+        let step = try {
+            scanner.next()?
+        } catch {
+            err => fail MachoError.PlistError { msg: std.text.show(err) }
+        }
+        match step {
+            .Eof => break
+            .NeedMore => break
+            .Token { token } => {
+                let buf = scanner.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let tag = slice_to_str(token.local(buf))
+                        if tag == "dict" {
+                            saw_dict = true
+                            dict_depth = dict_depth + 1u32
+                            if dict_depth == 2u32 && array_depth == 0u32 && has_key {
+                                entries.push(PlistEntry { key: pending_key.clone(), value: "{...}" })
+                                has_key = false
+                            }
+                        } else if tag == "array" {
+                            array_depth = array_depth + 1u32
+                            if dict_depth == 1u32 && array_depth == 1u32 {
+                                array_items.clear()
+                            }
+                        } else if dict_depth == 1u32 && array_depth == 0u32 {
+                            if tag == "key" || tag == "string" || tag == "integer" || tag == "real" || tag == "date" || tag == "data" || tag == "true" || tag == "false" {
+                                in_tag = move tag
+                                text_buf.clear()
+                            }
+                        } else if dict_depth == 1u32 && array_depth == 1u32 {
+                            if tag == "string" || tag == "integer" || tag == "real" || tag == "date" || tag == "true" || tag == "false" {
+                                in_tag = move tag
+                                text_buf.clear()
+                            }
+                        }
+                    }
+                    .EmptyTag => {
+                        let tag = slice_to_str(token.local(buf))
+                        if tag == "dict" {
+                            saw_dict = true
+                            if dict_depth == 1u32 && array_depth == 0u32 && has_key {
+                                entries.push(PlistEntry { key: pending_key.clone(), value: "{}" })
+                                has_key = false
+                            }
+                        } else if dict_depth == 1u32 && array_depth == 0u32 && has_key {
+                            if tag == "true" {
+                                entries.push(PlistEntry { key: pending_key.clone(), value: "true" })
+                                has_key = false
+                            } else if tag == "false" {
+                                entries.push(PlistEntry { key: pending_key.clone(), value: "false" })
+                                has_key = false
+                            } else if tag == "string" || tag == "array" || tag == "data" {
+                                entries.push(PlistEntry { key: pending_key.clone(), value: "" })
+                                has_key = false
+                            }
+                        } else if dict_depth == 1u32 && array_depth == 1u32 {
+                            if tag == "true" {
+                                array_items.push("true")
+                            } else if tag == "false" {
+                                array_items.push("false")
+                            } else if tag == "string" {
+                                array_items.push("")
+                            }
+                        }
+                    }
+                    .Text => {
+                        if !in_tag.is_empty() {
+                            xml.decode_into(token.content(buf), mut text_buf)
+                        }
+                    }
+                    .Cdata => {
+                        if !in_tag.is_empty() {
+                            text_buf.push_bytes(token.content(buf))
+                        }
+                    }
+                    .EndTag => {
+                        let tag = slice_to_str(token.local(buf))
+                        if tag == "dict" {
+                            if dict_depth > 0u32 {
+                                dict_depth = dict_depth - 1u32
+                            }
+                        } else if tag == "array" {
+                            if dict_depth == 1u32 && array_depth == 1u32 && has_key {
+                                let joined = std.text.join(array_items, ",")
+                                entries.push(PlistEntry { key: pending_key.clone(), value: move joined })
+                                has_key = false
+                            }
+                            if array_depth > 0u32 {
+                                array_depth = array_depth - 1u32
+                            }
+                        } else if dict_depth == 1u32 && array_depth == 0u32 && !in_tag.is_empty() && in_tag == tag {
+                            let raw = slice_to_str(text_buf.view_of())
+                            if tag == "key" {
+                                pending_key = move raw
+                                has_key = true
+                            } else if has_key {
+                                let val = if tag == "true" {
+                                    "true"
+                                } else if tag == "false" {
+                                    "false"
+                                } else if tag == "integer" || tag == "real" || tag == "date" || tag == "data" {
+                                    raw.trim()
+                                } else {
+                                    move raw
+                                }
+                                entries.push(PlistEntry { key: pending_key.clone(), value: move val })
+                                has_key = false
+                            }
+                            in_tag = ""
+                            text_buf.clear()
+                        } else if dict_depth == 1u32 && array_depth == 1u32 && !in_tag.is_empty() && in_tag == tag {
+                            let raw = slice_to_str(text_buf.view_of())
+                            let item = if tag == "true" {
+                                "true"
+                            } else if tag == "false" {
+                                "false"
+                            } else if tag == "integer" || tag == "real" || tag == "date" {
+                                raw.trim()
+                            } else {
+                                move raw
+                            }
+                            array_items.push(move item)
+                            in_tag = ""
+                            text_buf.clear()
+                        }
+                    }
+                    .Comment => ()
+                    .Pi => ()
+                    .Declaration => ()
+                }
+            }
+        }
+    }
+
+    if !saw_dict {
+        fail MachoError.PlistError { msg: "xml plist does not contain a <dict>" }
+    }
+    PlistDict { entries: move entries }
+}
+
+/// Parses either an Apple Binary Plist (`bplist00`) or an Apple XML Plist into a `PlistDict`.
+pub fn parse_plist(bytes: [u8]) -> PlistDict fails { MachoError } {
+    if is_bplist_header(bytes) {
+        return parse_bplist(bytes)?
+    }
+    parse_xml_plist(bytes)?
+}
