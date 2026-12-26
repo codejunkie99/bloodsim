@@ -32,6 +32,53 @@ priv struct SwiftArgs {
     pub source: str = ""
 }
 
+@derive(std.Json)
+priv struct AppleDeviceArgs {
+    pub device: str = ""
+}
+
+@derive(std.Json)
+priv struct AppleTapArgs {
+    pub device: str = ""
+    pub target: str = ""
+    pub nx: f64 = -1.0f64
+    pub ny: f64 = -1.0f64
+    pub x: f64 = -1.0f64
+    pub y: f64 = -1.0f64
+}
+
+@derive(std.Json)
+priv struct AppleTypeArgs {
+    pub device: str = ""
+    pub text: str = ""
+}
+
+@derive(std.Json)
+priv struct AppleButtonArgs {
+    pub device: str = ""
+    pub name: str = ""
+}
+
+@derive(std.Json)
+priv struct AppleLaunchArgs {
+    pub device: str = ""
+    pub bundle_id: str = ""
+}
+
+@derive(std.Json)
+priv struct AppleInstallArgs {
+    pub device: str = ""
+    pub app_path: str = ""
+}
+
+@derive(std.Json)
+priv struct AppleScreenshotArgs {
+    pub device: str = ""
+    pub path: str = "/tmp/bloodsim_apple_mcp.png"
+    pub framed: bool = false
+    pub div: u32 = 2u32
+}
+
 priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
     let empty_schema = mcp.Schema.empty_object()
     let tap_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"}}}")?
@@ -40,6 +87,14 @@ priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
     let shot_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}")?
     let inspect_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}")?
     let swift_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"source\":{\"type\":\"string\"}},\"required\":[\"source\"]}")?
+
+    let apple_ax_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"device\":{\"type\":\"string\",\"description\":\"Optional Apple iOS device name or UDID (defaults to active running device)\"}}}")?
+    let apple_tap_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"device\":{\"type\":\"string\"},\"target\":{\"type\":\"string\",\"description\":\"SIMAX target (@eN ref, exact label, or label substring)\"},\"nx\":{\"type\":\"number\",\"description\":\"Normalized X coordinate (0.0..1.0)\"},\"ny\":{\"type\":\"number\",\"description\":\"Normalized Y coordinate (0.0..1.0)\"},\"x\":{\"type\":\"number\",\"description\":\"Logical iOS point X coordinate\"},\"y\":{\"type\":\"number\",\"description\":\"Logical iOS point Y coordinate\"}}}")?
+    let apple_type_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"device\":{\"type\":\"string\"},\"text\":{\"type\":\"string\",\"description\":\"US-ASCII text (supports newline, tab, backspace) to type over SIMHID\"}},\"required\":[\"text\"]}")?
+    let apple_button_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"device\":{\"type\":\"string\"},\"name\":{\"type\":\"string\",\"description\":\"Hardware button or action: home, lock, volup, voldown, side, action, rotate_left, rotate_right, shake, portrait, landscapeLeft, landscapeRight\"}},\"required\":[\"name\"]}")?
+    let apple_launch_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"device\":{\"type\":\"string\"},\"bundle_id\":{\"type\":\"string\",\"description\":\"iOS bundle identifier (e.g. com.apple.Preferences, com.bloodsim.bloodpulse, com.bloodsim.hyperpulse)\"}},\"required\":[\"bundle_id\"]}")?
+    let apple_install_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"device\":{\"type\":\"string\"},\"app_path\":{\"type\":\"string\",\"description\":\"Path to simulator .app bundle or .ipa archive to install\"}},\"required\":[\"app_path\"]}")?
+    let apple_shot_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"device\":{\"type\":\"string\"},\"path\":{\"type\":\"string\",\"description\":\"Destination PNG path (default: /tmp/bloodsim_apple_mcp.png)\"},\"framed\":{\"type\":\"boolean\",\"description\":\"Wrap screenshot inside Titanium iPhone 17 Pro hardware frame\"},\"div\":{\"type\":\"integer\",\"description\":\"Downscale divisor (1=full 3x, 2=half, default 2)\"}}}")?
 
     let tools: Vec<mcp.Tool> = [
         mcp.Tool.new("sim_snapshot", "Return the structured @e1..@eN accessibility tree of the active BloodSim iOS screen.", empty_schema.clone())
@@ -51,9 +106,60 @@ priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
         mcp.Tool.new("sim_inspect_macho", "Inspect a Mach-O 64-bit binary, Fat binary, .app bundle, or .ipa archive.", move inspect_schema)
         mcp.Tool.new("sim_run_arm64_demo", "Execute the pure-Blood ARM64 CPU + Darwin SVC + UIKit HLE demo binary and return stdout, cycle count, and UI tree summary.", empty_schema.clone())
         mcp.Tool.new("sim_verify", "Run BloodSim exhaustive finite-state formal verifiers (Device Lifecycle, Mach IPC, Guest VM W^X Memory).", empty_schema.clone())
-        mcp.Tool.new("sim_doctor", "Inspect host Linux toolchains (Blood, Swift 6.4, Clang, no-Xcode iOS SDK, Rust iOS, x86Sim).", move empty_schema)
+        mcp.Tool.new("sim_doctor", "Inspect host Linux toolchains (Blood, Swift 6.4, Clang, no-Xcode iOS SDK, Rust iOS, x86Sim).", empty_schema.clone())
+        mcp.Tool.new("apple_list", "Discover live Apple iOS 27.2 runtime devices via Blood-ported SIMFB/SIMHID, reporting model, runtime, HID readiness, frame seq, and home status.", move empty_schema)
+        mcp.Tool.new("apple_ax", "Query the live Apple iOS 27.2 UIKit/SwiftUI SIMAX accessibility tree (@e1..@eN with roles, labels, and frames).", move apple_ax_schema)
+        mcp.Tool.new("apple_tap", "Tap a live Apple iOS 27.2 element by SIMAX target (@eN/label), normalized (nx,ny), or logical points (x,y) over SIMHID.", move apple_tap_schema)
+        mcp.Tool.new("apple_type", "Type US-ASCII text into the live Apple iOS 27.2 simulator via Blood-ported USB HID Page 0x07 keymap.", move apple_type_schema)
+        mcp.Tool.new("apple_button", "Press a hardware button or trigger device orientation/shake on live Apple iOS 27.2 (home, lock, volup, voldown, side, action, rotate_left, rotate_right, shake).", move apple_button_schema)
+        mcp.Tool.new("apple_launch", "Launch an installed app by bundle identifier on a live Apple iOS 27.2 device.", move apple_launch_schema)
+        mcp.Tool.new("apple_install", "Install a built ARM64 simulator .app bundle (or .ipa) onto a live Apple iOS 27.2 device.", move apple_install_schema)
+        mcp.Tool.new("apple_screenshot", "Capture the live Apple iOS 27.2 SFBR shared-memory framebuffer ring directly to a PNG file (optionally wrapped in a Titanium iPhone bezel).", move apple_shot_schema)
     ]
     mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?
+}
+
+priv fn resolve_apple_device(
+    requested: str,
+    default_dev: str,
+) -> Option<bloodsim.x86sim.AppleDevice> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let devs = bloodsim.x86sim.discover_devices()
+    if devs.len() == 0u64 {
+        return .None
+    }
+    if requested != "" {
+        for d in devs {
+            if d.name == requested || d.udid == requested {
+                return .Some(d.clone())
+            }
+        }
+        return .None
+    }
+    if default_dev != "" && default_dev != "default" {
+        for d in devs {
+            if d.name == default_dev || d.udid == default_dev {
+                return .Some(d.clone())
+            }
+        }
+    }
+    for d in devs {
+        if d.running || d.frame_seq > 0u64 {
+            return .Some(d.clone())
+        }
+    }
+    .Some(devs[0u64].clone())
+}
+
+priv fn format_apple_ax_text(dev_name: str, nodes: Vec<bloodsim.types.AxNode>) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("Apple SIMAX tree on ${dev_name} (${nodes.len()} elements):\n")
+    for n in nodes {
+        let inter = if n.interactive { " [interactive]" } else { "" }
+        let val_part = if n.value != "" { " value=\"${n.value}\"" } else { "" }
+        let id_part = if n.identifier != "" { " id=${n.identifier}" } else { "" }
+        b.push_str("  ${n.ref_id} ${n.role} \"${n.label}\"${val_part}${id_part} frame=(${n.frame.x},${n.frame.y},${n.frame.w},${n.frame.h}) center=(${n.frame.center_x()},${n.frame.center_y()})${inter}\n")
+    }
+    b.finish()
 }
 
 priv fn flush_outbound(mut session: mcp.Session) needs { std.sys.Stdio } {
@@ -67,7 +173,11 @@ priv fn flush_outbound(mut session: mcp.Session) needs { std.sys.Stdio } {
     }
 }
 
-priv fn dispatch_tool(mut hub: bloodsim.hub.HubSession, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn dispatch_tool(
+    mut hub: bloodsim.hub.HubSession,
+    call: mcp.Tool.Call,
+    default_apple_dev: str,
+) -> mcp.Tool.Result needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if call.name == "sim_snapshot" {
         let snap = hub.snapshot()
         return mcp.Tool.Result.text(bloodsim.render.format_snapshot_text(snap))
@@ -146,6 +256,223 @@ priv fn dispatch_tool(mut hub: bloodsim.hub.HubSession, call: mcp.Tool.Call) -> 
         let st = bloodsim.build.detect_toolchains()
         return mcp.Tool.Result.text(bloodsim.build.format_toolchains(st))
     }
+
+    // ========================================================================
+    // Real Apple iOS 27.2 Runtime MCP Tools (Direct bloodsim.x86sim.* bridge)
+    // ========================================================================
+
+    if call.name == "apple_list" {
+        let devs = bloodsim.x86sim.discover_devices()
+        if devs.len() == 0u64 {
+            return mcp.Tool.Result.text("No Apple iOS runtime devices found under ~/.local/share/x86sim/var/.")
+        }
+        let b = std.text.Builder.new()
+        b.push_str("Apple iOS Runtime Devices (${devs.len()}):\n")
+        for d in devs {
+            let (hid_conn, hid_ready) = bloodsim.x86sim.ping_hid(d)
+            let is_tvos = bloodsim.x86sim.is_tvos_device(d.dir)
+            let fc_status = match bloodsim.x86sim.capture_latest_frame(d) {
+                .Some(fr) => {
+                    let st = bloodsim.x86sim.compute_stats(fr)
+                    let (is_home, summary) = bloodsim.x86sim.check_frame(st, "home", .None, is_tvos)
+                    "frame=${fr.width}x${fr.height} seq=${fr.seq} home=${is_home} ${summary}"
+                }
+                .None => "no-frame"
+            }
+            b.push_str("  ${d.name}  model=${d.model}  runtime=${d.runtime}  udid=${d.udid}\n")
+            b.push_str("    ring=${d.ring_path}  running=${d.running}  hid_conn=${hid_conn}  hid_ready=${hid_ready}\n")
+            b.push_str("    ${fc_status}\n")
+        }
+        return mcp.Tool.Result.text(b.finish())
+    }
+
+    if call.name == "apple_ax" {
+        let args = try { call.decode<AppleDeviceArgs>()? } catch { _ => AppleDeviceArgs {} }
+        let .Some(dev) = resolve_apple_device(args.device, default_apple_dev) else {
+            return mcp.Tool.Result.error("Apple iOS device not found: ${args.device}")
+        }
+        let nodes = bloodsim.x86sim.query_simax_tree(dev)
+        return mcp.Tool.Result.text(format_apple_ax_text(dev.name, nodes))
+    }
+
+    if call.name == "apple_tap" {
+        let args = try { call.decode<AppleTapArgs>()? } catch { _ => AppleTapArgs {} }
+        let .Some(dev) = resolve_apple_device(args.device, default_apple_dev) else {
+            return mcp.Tool.Result.error("Apple iOS device not found: ${args.device}")
+        }
+        if args.target != "" {
+            let (ok, desc, nx, ny) = bloodsim.x86sim.tap_ax_target(dev, args.target)
+            if ok {
+                return mcp.Tool.Result.text("SIMHID AX tap '${args.target}' -> ${desc} (${nx}, ${ny}) on ${dev.name}: ok")
+            }
+            return mcp.Tool.Result.error("SIMHID AX tap '${args.target}' failed on ${dev.name}: ${desc}")
+        }
+        if args.nx >= 0.0f64 && args.ny >= 0.0f64 {
+            let ok = bloodsim.x86sim.tap_normalized(dev, args.nx, args.ny)
+            if ok {
+                return mcp.Tool.Result.text("SIMHID tap (${args.nx}, ${args.ny}) on ${dev.name}: ok")
+            }
+            return mcp.Tool.Result.error("SIMHID tap (${args.nx}, ${args.ny}) failed on ${dev.name}")
+        }
+        if args.x >= 0.0f64 && args.y >= 0.0f64 {
+            let pt_w = 402.0f64
+            let pt_h = 874.0f64
+            if bloodsim.x86sim.read_ring_header_file(dev.ring_path) is .Some(hdr) {
+                if hdr.width > 0u32 && hdr.height > 0u32 {
+                    let scale = if hdr.width >= 1000u32 && hdr.height >= 2000u32 { 3.0f64 } else { 2.0f64 }
+                    pt_w = hdr.width.to_f64() / scale
+                    pt_h = hdr.height.to_f64() / scale
+                }
+            }
+            let nx = args.x / pt_w
+            let ny = args.y / pt_h
+            let ok = bloodsim.x86sim.tap_normalized(dev, nx, ny)
+            if ok {
+                return mcp.Tool.Result.text("SIMHID point tap (${args.x}, ${args.y}) -> (${nx}, ${ny}) on ${dev.name}: ok")
+            }
+            return mcp.Tool.Result.error("SIMHID point tap failed on ${dev.name}")
+        }
+        return mcp.Tool.Result.error("apple_tap requires target, (nx, ny), or (x, y)")
+    }
+
+    if call.name == "apple_type" {
+        let args = try { call.decode<AppleTypeArgs>()? } catch { _ => AppleTypeArgs {} }
+        let .Some(dev) = resolve_apple_device(args.device, default_apple_dev) else {
+            return mcp.Tool.Result.error("Apple iOS device not found: ${args.device}")
+        }
+        if args.text.len() == 0u64 {
+            return mcp.Tool.Result.error("apple_type requires non-empty text")
+        }
+        let .Some(lines) = bloodsim.x86sim.type_keys(args.text) else {
+            return mcp.Tool.Result.error("Unsupported non-US-ASCII character in text")
+        }
+        let count = lines.len()
+        let (ok, msg) = bloodsim.x86sim.send_hid_lines_paced(dev.hid_sock, lines, 25u64)
+        if ok {
+            return mcp.Tool.Result.text("SIMHID typed '${args.text}' (${count} key events) on ${dev.name}: ok ${msg}")
+        }
+        return mcp.Tool.Result.error("SIMHID type failed on ${dev.name}: ${msg}")
+    }
+
+    if call.name == "apple_button" {
+        let args = try { call.decode<AppleButtonArgs>()? } catch { _ => AppleButtonArgs {} }
+        let .Some(dev) = resolve_apple_device(args.device, default_apple_dev) else {
+            return mcp.Tool.Result.error("Apple iOS device not found: ${args.device}")
+        }
+        if args.name == "" {
+            return mcp.Tool.Result.error("apple_button requires name")
+        }
+        if args.name == "rotate_left" || args.name == "rotate-left" {
+            let (ok, msg) = bloodsim.x86sim.send_hid_lines(dev.hid_sock, [bloodsim.x86sim.fmt_rotate(true)])
+            return if ok {
+                mcp.Tool.Result.text("SIMHID rotate_left on ${dev.name}: ok ${msg}")
+            } else {
+                mcp.Tool.Result.error("SIMHID rotate_left failed on ${dev.name}: ${msg}")
+            }
+        }
+        if args.name == "rotate_right" || args.name == "rotate-right" {
+            let (ok, msg) = bloodsim.x86sim.send_hid_lines(dev.hid_sock, [bloodsim.x86sim.fmt_rotate(false)])
+            return if ok {
+                mcp.Tool.Result.text("SIMHID rotate_right on ${dev.name}: ok ${msg}")
+            } else {
+                mcp.Tool.Result.error("SIMHID rotate_right failed on ${dev.name}: ${msg}")
+            }
+        }
+        if args.name == "shake" {
+            let (ok, msg) = bloodsim.x86sim.send_hid_lines(dev.hid_sock, [bloodsim.x86sim.fmt_shake()])
+            return if ok {
+                mcp.Tool.Result.text("SIMHID shake on ${dev.name}: ok ${msg}")
+            } else {
+                mcp.Tool.Result.error("SIMHID shake failed on ${dev.name}: ${msg}")
+            }
+        }
+        if bloodsim.x86sim.orientation_name(args.name) is .Some(canon) {
+            let (ok, msg) = bloodsim.x86sim.send_hid_lines(dev.hid_sock, [bloodsim.x86sim.fmt_orientation(canon)])
+            return if ok {
+                mcp.Tool.Result.text("SIMHID orientation '${canon}' on ${dev.name}: ok ${msg}")
+            } else {
+                mcp.Tool.Result.error("SIMHID orientation failed on ${dev.name}: ${msg}")
+            }
+        }
+        let ok = bloodsim.x86sim.press_button(dev, args.name)
+        if ok {
+            return mcp.Tool.Result.text("SIMHID button '${args.name}' on ${dev.name}: ok")
+        }
+        return mcp.Tool.Result.error("SIMHID button '${args.name}' failed on ${dev.name}")
+    }
+
+    if call.name == "apple_launch" {
+        let args = try { call.decode<AppleLaunchArgs>()? } catch { _ => AppleLaunchArgs {} }
+        let .Some(dev) = resolve_apple_device(args.device, default_apple_dev) else {
+            return mcp.Tool.Result.error("Apple iOS device not found: ${args.device}")
+        }
+        if args.bundle_id == "" {
+            return mcp.Tool.Result.error("apple_launch requires bundle_id")
+        }
+        if args.bundle_id == "com.apple.springboard" {
+            let ok = bloodsim.x86sim.press_button(dev, "home")
+            return if ok {
+                mcp.Tool.Result.text("Returned ${dev.name} to SpringBoard Home screen.")
+            } else {
+                mcp.Tool.Result.error("Failed to return ${dev.name} to Home screen.")
+            }
+        }
+        let (ok, out, err) = bloodsim.x86sim.launch_app(dev.name, args.bundle_id)
+        if ok {
+            return mcp.Tool.Result.text("Launched ${args.bundle_id} on ${dev.name}\n${out}")
+        }
+        return mcp.Tool.Result.error("Launch ${args.bundle_id} failed on ${dev.name}: ${err} ${out}")
+    }
+
+    if call.name == "apple_install" {
+        let args = try { call.decode<AppleInstallArgs>()? } catch { _ => AppleInstallArgs {} }
+        let .Some(dev) = resolve_apple_device(args.device, default_apple_dev) else {
+            return mcp.Tool.Result.error("Apple iOS device not found: ${args.device}")
+        }
+        if args.app_path == "" {
+            return mcp.Tool.Result.error("apple_install requires app_path")
+        }
+        let (ok, out, err) = bloodsim.x86sim.install_app(dev.name, args.app_path)
+        if ok {
+            return mcp.Tool.Result.text("Installed ${args.app_path} onto ${dev.name}\n${out}")
+        }
+        return mcp.Tool.Result.error("Install ${args.app_path} failed on ${dev.name}: ${err} ${out}")
+    }
+
+    if call.name == "apple_screenshot" {
+        let args = try { call.decode<AppleScreenshotArgs>()? } catch { _ => AppleScreenshotArgs {} }
+        let .Some(dev) = resolve_apple_device(args.device, default_apple_dev) else {
+            return mcp.Tool.Result.error("Apple iOS device not found: ${args.device}")
+        }
+        let div = if args.div == 0u32 { 1u32 } else if args.div > 4u32 { 4u32 } else { args.div }
+        let .Some(fr) = bloodsim.x86sim.capture_latest_frame(dev) else {
+            return mcp.Tool.Result.error("No live Apple SFBR frame available on ${dev.name}")
+        }
+        let png = if args.framed {
+            let (rw, rh, rgba) = bloodsim.x86sim.frame_to_rgba(fr, 0u32, div)
+            let cr = if rw >= 1000u32 { 165.0f32 } else { 82.0f32 }
+            let (fw, fh, fpixels) = bloodsim.render.wrap_in_iphone_frame(rgba.view_of(), rw, rh, cr)
+            let rf = bloodsim.render.RenderedFrame {
+                width_px: fw
+                height_px: fh
+                pixels: move fpixels
+                snapshot: bloodsim.types.FrameSnapshot {}
+            }
+            bloodsim.render.encode_png(rf) ?? []
+        } else {
+            bloodsim.x86sim.frame_to_png(fr, 0u32, div) ?? []
+        }
+        if png.len() == 0u64 {
+            return mcp.Tool.Result.error("Apple screenshot PNG encoding failed")
+        }
+        try {
+            std.sys.Fs.write(args.path, png)?
+            return mcp.Tool.Result.text("Saved ${png.len()} bytes PNG (seq=${fr.seq}, ${fr.width}x${fr.height}, div=${div}, framed=${args.framed}) from ${dev.name} to ${args.path}")
+        } catch {
+            err => return mcp.Tool.Result.error("Screenshot write failed: ${err}")
+        }
+    }
+
     mcp.Tool.Result.error("Unknown tool: ${call.name}")
 }
 
@@ -159,7 +486,7 @@ pub fn serve_mcp(device_name: str) -> u8 needs { std.sys.Clock, std.sys.Env, std
         }
     }
     let session = try {
-        mcp.Session.new(mcp.Session.Config.new("bloodsim", "0.1.0"), move catalog)?
+        mcp.Session.new(mcp.Session.Config.new("bloodsim", "0.2.0"), move catalog)?
     } catch {
         err => {
             std.sys.Stdio.eprintln("MCP session init failed: ${err}")
@@ -193,7 +520,7 @@ pub fn serve_mcp(device_name: str) -> u8 needs { std.sys.Clock, std.sys.Env, std
                     match move ev {
                         .Some(.CallTool { call }) => {
                             let cid = call.id
-                            let res = dispatch_tool(mut hub, call)
+                            let res = dispatch_tool(mut hub, call, device_name)
                             let _ = session.reply_tool(cid, move res)
                         }
                         _ => ()
@@ -212,4 +539,49 @@ pub fn serve_mcp(device_name: str) -> u8 needs { std.sys.Clock, std.sys.Env, std
         }
     }
     0u8
+}
+
+// ============================================================================
+// MCP Server Unit Tests (Verify all 10 sim_* + 8 apple_* tools via tools/list)
+// ============================================================================
+
+test "mcp_catalog_exposes_all_18_tools_including_8_apple_tools" {
+    let catalog = build_catalog()?
+    let session = mcp.Session.new(mcp.Session.Config.new("bloodsim", "0.2.0"), move catalog)?
+
+    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}"
+    let _ = session.feed(std.bytes.of_str(init_req).view_of())
+    let _ = session.take_outbound()
+
+    let notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    let _ = session.feed(std.bytes.of_str(notif).view_of())
+    let _ = session.take_outbound()
+
+    let list_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"
+    let _ = session.feed(std.bytes.of_str(list_req).view_of())
+    let out = session.take_outbound()
+    std.test.assert_msg(out.len() >= 1u64, "tools/list produced a response")
+    let body = std.bytes.to_str(out[0u64].bytes.view_of()) ?? ""
+
+    // Original 10 BloodSim tools
+    std.test.assert_msg(body.contains("\"sim_snapshot\""), "has sim_snapshot")
+    std.test.assert_msg(body.contains("\"sim_tap\""), "has sim_tap")
+    std.test.assert_msg(body.contains("\"sim_type\""), "has sim_type")
+    std.test.assert_msg(body.contains("\"sim_launch\""), "has sim_launch")
+    std.test.assert_msg(body.contains("\"sim_hot_reload_swiftui\""), "has sim_hot_reload_swiftui")
+    std.test.assert_msg(body.contains("\"sim_screenshot\""), "has sim_screenshot")
+    std.test.assert_msg(body.contains("\"sim_inspect_macho\""), "has sim_inspect_macho")
+    std.test.assert_msg(body.contains("\"sim_run_arm64_demo\""), "has sim_run_arm64_demo")
+    std.test.assert_msg(body.contains("\"sim_verify\""), "has sim_verify")
+    std.test.assert_msg(body.contains("\"sim_doctor\""), "has sim_doctor")
+
+    // New 8 Apple iOS 27.2 runtime tools
+    std.test.assert_msg(body.contains("\"apple_list\""), "has apple_list")
+    std.test.assert_msg(body.contains("\"apple_ax\""), "has apple_ax")
+    std.test.assert_msg(body.contains("\"apple_tap\""), "has apple_tap")
+    std.test.assert_msg(body.contains("\"apple_type\""), "has apple_type")
+    std.test.assert_msg(body.contains("\"apple_button\""), "has apple_button")
+    std.test.assert_msg(body.contains("\"apple_launch\""), "has apple_launch")
+    std.test.assert_msg(body.contains("\"apple_install\""), "has apple_install")
+    std.test.assert_msg(body.contains("\"apple_screenshot\""), "has apple_screenshot")
 }

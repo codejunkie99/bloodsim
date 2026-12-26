@@ -1,0 +1,1180 @@
+namespace bloodsim.x86sim
+
+// Performance, AOT Cache Health, FD-Headroom Monitoring, SFBR Telemetry, and Warm-Standby
+// Systems Engineering module for real Apple iOS 27.2 devices (100% pure zero-unsafe Blood).
+
+/// Minimum free file descriptors on `fuse-overlayfs` / `darlingserver` required to launch
+/// a new iOS app without risking `dyld` failure (`errno=24 EMFILE`).
+pub const FD_LAUNCH_MIN_FREE: u64 = 180u64
+
+/// Target healthy free file descriptor headroom for sustained multi-app testing.
+pub const FD_HEALTHY_FREE: u64 = 400u64
+
+/// Open-FD danger watermark on a 4096-limit `fuse-overlayfs` instance.
+pub const FD_EMFILE_DANGER_USED: u64 = 4050u64
+
+/// Per-process open file descriptor usage and `RLIMIT_NOFILE` bounds read from `/proc/<pid>`.
+@derive(Eq, Show, std.Json)
+pub struct ProcFdInfo {
+    pub role: str = ""
+    pub pid: u64 = 0u64
+    pub used_fds: u64 = 0u64
+    pub soft_limit: u64 = 0u64
+    pub max_fds: u64 = 0u64
+    pub free_fds: u64 = 0u64
+}
+
+/// Device-level file descriptor headroom report across `fuse-overlayfs` and `darlingserver`.
+/// Top-level `used_fds`, `max_fds`, and `free_fds` reflect the tightest bottleneck process.
+@derive(Eq, Show, std.Json)
+pub struct FdHeadroom {
+    pub device: str = ""
+    pub found: bool = false
+    pub bottleneck_role: str = ""
+    pub bottleneck_pid: u64 = 0u64
+    pub used_fds: u64 = 0u64
+    pub max_fds: u64 = 0u64
+    pub free_fds: u64 = 0u64
+    pub fuse_pid: u64 = 0u64
+    pub fuse_used_fds: u64 = 0u64
+    pub fuse_max_fds: u64 = 0u64
+    pub fuse_free_fds: u64 = 0u64
+    pub darling_pid: u64 = 0u64
+    pub darling_used_fds: u64 = 0u64
+    pub darling_max_fds: u64 = 0u64
+    pub darling_free_fds: u64 = 0u64
+    pub safe_for_launch: bool = false
+    pub advice: str = ""
+}
+
+/// Parsed AOT translation image health from `x86sim aot --device <name> status`.
+@derive(Eq, Show, std.Json)
+pub struct AotHealth {
+    pub device: str = ""
+    pub image_name: str = ""
+    pub total_chunks: u64 = 0u64
+    pub current_chunks: u64 = 0u64
+    pub stale_chunks: u64 = 0u64
+    pub missing_chunks: u64 = 0u64
+    pub code_mb: u64 = 0u64
+    pub headroom_mb: u64 = 0u64
+    pub budget_mb: u64 = 0u64
+    pub training_profiles: u64 = 0u64
+    pub hot_blocks: u64 = 0u64
+    pub is_current: bool = false
+    pub top_stale: Vec<str> = []
+    pub raw_summary: str = ""
+}
+
+/// Live SFBR shared-memory framebuffer pipeline telemetry derived from `SimfbHeader` + `SimfbStats`.
+@derive(Eq, Show, std.Json)
+pub struct SimfbTelemetry {
+    pub device: str = ""
+    pub ring_path: str = ""
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub nslots: u32 = 0u32
+    pub slot_bytes: u32 = 0u32
+    pub seq: u64 = 0u64
+    pub presents: u64 = 0u64
+    pub copies: u64 = 0u64
+    pub skipped_identical: u64 = 0u64
+    pub superseded: u64 = 0u64
+    pub watchdog: u64 = 0u64
+    pub ready_at_submit: u64 = 0u64
+    pub gpu_waits: u64 = 0u64
+    pub avg_copy_us: f64 = 0.0
+    pub max_copy_us: f64 = 0.0
+    pub avg_gpu_us: f64 = 0.0
+    pub max_gpu_us: f64 = 0.0
+    pub avg_submit_us: f64 = 0.0
+    pub ring_mb: f64 = 0.0
+    pub writer_pid: u64 = 0u64
+}
+
+/// Outcome and timing of a warm-standby (`pause`/`resume`) or AOT maintenance operation.
+@derive(Eq, Show, std.Json)
+pub struct PerfActionResult {
+    pub ok: bool = false
+    pub device: str = ""
+    pub action: str = ""
+    pub method: str = ""
+    pub elapsed_ms: u64 = 0u64
+    pub message: str = ""
+}
+
+/// Combined device performance dashboard snapshot (serializable to JSON via `std.json.encode`).
+@derive(Eq, Show, std.Json)
+pub struct PerfReport {
+    pub device: str = ""
+    pub fd: FdHeadroom = FdHeadroom {}
+    pub aot: AotHealth = AotHealth {}
+    pub simfb: Option<SimfbTelemetry> = .None
+}
+
+// ============================================================================
+// Pure String & Numeric Parsing Helpers
+// ============================================================================
+
+priv fn pf_is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn pf_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn pf_is_all_digits(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if !pf_is_digit(s.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn pf_parse_u64(s: str) -> Option<u64> {
+    let t = s.trim()
+    let n = t.len()
+    if n == 0u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = t.byte(i)
+        if !pf_is_digit(b) {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+priv fn pf_find_from(hay: str, needle: str, start: u64) -> Option<u64> {
+    let hn = hay.len()
+    let nn = needle.len()
+    if nn == 0u64 {
+        return if start <= hn { .Some(start) } else { .None }
+    }
+    if start >= hn || hn - start < nn {
+        return .None
+    }
+    let lim = hn - nn
+    let i = start
+    while i <= lim {
+        let j: u64 = 0u64
+        let matched = true
+        while j < nn {
+            if hay.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn pf_split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && pf_is_ws(s.byte(i)) {
+            i += 1u64
+        }
+        let start = i
+        while i < n && !pf_is_ws(s.byte(i)) {
+            i += 1u64
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn pf_basename(path: str) -> str {
+    let n = path.len()
+    let last_slash: u64 = 0u64
+    let has_slash = false
+    let i: u64 = 0u64
+    while i < n {
+        if path.byte(i) == 47u8 {
+            last_slash = i + 1u64
+            has_slash = true
+        }
+        i += 1u64
+    }
+    if !has_slash {
+        return path.clone()
+    }
+    path[last_slash..n].clone()
+}
+
+/// Extract the unsigned integer immediately preceding `suffix` in `line`
+/// (e.g. `pf_u64_before("1729 chunks: 1480 up to date, 247 stale", " stale")` -> `Some(247)`).
+priv fn pf_u64_before(line: str, suffix: str) -> Option<u64> {
+    let .Some(pos) = pf_find_from(line, suffix, 0u64) else {
+        return .None
+    }
+    let end = pos
+    while end > 0u64 && pf_is_ws(line.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    let start = end
+    while start > 0u64 && pf_is_digit(line.byte(start - 1u64)) {
+        start -= 1u64
+    }
+    if start == end {
+        return .None
+    }
+    pf_parse_u64(line[start..end].clone())
+}
+
+/// Extract the first unsigned integer occurring after `prefix` in `line`.
+priv fn pf_u64_after(line: str, prefix: str) -> Option<u64> {
+    let .Some(pos) = pf_find_from(line, prefix, 0u64) else {
+        return .None
+    }
+    let n = line.len()
+    let i = pos + prefix.len()
+    while i < n && !pf_is_digit(line.byte(i)) {
+        i += 1u64
+    }
+    let start = i
+    while i < n && pf_is_digit(line.byte(i)) {
+        i += 1u64
+    }
+    if i == start {
+        return .None
+    }
+    pf_parse_u64(line[start..i].clone())
+}
+
+priv fn pf_is_token_boundary(b: u8) -> bool {
+    b == 0u8 || b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 44u8 || b == 46u8 || b == 47u8 || b == 34u8 || b == 39u8 || b == 58u8
+}
+
+priv fn pf_contains_bounded(hay: str, token: str) -> bool {
+    let hn = hay.len()
+    let tn = token.len()
+    if tn == 0u64 || hn < tn {
+        return false
+    }
+    let pos: u64 = 0u64
+    while pos + tn <= hn {
+        let .Some(hit) = pf_find_from(hay, token, pos) else {
+            return false
+        }
+        let left_ok = hit == 0u64 || pf_is_token_boundary(hay.byte(hit - 1u64))
+        let right_idx = hit + tn
+        let right_ok = right_idx == hn || pf_is_token_boundary(hay.byte(right_idx))
+        if left_ok && right_ok {
+            return true
+        }
+        pos = hit + 1u64
+    }
+    false
+}
+
+priv fn pf_bytes_cmdline_to_str(raw: Vec<u8>) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw[i]
+        if b == 0u8 {
+            out.push_byte(32u8)
+        } else if b >= 32u8 && b <= 126u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(32u8)
+        }
+        i += 1u64
+    }
+    let s = try {
+        std.bytes.to_str(out.view_of())?
+    } catch {
+        std.Malformed { .. } => ""
+    }
+    s.trim()
+}
+
+priv fn pf_fmt_f64(v: f64, decimals: u64) -> str {
+    std.text.fmt_f64_fixed(v, decimals)
+}
+
+// ============================================================================
+// 1. FD-Headroom Monitor (/proc/<pid>/fd vs /proc/<pid>/limits)
+// ============================================================================
+
+/// Parse Linux `/proc/<pid>/limits` text for the `Max open files` row.
+/// Returns `(soft_limit, hard_limit)`; returns `(0, 0)` if the row is absent.
+pub fn parse_proc_limits_nofile(limits_text: str) -> (u64, u64) {
+    let lines = limits_text.lines()
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if !line.starts_with("Max open files") {
+            continue
+        }
+        let rest = line[14u64..line.len()].trim()
+        let toks = pf_split_ws(rest)
+        if toks.len() < 2u64 {
+            return (0u64, 0u64)
+        }
+        let soft = if toks[0u64] == "unlimited" {
+            1048576u64
+        } else {
+            pf_parse_u64(toks[0u64]) ?? 0u64
+        }
+        let hard = if toks[1u64] == "unlimited" {
+            1048576u64
+        } else {
+            pf_parse_u64(toks[1u64]) ?? 0u64
+        }
+        return (soft, hard)
+    }
+    (0u64, 0u64)
+}
+
+/// Check whether a normalized process `cmdline` belongs to `role` (`fuse-overlayfs` or `darlingserver`)
+/// serving device `dev_name` (matches `argv[0]` basename AND bounded `a64prefix-<dev>` / `device-a64-<dev>`).
+pub fn cmdline_matches_device(cmdline: str, role: str, dev_name: str) -> bool {
+    let trimmed = cmdline.trim()
+    if trimmed.len() == 0u64 {
+        return false
+    }
+    let toks = pf_split_ws(trimmed)
+    if toks.len() == 0u64 {
+        return false
+    }
+    let argv0 = pf_basename(toks[0u64])
+    if argv0 != role {
+        return false
+    }
+    let name = dev_name.trim()
+    if name.len() == 0u64 || name == "default" {
+        return pf_contains_bounded(trimmed, "a64prefix") || pf_contains_bounded(trimmed, "device-a64")
+    }
+    let prefix_tok = "a64prefix-${name}"
+    let dev_tok = "device-a64-${name}"
+    pf_contains_bounded(trimmed, prefix_tok) || pf_contains_bounded(trimmed, dev_tok)
+}
+
+/// Compute device `FdHeadroom` from optional `fuse-overlayfs` and `darlingserver` measurements.
+/// Selects the tighter bottleneck (lowest `free_fds`), enforces `safe_for_launch = free_fds >= 180`,
+/// and attaches actionable remediation advice when headroom is low or critical.
+pub fn evaluate_fd_headroom(
+    dev_name: str,
+    fuse: Option<ProcFdInfo>,
+    darling: Option<ProcFdInfo>,
+) -> FdHeadroom {
+    let fuse_pid: u64 = 0u64
+    let fuse_used: u64 = 0u64
+    let fuse_max: u64 = 0u64
+    let fuse_free: u64 = 0u64
+    if fuse is .Some(f) {
+        fuse_pid = f.pid
+        fuse_used = f.used_fds
+        fuse_max = f.max_fds
+        fuse_free = f.free_fds
+    }
+
+    let darling_pid: u64 = 0u64
+    let darling_used: u64 = 0u64
+    let darling_max: u64 = 0u64
+    let darling_free: u64 = 0u64
+    if darling is .Some(d) {
+        darling_pid = d.pid
+        darling_used = d.used_fds
+        darling_max = d.max_fds
+        darling_free = d.free_fds
+    }
+
+    let bottleneck: Option<ProcFdInfo> = match (fuse, darling) {
+        (.Some(f), .Some(d)) => {
+            if f.free_fds <= d.free_fds { .Some(f.clone()) } else { .Some(d.clone()) }
+        }
+        (.Some(f), .None) => .Some(f.clone())
+        (.None, .Some(d)) => .Some(d.clone())
+        (.None, .None) => .None
+    }
+
+    let .Some(b) = bottleneck else {
+        return FdHeadroom {
+            device: dev_name.clone()
+            found: false
+            bottleneck_role: ""
+            bottleneck_pid: 0u64
+            used_fds: 0u64
+            max_fds: 0u64
+            free_fds: 0u64
+            fuse_pid: 0u64
+            fuse_used_fds: 0u64
+            fuse_max_fds: 0u64
+            fuse_free_fds: 0u64
+            darling_pid: 0u64
+            darling_used_fds: 0u64
+            darling_max_fds: 0u64
+            darling_free_fds: 0u64
+            safe_for_launch: false
+            advice: "Device '${dev_name}' has no running fuse-overlayfs or darlingserver process. Boot it with: x86sim start ${dev_name}"
+        }
+    }
+
+    let safe = b.free_fds >= FD_LAUNCH_MIN_FREE
+    let advice = if !safe {
+        "CRITICAL FD headroom on ${b.role} (pid ${b.pid}): ${b.used_fds}/${b.max_fds} open (${b.free_fds} free < ${FD_LAUNCH_MIN_FREE} required; dyld risks errno=24 EMFILE). Terminate idle apps, apply minimal features (`x86sim aot --device ${dev_name} features preset minimal`), or restart (`x86sim restart ${dev_name}`)."
+    } else if b.free_fds < FD_HEALTHY_FREE {
+        "LOW FD headroom on ${b.role} (pid ${b.pid}): ${b.used_fds}/${b.max_fds} open (${b.free_fds} free < ${FD_HEALTHY_FREE} target). Safe for a single launch, but terminate unused apps or restart with minimal features before launching heavy SwiftUI apps."
+    } else {
+        "Healthy FD headroom on ${b.role} (pid ${b.pid}): ${b.used_fds}/${b.max_fds} open (${b.free_fds} free >= ${FD_HEALTHY_FREE}). Safe for app launches."
+    }
+
+    FdHeadroom {
+        device: dev_name.clone()
+        found: true
+        bottleneck_role: b.role.clone()
+        bottleneck_pid: b.pid
+        used_fds: b.used_fds
+        max_fds: b.max_fds
+        free_fds: b.free_fds
+        fuse_pid: fuse_pid
+        fuse_used_fds: fuse_used
+        fuse_max_fds: fuse_max
+        fuse_free_fds: fuse_free
+        darling_pid: darling_pid
+        darling_used_fds: darling_used
+        darling_max_fds: darling_max
+        darling_free_fds: darling_free
+        safe_for_launch: safe
+        advice: move advice
+    }
+}
+
+priv fn pf_read_proc_fd_info(pid_str: str, pid: u64, role: str) -> Option<ProcFdInfo> needs { std.sys.Fs } {
+    let fd_entries = try {
+        std.sys.Fs.list("/proc/${pid_str}/fd")?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let used = fd_entries.len()
+    let lim_text = try {
+        std.sys.Fs.read_text("/proc/${pid_str}/limits")?
+    } catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let (soft, hard) = parse_proc_limits_nofile(lim_text)
+    let max_fds = if hard > 0u64 { hard } else { soft }
+    let free = if max_fds > used { max_fds - used } else { 0u64 }
+    .Some(ProcFdInfo {
+        role: role.clone()
+        pid: pid
+        used_fds: used
+        soft_limit: soft
+        max_fds: max_fds
+        free_fds: free
+    })
+}
+
+/// Inspect live `/proc/<pid>/fd` counts and `/proc/<pid>/limits` hard `Max open files`
+/// for the running `fuse-overlayfs` and `darlingserver` processes serving `dev_name`.
+pub fn inspect_fd_headroom(dev_name: str) -> FdHeadroom needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list("/proc")?
+    } catch {
+        std.sys.IoError { .. } => return evaluate_fd_headroom(dev_name, .None, .None)
+    }
+
+    let fuse_info: Option<ProcFdInfo> = .None
+    let darling_info: Option<ProcFdInfo> = .None
+
+    for entry in entries {
+        if !pf_is_all_digits(entry.name) {
+            continue
+        }
+        let .Some(pid) = pf_parse_u64(entry.name) else {
+            continue
+        }
+        let raw_cmd = try {
+            std.sys.Fs.read("/proc/${entry.name}/cmdline")?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        if raw_cmd.len() == 0u64 {
+            continue
+        }
+        let cmdline = pf_bytes_cmdline_to_str(raw_cmd)
+        if fuse_info.is_none() && cmdline_matches_device(cmdline, "fuse-overlayfs", dev_name) {
+            fuse_info = pf_read_proc_fd_info(entry.name, pid, "fuse-overlayfs")
+        } else if darling_info.is_none() && cmdline_matches_device(cmdline, "darlingserver", dev_name) {
+            darling_info = pf_read_proc_fd_info(entry.name, pid, "darlingserver")
+        }
+        if fuse_info.is_some() && darling_info.is_some() {
+            break
+        }
+    }
+
+    evaluate_fd_headroom(dev_name, fuse_info, darling_info)
+}
+
+// ============================================================================
+// 2. AOT Cache Health Parser & Inspector
+// ============================================================================
+
+priv fn pf_parse_aot_json(dev_name: str, json_text: str) -> AotHealth {
+    let raw = std.bytes.of_str(json_text)
+    let root = std.json.Cursor.new(raw.view_of())
+    let image_name = root.str_or("image", "") ?? ""
+    let image_current = root.bool_or("image_current", false) ?? false
+    let total = (root.i64_or("total", 0i64) ?? 0i64).to_u64()
+    let up_to_date = (root.i64_or("up_to_date", 0i64) ?? 0i64).to_u64()
+    let stale = (root.i64_or("stale", 0i64) ?? 0i64).to_u64()
+    let missing = (root.i64_or("missing", 0i64) ?? 0i64).to_u64()
+    let code_mb = (root.i64_or("image_mb", 0i64) ?? 0i64).to_u64()
+    let headroom_mb = (root.i64_or("process_room_mb", 0i64) ?? 0i64).to_u64()
+    let budget_mb = (root.i64_or("budget_mb", 0i64) ?? 0i64).to_u64()
+    let training_profiles = (root.i64_or("training_files", 0i64) ?? 0i64).to_u64()
+    let hot_blocks = (root.i64_or("hot_blocks", 0i64) ?? 0i64).to_u64()
+    let is_cur = image_current && stale == 0u64 && missing == 0u64 && total > 0u64
+    let summary = "${total} chunks: ${up_to_date} up to date, ${stale} stale, ${missing} missing; code ${code_mb} MB (headroom ${headroom_mb} MB)"
+    AotHealth {
+        device: dev_name.clone()
+        image_name: move image_name
+        total_chunks: total
+        current_chunks: up_to_date
+        stale_chunks: stale
+        missing_chunks: missing
+        code_mb: code_mb
+        headroom_mb: headroom_mb
+        budget_mb: budget_mb
+        training_profiles: training_profiles
+        hot_blocks: hot_blocks
+        is_current: is_cur
+        top_stale: []
+        raw_summary: move summary
+    }
+}
+
+/// Parse stdout of `x86sim aot --device <name> status` (either human-readable text or `--json`)
+/// into a structured `AotHealth` record.
+pub fn parse_aot_status(dev_name: str, output: str) -> AotHealth {
+    let trimmed = output.trim()
+    if trimmed.starts_with("{") {
+        return pf_parse_aot_json(dev_name, trimmed)
+    }
+
+    let image_name = ""
+    let image_explicit_not_current = false
+    let image_explicit_current = false
+    let total_chunks: u64 = 0u64
+    let current_chunks: u64 = 0u64
+    let stale_chunks: u64 = 0u64
+    let missing_chunks: u64 = 0u64
+    let code_mb: u64 = 0u64
+    let headroom_mb: u64 = 0u64
+    let budget_mb: u64 = 0u64
+    let training_profiles: u64 = 0u64
+    let hot_blocks: u64 = 0u64
+    let top_stale: Vec<str> = []
+    let summary_line = ""
+
+    let lines = output.lines()
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line.len() == 0u64 {
+            continue
+        }
+        if line.starts_with("image code ") {
+            if pf_u64_after(line, "image code ") is .Some(v) {
+                code_mb = v
+            }
+            if pf_u64_after(line, "MB:") is .Some(v) {
+                headroom_mb = v
+            }
+        } else if line.starts_with("image ") {
+            let toks = pf_split_ws(line)
+            if toks.len() >= 2u64 {
+                image_name = toks[1u64].clone()
+            }
+            if line.contains("not current") {
+                image_explicit_not_current = true
+            } else if line.contains("current") {
+                image_explicit_current = true
+            }
+        } else if line.contains(" chunks:") {
+            summary_line = line.clone()
+            if pf_u64_after(line, "budget ") is .Some(v) {
+                budget_mb = v
+            }
+            if pf_u64_before(line, " chunks:") is .Some(v) {
+                total_chunks = v
+            }
+            if pf_u64_before(line, " up to date") is .Some(v) {
+                current_chunks = v
+            }
+            if pf_u64_before(line, " stale") is .Some(v) {
+                stale_chunks = v
+            }
+            if pf_u64_before(line, " missing") is .Some(v) {
+                missing_chunks = v
+            }
+            if pf_u64_after(line, "training:") is .Some(v) {
+                training_profiles = v
+            }
+            if pf_u64_before(line, " hot blocks") is .Some(v) {
+                hot_blocks = v
+            }
+        } else if (line.starts_with("stale ") || line.starts_with("missing ")) && top_stale.len() < 8u64 {
+            let toks = pf_split_ws(line)
+            // Format: `stale 88.5 MB /System/Library/... [4066 live-translated ...]`
+            if toks.len() >= 4u64 {
+                top_stale.push("${toks[0u64]} ${toks[1u64]} ${toks[2u64]} ${toks[3u64]}")
+            }
+        }
+    }
+
+    let is_cur = if image_explicit_not_current {
+        false
+    } else if total_chunks > 0u64 {
+        stale_chunks == 0u64 && missing_chunks == 0u64
+    } else {
+        image_explicit_current
+    }
+
+    let raw_summary = if summary_line.len() > 0u64 {
+        summary_line
+    } else {
+        "${total_chunks} chunks: ${current_chunks} up to date, ${stale_chunks} stale, ${missing_chunks} missing"
+    }
+
+    AotHealth {
+        device: dev_name.clone()
+        image_name: move image_name
+        total_chunks: total_chunks
+        current_chunks: current_chunks
+        stale_chunks: stale_chunks
+        missing_chunks: missing_chunks
+        code_mb: code_mb
+        headroom_mb: headroom_mb
+        budget_mb: budget_mb
+        training_profiles: training_profiles
+        hot_blocks: hot_blocks
+        is_current: is_cur
+        top_stale: move top_stale
+        raw_summary: move raw_summary
+    }
+}
+
+/// Inspect AOT cache health for `dev_name` by running `x86sim aot --device <name> status`.
+pub fn inspect_aot_health(dev_name: str) -> AotHealth needs { std.sys.Env, std.sys.Process } {
+    let (ok, stdout, stderr) = x86sim_ctl(["aot", "--device", dev_name.clone(), "status"], 30000u64)
+    if !ok && stdout.trim().len() == 0u64 {
+        return AotHealth {
+            device: dev_name.clone()
+            raw_summary: "x86sim aot status failed: ${stderr.trim()}"
+        }
+    }
+    parse_aot_status(dev_name, stdout)
+}
+
+/// Inspect AOT cache health for an explicit JIT cache directory (`x86sim aot --jc <dir> status`).
+pub fn inspect_aot_health_jc(jc_dir: str) -> AotHealth needs { std.sys.Env, std.sys.Process } {
+    let (ok, stdout, stderr) = x86sim_ctl(["aot", "--jc", jc_dir.clone(), "status"], 30000u64)
+    if !ok && stdout.trim().len() == 0u64 {
+        return AotHealth {
+            device: jc_dir.clone()
+            raw_summary: "x86sim aot status failed: ${stderr.trim()}"
+        }
+    }
+    parse_aot_status(jc_dir, stdout)
+}
+
+// ============================================================================
+// 3. SFBR Frame Ring Performance Telemetry
+// ============================================================================
+
+/// Derive structured `SimfbTelemetry` metrics from a parsed `SimfbHeader` and its 10 `SimfbStats` counters.
+pub fn telemetry_from_header(dev_name: str, ring_path: str, hdr: SimfbHeader) -> SimfbTelemetry {
+    let st = hdr.stats
+    let presents = st.submits
+    let copies = st.copied
+    let skipped_identical = if st.submits > st.copied + st.superseded {
+        st.submits - st.copied - st.superseded
+    } else {
+        0u64
+    }
+    let gpu_waits = if st.submits > st.ready_at_submit {
+        st.submits - st.ready_at_submit
+    } else if st.wait_ns > 0u64 {
+        if copies > 0u64 { copies } else { 1u64 }
+    } else {
+        0u64
+    }
+
+    let avg_copy_us = if copies > 0u64 {
+        st.copy_ns.to_f64() / copies.to_f64() / 1000.0
+    } else {
+        0.0
+    }
+    let avg_gpu_us = if gpu_waits > 0u64 {
+        st.wait_ns.to_f64() / gpu_waits.to_f64() / 1000.0
+    } else {
+        0.0
+    }
+    let avg_submit_us = if presents > 0u64 {
+        (st.wait_ns + st.copy_ns).to_f64() / presents.to_f64() / 1000.0
+    } else {
+        0.0
+    }
+    let max_copy_us = st.copy_max_ns.to_f64() / 1000.0
+    let max_gpu_us = st.wait_max_ns.to_f64() / 1000.0
+
+    let ring_bytes = SIMFB_HDR_BYTES + hdr.nslots.to_u64() * hdr.slot_bytes.to_u64()
+    let ring_mb = ring_bytes.to_f64() / 1048576.0
+
+    SimfbTelemetry {
+        device: dev_name.clone()
+        ring_path: ring_path.clone()
+        width: hdr.width
+        height: hdr.height
+        nslots: hdr.nslots
+        slot_bytes: hdr.slot_bytes
+        seq: hdr.seq
+        presents: presents
+        copies: copies
+        skipped_identical: skipped_identical
+        superseded: st.superseded
+        watchdog: st.watchdog
+        ready_at_submit: st.ready_at_submit
+        gpu_waits: gpu_waits
+        avg_copy_us: avg_copy_us
+        max_copy_us: max_copy_us
+        avg_gpu_us: avg_gpu_us
+        max_gpu_us: max_gpu_us
+        avg_submit_us: avg_submit_us
+        ring_mb: ring_mb
+        writer_pid: st.pid
+    }
+}
+
+/// Sample live SFBR framebuffer performance telemetry from an `AppleDevice`'s ring header.
+pub fn sample_simfb_telemetry(dev: AppleDevice) -> Option<SimfbTelemetry> needs { std.sys.Fs } {
+    if dev.ring_path.len() == 0u64 {
+        return .None
+    }
+    let .Some(hdr) = read_ring_header_file(dev.ring_path) else {
+        return .None
+    }
+    .Some(telemetry_from_header(dev.name, dev.ring_path, hdr))
+}
+
+// ============================================================================
+// 4. Warm-Standby (`pause`/`resume`) & AOT Update Wrappers
+// ============================================================================
+
+/// Collect PIDs belonging to `dev_name`'s Darwin/Darling runtime tree (excluding `fuse-overlayfs`
+/// so host filesystem mounts stay responsive while guest iOS processes are frozen).
+pub fn find_device_guest_pids(dev_name: str) -> Vec<u64> needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list("/proc")?
+    } catch {
+        std.sys.IoError { .. } => return []
+    }
+    let name = dev_name.trim()
+    let dev_marker = if name.len() == 0u64 || name == "default" {
+        "device-a64"
+    } else {
+        "device-a64-${name}"
+    }
+    let prefix_marker = if name.len() == 0u64 || name == "default" {
+        "a64prefix"
+    } else {
+        "a64prefix-${name}"
+    }
+
+    // Collect (pid, ppid, argv0, cmdline) for candidate processes so we can walk the launchd_sim tree.
+    let pids: Vec<u64> = []
+    let ppids: Vec<u64> = []
+    let is_seed: Vec<bool> = []
+    let is_fuse: Vec<bool> = []
+
+    for entry in entries {
+        if !pf_is_all_digits(entry.name) {
+            continue
+        }
+        let .Some(pid) = pf_parse_u64(entry.name) else {
+            continue
+        }
+        let raw_cmd = try {
+            std.sys.Fs.read("/proc/${entry.name}/cmdline")?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        if raw_cmd.len() == 0u64 {
+            continue
+        }
+        let cmd = pf_bytes_cmdline_to_str(raw_cmd)
+        let toks = pf_split_ws(cmd)
+        if toks.len() == 0u64 {
+            continue
+        }
+        let argv0 = pf_basename(toks[0u64])
+        let fuse_flag = argv0 == "fuse-overlayfs"
+
+        let stat_txt = try {
+            std.sys.Fs.read_text("/proc/${entry.name}/stat")?
+        } catch {
+            std.sys.IoError { .. } => continue
+            std.Malformed { .. } => continue
+        }
+        // `/proc/<pid>/stat` format: `<pid> (<comm>) <state> <ppid> ...` — locate last ')'.
+        let rparen: u64 = 0u64
+        let has_rp = false
+        let k: u64 = 0u64
+        let sn = stat_txt.len()
+        while k < sn {
+            if stat_txt.byte(k) == 41u8 {
+                rparen = k
+                has_rp = true
+            }
+            k += 1u64
+        }
+        let ppid: u64 = 0u64
+        if has_rp && rparen + 2u64 < sn {
+            let tail_toks = pf_split_ws(stat_txt[(rparen + 2u64)..sn].clone())
+            if tail_toks.len() >= 2u64 {
+                ppid = pf_parse_u64(tail_toks[1u64]) ?? 0u64
+            }
+        }
+
+        let seed = !fuse_flag && (
+            (argv0 == "darlingserver" && pf_contains_bounded(cmd, prefix_marker))
+                || (argv0 == "launchd_sim" && pf_contains_bounded(cmd, dev_marker))
+        )
+
+        pids.push(pid)
+        ppids.push(ppid)
+        is_seed.push(seed)
+        is_fuse.push(fuse_flag)
+    }
+
+    // Fixed-point descendant closure starting from seed processes (excluding fuse-overlayfs).
+    let selected = Vec.filled<bool>(pids.len(), false)
+    let i: u64 = 0u64
+    while i < pids.len() {
+        if is_seed[i] {
+            selected[i] = true
+        }
+        i += 1u64
+    }
+    let changed = true
+    while changed {
+        changed = false
+        let idx: u64 = 0u64
+        while idx < pids.len() {
+            if !selected[idx] && !is_fuse[idx] {
+                let p = ppids[idx]
+                let j: u64 = 0u64
+                while j < pids.len() {
+                    if selected[j] && pids[j] == p {
+                        selected[idx] = true
+                        changed = true
+                        break
+                    }
+                    j += 1u64
+                }
+            }
+            idx += 1u64
+        }
+    }
+
+    let out: Vec<u64> = []
+    let m: u64 = 0u64
+    while m < pids.len() {
+        if selected[m] {
+            out.push(pids[m])
+        }
+        m += 1u64
+    }
+    out
+}
+
+priv fn pf_signal_pids(sig: str, pids: Vec<u64>) -> (bool, str) needs { std.sys.Process } {
+    if pids.len() == 0u64 {
+        return (false, "no running device processes found")
+    }
+    let argv: Vec<str> = [sig.clone()]
+    for p in pids {
+        argv.push("${p}")
+    }
+    let cmd = std.sys.Command {
+        program: "kill"
+        args: move argv
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 5000000000u64
+    }
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        (true, "signaled ${pids.len()} processes with ${sig}")
+    } catch {
+        std.sys.Nonzero { output } => (false, output.stderr.trim())
+        std.sys.IoError { .. } => (false, "failed to invoke kill")
+    }
+}
+
+/// Freeze a booted device into instant 0%-CPU warm standby via `x86sim pause <name>`.
+/// When the host lacks a systemd user scope (common in containers), falls back to signaling
+/// the device's Darling/iOS process tree with `SIGSTOP` (leaving `fuse-overlayfs` mounted and live).
+pub fn pause_device(dev_name: str) -> PerfActionResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let t0 = std.sys.Clock.now()
+    let (ok, stdout, stderr) = x86sim_ctl(["pause", dev_name.clone()], 15000u64)
+    let combined = "${stdout.trim()} ${stderr.trim()}".trim()
+    if ok {
+        let ms = (std.sys.Clock.now() - t0) / 1000000u64
+        return PerfActionResult {
+            ok: true
+            device: dev_name.clone()
+            action: "pause"
+            method: "x86sim-systemd"
+            elapsed_ms: ms
+            message: if combined.len() > 0u64 { combined } else { "paused via x86sim systemd scope" }
+        }
+    }
+    if combined.contains("without its own systemd scope") || combined.contains("no systemd user manager") {
+        let pids = find_device_guest_pids(dev_name)
+        let (sig_ok, sig_msg) = pf_signal_pids("-STOP", pids)
+        let ms = (std.sys.Clock.now() - t0) / 1000000u64
+        return PerfActionResult {
+            ok: sig_ok
+            device: dev_name.clone()
+            action: "pause"
+            method: "sigstop-fallback"
+            elapsed_ms: ms
+            message: if sig_ok {
+                "systemd scope unavailable; warm-standby frozen (${sig_msg})"
+            } else {
+                "systemd scope unavailable and SIGSTOP fallback failed: ${sig_msg}"
+            }
+        }
+    }
+    let ms = (std.sys.Clock.now() - t0) / 1000000u64
+    PerfActionResult {
+        ok: false
+        device: dev_name.clone()
+        action: "pause"
+        method: "x86sim-systemd"
+        elapsed_ms: ms
+        message: combined
+    }
+}
+
+/// Wake a warm-standby device in milliseconds via `x86sim resume <name>`, with automatic
+/// `SIGCONT` fallback when the host lacks a systemd user scope.
+pub fn resume_device(dev_name: str) -> PerfActionResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let t0 = std.sys.Clock.now()
+    let (ok, stdout, stderr) = x86sim_ctl(["resume", dev_name.clone()], 15000u64)
+    let combined = "${stdout.trim()} ${stderr.trim()}".trim()
+    if ok {
+        let ms = (std.sys.Clock.now() - t0) / 1000000u64
+        return PerfActionResult {
+            ok: true
+            device: dev_name.clone()
+            action: "resume"
+            method: "x86sim-systemd"
+            elapsed_ms: ms
+            message: if combined.len() > 0u64 { combined } else { "resumed via x86sim systemd scope" }
+        }
+    }
+    if combined.contains("without its own systemd scope") || combined.contains("no systemd user manager") {
+        let pids = find_device_guest_pids(dev_name)
+        let (sig_ok, sig_msg) = pf_signal_pids("-CONT", pids)
+        let ms = (std.sys.Clock.now() - t0) / 1000000u64
+        return PerfActionResult {
+            ok: sig_ok
+            device: dev_name.clone()
+            action: "resume"
+            method: "sigcont-fallback"
+            elapsed_ms: ms
+            message: if sig_ok {
+                "systemd scope unavailable; warm-standby resumed (${sig_msg})"
+            } else {
+                "systemd scope unavailable and SIGCONT fallback failed: ${sig_msg}"
+            }
+        }
+    }
+    let ms = (std.sys.Clock.now() - t0) / 1000000u64
+    PerfActionResult {
+        ok: false
+        device: dev_name.clone()
+        action: "resume"
+        method: "x86sim-systemd"
+        elapsed_ms: ms
+        message: combined
+    }
+}
+
+/// Consolidate stale/missing AOT chunks for `dev_name` via `x86sim aot --device <name> update --workers 4`.
+pub fn update_aot_cache(dev_name: str) -> PerfActionResult needs { std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let t0 = std.sys.Clock.now()
+    let (ok, stdout, stderr) = x86sim_ctl(
+        ["aot", "--device", dev_name.clone(), "update", "--workers", "4"],
+        600000u64,
+    )
+    let ms = (std.sys.Clock.now() - t0) / 1000000u64
+    let msg = if stdout.trim().len() > 0u64 { stdout.trim() } else { stderr.trim() }
+    PerfActionResult {
+        ok: ok
+        device: dev_name.clone()
+        action: "aot-update"
+        method: "x86sim-aot"
+        elapsed_ms: ms
+        message: move msg
+    }
+}
+
+/// Consolidate stale/missing AOT chunks in an explicit JIT cache directory (`--jc <dir>`).
+pub fn update_aot_cache_jc(jc_dir: str, workers: u32) -> PerfActionResult needs { std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let w = if workers == 0u32 { 1u32 } else { workers }
+    let t0 = std.sys.Clock.now()
+    let (ok, stdout, stderr) = x86sim_ctl(
+        ["aot", "--jc", jc_dir.clone(), "update", "--workers", "${w}"],
+        600000u64,
+    )
+    let ms = (std.sys.Clock.now() - t0) / 1000000u64
+    let msg = if stdout.trim().len() > 0u64 { stdout.trim() } else { stderr.trim() }
+    PerfActionResult {
+        ok: ok
+        device: jc_dir.clone()
+        action: "aot-update"
+        method: "x86sim-aot"
+        elapsed_ms: ms
+        message: move msg
+    }
+}
+
+/// Collect a complete live `PerfReport` snapshot for an `AppleDevice`.
+pub fn inspect_device_perf(dev: AppleDevice) -> PerfReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let fd = inspect_fd_headroom(dev.name)
+    let aot = inspect_aot_health(dev.name)
+    let simfb = sample_simfb_telemetry(dev)
+    PerfReport {
+        device: dev.name.clone()
+        fd: move fd
+        aot: move aot
+        simfb: move simfb
+    }
+}
+
+// ============================================================================
+// 5. Human-Readable & JSON Performance Dashboard Formatters
+// ============================================================================
+
+/// Format a crisp human-readable performance dashboard combining FD headroom, AOT cache health,
+/// and live SFBR frame-ring telemetry.
+pub fn format_perf_report(
+    fd: FdHeadroom,
+    aot: AotHealth,
+    fb: Option<SimfbTelemetry>,
+) -> str {
+    let dev = if fd.device.len() > 0u64 {
+        fd.device.clone()
+    } else if aot.device.len() > 0u64 {
+        aot.device.clone()
+    } else {
+        "unknown"
+    }
+    let fd_badge = if !fd.found {
+        "STOPPED"
+    } else if !fd.safe_for_launch {
+        "CRITICAL (EMFILE RISK)"
+    } else if fd.free_fds < FD_HEALTHY_FREE {
+        "LOW"
+    } else {
+        "HEALTHY"
+    }
+    let aot_badge = if aot.is_current { "CURRENT" } else { "STALE" }
+
+    let out = "=== BloodSim Apple Performance Dashboard (${dev}) ===\n"
+    out = "${out}[FD Headroom] ${fd_badge}\n"
+    if fd.found {
+        out = "${out}  bottleneck     : ${fd.bottleneck_role} (pid ${fd.bottleneck_pid}) ${fd.used_fds}/${fd.max_fds} open (${fd.free_fds} free, safe_for_launch=${fd.safe_for_launch})\n"
+        if fd.fuse_pid > 0u64 {
+            out = "${out}  fuse-overlayfs : pid ${fd.fuse_pid} -> ${fd.fuse_used_fds}/${fd.fuse_max_fds} (${fd.fuse_free_fds} free)\n"
+        }
+        if fd.darling_pid > 0u64 {
+            out = "${out}  darlingserver  : pid ${fd.darling_pid} -> ${fd.darling_used_fds}/${fd.darling_max_fds} (${fd.darling_free_fds} free)\n"
+        }
+    }
+    out = "${out}  advice         : ${fd.advice}\n"
+
+    out = "${out}[AOT Cache] ${aot_badge}\n"
+    if aot.image_name.len() > 0u64 {
+        out = "${out}  image          : ${aot.image_name}\n"
+    }
+    out = "${out}  chunks         : ${aot.current_chunks}/${aot.total_chunks} current, ${aot.stale_chunks} stale, ${aot.missing_chunks} missing\n"
+    out = "${out}  code footprint : ${aot.code_mb} MB image / ${aot.headroom_mb} MB per-process headroom (budget ${aot.budget_mb} MB)\n"
+    if aot.training_profiles > 0u64 || aot.hot_blocks > 0u64 {
+        out = "${out}  training       : ${aot.training_profiles} profiles, ${aot.hot_blocks} hot blocks\n"
+    }
+    if aot.top_stale.len() > 0u64 {
+        out = "${out}  top stale      : ${aot.top_stale[0u64]}\n"
+    }
+
+    out = "${out}[SFBR Telemetry]\n"
+    match fb {
+        .Some(t) => {
+            let s_ring = pf_fmt_f64(t.ring_mb, 2u64)
+            let s_copy = pf_fmt_f64(t.avg_copy_us, 1u64)
+            let s_copy_max = pf_fmt_f64(t.max_copy_us, 1u64)
+            let s_gpu = pf_fmt_f64(t.avg_gpu_us, 1u64)
+            let s_gpu_max = pf_fmt_f64(t.max_gpu_us, 1u64)
+            let s_sub = pf_fmt_f64(t.avg_submit_us, 1u64)
+            out = "${out}  ring           : ${t.width}x${t.height} x ${t.nslots} slots (${s_ring} MB), seq=${t.seq}, writer_pid=${t.writer_pid}\n"
+            out = "${out}  frames         : presents=${t.presents}, copies=${t.copies}, skipped_identical=${t.skipped_identical}, superseded=${t.superseded}, gpu_waits=${t.gpu_waits}\n"
+            out = "${out}  latency (us)   : avg_copy=${s_copy} (max ${s_copy_max}), avg_gpu=${s_gpu} (max ${s_gpu_max}), avg_submit=${s_sub}\n"
+        }
+        .None => {
+            out = "${out}  ring           : unavailable (device stopped or SFBR ring missing)\n"
+        }
+    }
+    out
+}
+
+/// Format a `PerfReport` snapshot as compact JSON via `@derive(std.Json)`.
+pub fn format_perf_report_json(
+    fd: FdHeadroom,
+    aot: AotHealth,
+    fb: Option<SimfbTelemetry>,
+) -> str {
+    let dev = if fd.device.len() > 0u64 {
+        fd.device.clone()
+    } else if aot.device.len() > 0u64 {
+        aot.device.clone()
+    } else {
+        "unknown"
+    }
+    let report = PerfReport {
+        device: move dev
+        fd: fd.clone()
+        aot: aot.clone()
+        simfb: fb.clone()
+    }
+    std.json.encode(report)
+}

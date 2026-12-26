@@ -1,0 +1,428 @@
+namespace bloodsim.x86sim
+
+// Unit tests for src/x86sim/perf.blood:
+//   - /proc/<pid>/limits parser & cmdline device matcher
+//   - FD-headroom bottleneck evaluation & EMFILE thresholds/advice
+//   - x86sim AOT status parser (human-readable stale, current, and JSON)
+//   - SFBR performance telemetry derivation & ring-file sampling
+//   - Human-readable & JSON PerfReport dashboard formatting + round-trip
+//   - Warm-standby & live /proc safe behavior on absent devices
+
+priv fn pt_near(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) < eps
+}
+
+priv fn pt_put_u32_le(mut b: Vec<u8>, o: u64, v: u32) {
+    b[o] = (v & 0xffu32).to_u8()
+    b[o + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    b[o + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    b[o + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn pt_put_u64_le(mut b: Vec<u8>, o: u64, v: u64) {
+    pt_put_u32_le(mut b, o, (v & 0xffffffffu64).to_u32())
+    pt_put_u32_le(mut b, o + 4u64, ((v >> 32u64) & 0xffffffffu64).to_u32())
+}
+
+// ============================================================================
+// 1. /proc/<pid>/limits Max open files parser
+// ============================================================================
+
+test "test_perf_parse_proc_limits_nofile" {
+    let sample = "Limit                     Soft Limit           Hard Limit           Units\nMax cpu time              unlimited            unlimited            seconds\nMax open files            4096                 4096                 files\nMax locked memory         65536                65536                bytes\n"
+    let (soft, hard) = parse_proc_limits_nofile(sample)
+    std.test.assert_eq("soft_4096", soft, 4096u64)
+    std.test.assert_eq("hard_4096", hard, 4096u64)
+
+    let asym = "Max open files            1024                 65536                files\n"
+    let (s2, h2) = parse_proc_limits_nofile(asym)
+    std.test.assert_eq("soft_1024", s2, 1024u64)
+    std.test.assert_eq("hard_65536", h2, 65536u64)
+
+    let unlim = "Max open files            unlimited            unlimited            files\n"
+    let (s3, h3) = parse_proc_limits_nofile(unlim)
+    std.test.assert_eq("soft_unlim", s3, 1048576u64)
+    std.test.assert_eq("hard_unlim", h3, 1048576u64)
+
+    let missing = "Max processes             12345                12345                processes\n"
+    let (s4, h4) = parse_proc_limits_nofile(missing)
+    std.test.assert_eq("missing_soft", s4, 0u64)
+    std.test.assert_eq("missing_hard", h4, 0u64)
+}
+
+// ============================================================================
+// 2. Process cmdline matching for fuse-overlayfs & darlingserver
+// ============================================================================
+
+test "test_perf_cmdline_matches_device" {
+    let fuse_cmd = "fuse-overlayfs -f -o lowerdir=/opt/x86sim/darling/libexec/darling,upperdir=/dev/shm/.darlingserver-setup/base/a64prefix-bloodapple,workdir=/dev/shm/.darlingserver-setup/base/a64prefix-bloodapple.workdir/private,allow_other /dev/shm/.darlingserver-setup/merged"
+    let darling_cmd = "/opt/x86sim/darling/bin/darlingserver /home/antigravity/.cache/x86sim/a64prefix-bloodapple 0 0 6 0"
+    let bash_cmd = "/bin/bash -c pgrep -f fuse-overlayfs a64prefix-bloodapple"
+    let default_cmd = "darlingserver /home/antigravity/.cache/x86sim/a64prefix 0 0 6 0"
+
+    std.test.assert_msg(cmdline_matches_device(fuse_cmd, "fuse-overlayfs", "bloodapple"), "fuse matches bloodapple")
+    std.test.assert_msg(!cmdline_matches_device(fuse_cmd, "fuse-overlayfs", "bloodapple2"), "fuse does not match bloodapple2")
+    std.test.assert_msg(!cmdline_matches_device(fuse_cmd, "fuse-overlayfs", "blood"), "fuse does not prefix-match blood")
+    std.test.assert_msg(!cmdline_matches_device(fuse_cmd, "darlingserver", "bloodapple"), "fuse does not match darlingserver role")
+
+    std.test.assert_msg(cmdline_matches_device(darling_cmd, "darlingserver", "bloodapple"), "darlingserver matches bloodapple")
+    std.test.assert_msg(!cmdline_matches_device(darling_cmd, "fuse-overlayfs", "bloodapple"), "darlingserver does not match fuse role")
+
+    std.test.assert_msg(!cmdline_matches_device(bash_cmd, "fuse-overlayfs", "bloodapple"), "bash wrapper must not match fuse-overlayfs")
+
+    std.test.assert_msg(cmdline_matches_device(default_cmd, "darlingserver", "default"), "default device matches bare a64prefix")
+    std.test.assert_msg(!cmdline_matches_device(darling_cmd, "darlingserver", "default"), "named device must not match default")
+}
+
+// ============================================================================
+// 3. FD-headroom bottleneck & EMFILE threshold evaluation
+// ============================================================================
+
+test "test_perf_evaluate_fd_headroom_states" {
+    // Stopped device
+    let stopped = evaluate_fd_headroom("bloodapple", .None, .None)
+    std.test.assert_msg(!stopped.found, "stopped not found")
+    std.test.assert_msg(!stopped.safe_for_launch, "stopped not safe")
+    std.test.assert_msg(stopped.advice.contains("x86sim start bloodapple"), "stopped advice suggests start")
+
+    // Critical EMFILE danger (4061 / 4096 -> 35 free < 180)
+    let crit_fuse = ProcFdInfo {
+        role: "fuse-overlayfs"
+        pid: 231824u64
+        used_fds: 4061u64
+        soft_limit: 4096u64
+        max_fds: 4096u64
+        free_fds: 35u64
+    }
+    let ok_darling = ProcFdInfo {
+        role: "darlingserver"
+        pid: 231821u64
+        used_fds: 2772u64
+        soft_limit: 4096u64
+        max_fds: 4096u64
+        free_fds: 1324u64
+    }
+    let crit = evaluate_fd_headroom("bloodapple", .Some(crit_fuse), .Some(ok_darling))
+    std.test.assert_msg(crit.found, "crit found")
+    std.test.assert_eq_str("crit_role", crit.bottleneck_role, "fuse-overlayfs")
+    std.test.assert_eq("crit_used", crit.used_fds, 4061u64)
+    std.test.assert_eq("crit_max", crit.max_fds, 4096u64)
+    std.test.assert_eq("crit_free", crit.free_fds, 35u64)
+    std.test.assert_eq("crit_darling_used", crit.darling_used_fds, 2772u64)
+    std.test.assert_msg(!crit.safe_for_launch, "35 free FDs is NOT safe for launch")
+    std.test.assert_msg(crit.advice.contains("EMFILE"), "critical advice warns about EMFILE")
+
+    // Exact boundary: 180 free -> safe, 179 free -> unsafe
+    let edge_ok = evaluate_fd_headroom(
+        "bloodapple",
+        .Some(ProcFdInfo { role: "fuse-overlayfs", pid: 10u64, used_fds: 3916u64, soft_limit: 4096u64, max_fds: 4096u64, free_fds: 180u64 }),
+        .None,
+    )
+    std.test.assert_msg(edge_ok.safe_for_launch, "180 free FDs is safe")
+    std.test.assert_msg(edge_ok.advice.contains("LOW"), "180 free FDs triggers LOW warning")
+
+    let edge_bad = evaluate_fd_headroom(
+        "bloodapple",
+        .Some(ProcFdInfo { role: "fuse-overlayfs", pid: 10u64, used_fds: 3917u64, soft_limit: 4096u64, max_fds: 4096u64, free_fds: 179u64 }),
+        .None,
+    )
+    std.test.assert_msg(!edge_bad.safe_for_launch, "179 free FDs is unsafe")
+
+    // Healthy (>= 400 free) with darlingserver tighter than fuse-overlayfs
+    let healthy = evaluate_fd_headroom(
+        "bloodapple",
+        .Some(ProcFdInfo { role: "fuse-overlayfs", pid: 11u64, used_fds: 3200u64, soft_limit: 4096u64, max_fds: 4096u64, free_fds: 896u64 }),
+        .Some(ProcFdInfo { role: "darlingserver", pid: 12u64, used_fds: 3500u64, soft_limit: 4096u64, max_fds: 4096u64, free_fds: 596u64 }),
+    )
+    std.test.assert_eq_str("healthy_bottleneck", healthy.bottleneck_role, "darlingserver")
+    std.test.assert_eq("healthy_free", healthy.free_fds, 596u64)
+    std.test.assert_msg(healthy.safe_for_launch, "596 free FDs is safe")
+    std.test.assert_msg(healthy.advice.contains("Healthy"), "healthy advice emitted")
+}
+
+// ============================================================================
+// 4. AOT status parser (stale text, current text, and JSON)
+// ============================================================================
+
+test "test_perf_parse_aot_status_text_and_json" {
+    let stale_txt = "translator codegen 0x5a (from Translator)\nimage c54ad6fa9ff23edb9c8a53a82682d342-38ff2a910006005a.aot (present, not current)\nimage code 1710 MB: 290 MB of each process's code cache left for its own code\nscope hot budget 1616 MB; 1729 chunks: 1480 up to date, 247 stale, 2 missing (0 libraries over budget stay lazy); training: 77 profiles, 11757966 hot blocks\n249 of 1729 chunks need rebuilding (x86sim aot update)\n  stale        88.5 MB  /System/Library/PrivateFrameworks/UIKitCore.framework/UIKitCore  [4066 live-translated blocks not in the chunk]\n  stale        29.2 MB  /System/Library/Frameworks/SwiftUI.framework/SwiftUI  [148 live-translated blocks not in the chunk]\n  missing       0.1 MB  /System/Library/PrivateFrameworks/PDS.framework/PDS\n"
+
+    let st = parse_aot_status("bloodapple", stale_txt)
+    std.test.assert_eq_str("st.device", st.device, "bloodapple")
+    std.test.assert_eq_str("st.image", st.image_name, "c54ad6fa9ff23edb9c8a53a82682d342-38ff2a910006005a.aot")
+    std.test.assert_eq("st.total", st.total_chunks, 1729u64)
+    std.test.assert_eq("st.current", st.current_chunks, 1480u64)
+    std.test.assert_eq("st.stale", st.stale_chunks, 247u64)
+    std.test.assert_eq("st.missing", st.missing_chunks, 2u64)
+    std.test.assert_eq("st.code_mb", st.code_mb, 1710u64)
+    std.test.assert_eq("st.headroom_mb", st.headroom_mb, 290u64)
+    std.test.assert_eq("st.budget_mb", st.budget_mb, 1616u64)
+    std.test.assert_eq("st.profiles", st.training_profiles, 77u64)
+    std.test.assert_eq("st.hot_blocks", st.hot_blocks, 11757966u64)
+    std.test.assert_msg(!st.is_current, "stale image is not current")
+    std.test.assert_eq("st.top_stale.len", st.top_stale.len(), 3u64)
+    std.test.assert_msg(st.top_stale[0u64].contains("UIKitCore"), "first stale chunk is UIKitCore")
+
+    let current_txt = "translator codegen 0x5a (from Translator)\nimage c54ad6fa9ff23edb9c8a53a82682d342-38ff2a910006005a.aot (current)\nimage code 1714 MB: 286 MB of each process's code cache left for its own code\nscope hot budget 1616 MB; 1729 chunks: 1729 up to date, 0 stale, 0 missing (0 libraries over budget stay lazy); training: 77 profiles, 11758768 hot blocks\n"
+    let cur = parse_aot_status("bloodapple", current_txt)
+    std.test.assert_eq("cur.total", cur.total_chunks, 1729u64)
+    std.test.assert_eq("cur.current", cur.current_chunks, 1729u64)
+    std.test.assert_eq("cur.stale", cur.stale_chunks, 0u64)
+    std.test.assert_eq("cur.missing", cur.missing_chunks, 0u64)
+    std.test.assert_eq("cur.code_mb", cur.code_mb, 1714u64)
+    std.test.assert_eq("cur.headroom_mb", cur.headroom_mb, 286u64)
+    std.test.assert_msg(cur.is_current, "zero stale + zero missing image is current")
+
+    let json_txt = "{\"schema\":1,\"image\":\"abc.aot\",\"image_present\":true,\"image_current\":true,\"budget_mb\":1616,\"total\":1729,\"up_to_date\":1729,\"stale\":0,\"missing\":0,\"training_files\":80,\"hot_blocks\":12000000,\"image_mb\":1715,\"process_room_mb\":285}"
+    let js = parse_aot_status("bloodapple", json_txt)
+    std.test.assert_eq_str("js.image", js.image_name, "abc.aot")
+    std.test.assert_eq("js.total", js.total_chunks, 1729u64)
+    std.test.assert_eq("js.current", js.current_chunks, 1729u64)
+    std.test.assert_eq("js.code_mb", js.code_mb, 1715u64)
+    std.test.assert_eq("js.headroom_mb", js.headroom_mb, 285u64)
+    std.test.assert_msg(js.is_current, "json current is true")
+}
+
+// ============================================================================
+// 5. SFBR performance telemetry derivation & ring-file sampling
+// ============================================================================
+
+test "test_perf_simfb_telemetry_and_ring_sampling" {
+    provide { std.sys.SystemFs } {
+        let hdr = SimfbHeader {
+            version: 3u32
+            nslots: 3u32
+            slot_bytes: 12754944u32
+            width: 1206u32
+            height: 2622u32
+            stride: 4864u32
+            seq: 72u64
+            latest: 1u32
+            want_ns: 0u64
+            held: 0u64
+            slots: []
+            stats: SimfbStats {
+                submits: 199u64
+                superseded: 7u64
+                watchdog: 0u64
+                copied: 49u64
+                ready_at_submit: 0u64
+                wait_ns: 4087336288u64
+                wait_max_ns: 478490666u64
+                copy_ns: 1549664458u64
+                copy_max_ns: 180734333u64
+                pid: 101u64
+            }
+        }
+        let tel = telemetry_from_header("bloodapple", "/tmp/test.ring", hdr)
+        std.test.assert_eq("tel.seq", tel.seq, 72u64)
+        std.test.assert_eq("tel.presents", tel.presents, 199u64)
+        std.test.assert_eq("tel.copies", tel.copies, 49u64)
+        std.test.assert_eq("tel.skipped_identical", tel.skipped_identical, 143u64)
+        std.test.assert_eq("tel.gpu_waits", tel.gpu_waits, 199u64)
+        std.test.assert_msg(pt_near(tel.avg_copy_us, 31625.805, 0.1), "avg_copy_us matches")
+        std.test.assert_msg(pt_near(tel.avg_gpu_us, 20539.378, 0.1), "avg_gpu_us matches")
+        std.test.assert_msg(pt_near(tel.avg_submit_us, 28326.636, 0.1), "avg_submit_us matches")
+        std.test.assert_msg(pt_near(tel.ring_mb, 36.496, 0.01), "ring_mb matches 36.50 MB")
+
+        // Zero-counter safety (no division by zero)
+        let zero_tel = telemetry_from_header("idle", "/tmp/idle.ring", SimfbHeader {})
+        std.test.assert_eq("zero.presents", zero_tel.presents, 0u64)
+        std.test.assert_msg(pt_near(zero_tel.avg_copy_us, 0.0, 0.001), "zero avg_copy_us")
+        std.test.assert_msg(pt_near(zero_tel.avg_gpu_us, 0.0, 0.001), "zero avg_gpu_us")
+        std.test.assert_msg(pt_near(zero_tel.avg_submit_us, 0.0, 0.001), "zero avg_submit_us")
+
+        // End-to-end SFBR header binary file read via sample_simfb_telemetry
+        let ring_path = "/tmp/bloodsim_perf_test_ring.bin"
+        let buf = Vec.filled<u8>(4096u64, 0u8)
+        buf[0u64] = 83u8
+        buf[1u64] = 70u8
+        buf[2u64] = 66u8
+        buf[3u64] = 82u8
+        pt_put_u32_le(mut buf, 4u64, 3u32)
+        pt_put_u32_le(mut buf, 8u64, 3u32)
+        pt_put_u32_le(mut buf, 12u64, 1048576u32)
+        pt_put_u32_le(mut buf, 16u64, 402u32)
+        pt_put_u32_le(mut buf, 20u64, 874u32)
+        pt_put_u32_le(mut buf, 24u64, 1608u32)
+        pt_put_u64_le(mut buf, 32u64, 55u64)
+        pt_put_u64_le(mut buf, 192u64, 100u64)  // submits
+        pt_put_u64_le(mut buf, 200u64, 5u64)    // superseded
+        pt_put_u64_le(mut buf, 208u64, 1u64)    // watchdog
+        pt_put_u64_le(mut buf, 216u64, 40u64)   // copied
+        pt_put_u64_le(mut buf, 224u64, 20u64)   // ready_at_submit -> 80 gpu_waits
+        pt_put_u64_le(mut buf, 232u64, 80000000u64) // wait_ns -> 1000 us avg_gpu
+        pt_put_u64_le(mut buf, 240u64, 5000000u64)  // wait_max_ns -> 5000 us
+        pt_put_u64_le(mut buf, 248u64, 20000000u64) // copy_ns -> 500 us avg_copy
+        pt_put_u64_le(mut buf, 256u64, 2000000u64)  // copy_max_ns -> 2000 us
+        pt_put_u64_le(mut buf, 264u64, 4242u64)     // writer pid
+
+        std.sys.Fs.write(ring_path, buf)?
+        let dev = AppleDevice {
+            name: "simtest"
+            ring_path: ring_path.clone()
+        }
+        let sampled_opt = sample_simfb_telemetry(dev)
+        std.sys.Fs.remove(ring_path)?
+
+        let .Some(s) = sampled_opt else {
+            std.test.fail_msg("sample_simfb_telemetry returned None")
+            return
+        }
+        std.test.assert_eq("s.seq", s.seq, 55u64)
+        std.test.assert_eq("s.presents", s.presents, 100u64)
+        std.test.assert_eq("s.copies", s.copies, 40u64)
+        std.test.assert_eq("s.skipped_identical", s.skipped_identical, 55u64)
+        std.test.assert_eq("s.gpu_waits", s.gpu_waits, 80u64)
+        std.test.assert_eq("s.writer_pid", s.writer_pid, 4242u64)
+        std.test.assert_msg(pt_near(s.avg_copy_us, 500.0, 0.01), "sampled avg_copy_us == 500")
+        std.test.assert_msg(pt_near(s.avg_gpu_us, 1000.0, 0.01), "sampled avg_gpu_us == 1000")
+        std.test.assert_msg(pt_near(s.avg_submit_us, 1000.0, 0.01), "sampled avg_submit_us == 1000")
+        std.test.assert_msg(pt_near(s.ring_mb, 3.004, 0.01), "sampled ring_mb ~ 3.00")
+    }
+}
+
+// ============================================================================
+// 6. Dashboard human-readable + JSON round-trip & safe live /proc checks
+// ============================================================================
+
+test "test_perf_dashboard_report_and_json_roundtrip" {
+    let fd = evaluate_fd_headroom(
+        "bloodapple",
+        .Some(ProcFdInfo { role: "fuse-overlayfs", pid: 100u64, used_fds: 3450u64, soft_limit: 4096u64, max_fds: 4096u64, free_fds: 646u64 }),
+        .Some(ProcFdInfo { role: "darlingserver", pid: 99u64, used_fds: 2400u64, soft_limit: 4096u64, max_fds: 4096u64, free_fds: 1696u64 }),
+    )
+    let aot = AotHealth {
+        device: "bloodapple"
+        image_name: "ios27.aot"
+        total_chunks: 1729u64
+        current_chunks: 1729u64
+        stale_chunks: 0u64
+        missing_chunks: 0u64
+        code_mb: 1712u64
+        headroom_mb: 288u64
+        budget_mb: 1616u64
+        training_profiles: 78u64
+        hot_blocks: 11800000u64
+        is_current: true
+        top_stale: []
+        raw_summary: "1729 chunks: 1729 up to date, 0 stale, 0 missing"
+    }
+    let fb = SimfbTelemetry {
+        device: "bloodapple"
+        ring_path: "/tmp/x86sim-1001/x86sim-a64-bloodapple-simfb.ring"
+        width: 1206u32
+        height: 2622u32
+        nslots: 3u32
+        slot_bytes: 12754944u32
+        seq: 42u64
+        presents: 120u64
+        copies: 30u64
+        skipped_identical: 85u64
+        superseded: 5u64
+        watchdog: 0u64
+        ready_at_submit: 10u64
+        gpu_waits: 110u64
+        avg_copy_us: 25000.0
+        max_copy_us: 80000.0
+        avg_gpu_us: 15000.0
+        max_gpu_us: 95000.0
+        avg_submit_us: 20000.0
+        ring_mb: 36.50
+        writer_pid: 101u64
+    }
+
+    let human = format_perf_report(fd.clone(), aot.clone(), .Some(fb.clone()))
+    std.test.assert_msg(human.contains("[FD Headroom] HEALTHY"), "human report has healthy FD badge")
+    std.test.assert_msg(human.contains("[AOT Cache] CURRENT"), "human report has current AOT badge")
+    std.test.assert_msg(human.contains("[SFBR Telemetry]"), "human report has SFBR section")
+    std.test.assert_msg(human.contains("36.50 MB"), "human report shows ring MB")
+    std.test.assert_msg(human.contains("skipped_identical=85"), "human report shows skipped_identical")
+
+    let stopped_human = format_perf_report(fd.clone(), aot.clone(), .None)
+    std.test.assert_msg(stopped_human.contains("unavailable"), "stopped human report handles missing ring")
+
+    let js = format_perf_report_json(fd, aot, .Some(fb))
+    let decoded = std.json.decode<PerfReport>(js)?
+    std.test.assert_eq_str("decoded.device", decoded.device, "bloodapple")
+    std.test.assert_eq("decoded.fd.free_fds", decoded.fd.free_fds, 646u64)
+    std.test.assert_msg(decoded.fd.safe_for_launch, "decoded safe_for_launch")
+    std.test.assert_msg(decoded.aot.is_current, "decoded aot.is_current")
+    let .Some(dfb) = decoded.simfb else {
+        std.test.fail_msg("decoded simfb missing")
+        return
+    }
+    std.test.assert_eq("decoded.simfb.seq", dfb.seq, 42u64)
+    std.test.assert_eq("decoded.simfb.skipped_identical", dfb.skipped_identical, 85u64)
+
+    // PerfActionResult JSON round-trip
+    let act = PerfActionResult {
+        ok: true
+        device: "bloodapple"
+        action: "pause"
+        method: "sigstop-fallback"
+        elapsed_ms: 14u64
+        message: "warm-standby frozen"
+    }
+    let act_js = std.json.encode(act)
+    let act_dec = std.json.decode<PerfActionResult>(act_js)?
+    std.test.assert_msg(act_dec.ok, "act_dec.ok")
+    std.test.assert_eq("act_dec.elapsed_ms", act_dec.elapsed_ms, 14u64)
+}
+
+test "test_perf_live_proc_absent_device_safe" {
+    provide { std.sys.SystemFs } {
+        let missing = inspect_fd_headroom("nonexistent_perf_device_999")
+        std.test.assert_msg(!missing.found, "absent device reports found=false")
+        std.test.assert_msg(!missing.safe_for_launch, "absent device reports safe_for_launch=false")
+        let pids = find_device_guest_pids("nonexistent_perf_device_999")
+        std.test.assert_eq("absent_pids_empty", pids.len(), 0u64)
+    }
+}
+
+test "test_perf_live_bloodapple_readonly_probe" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let devs = discover_devices()
+        let found_ba: Option<AppleDevice> = .None
+        for d in devs {
+            if d.name == "bloodapple" && d.running {
+                found_ba = .Some(d.clone())
+                break
+            }
+        }
+        let .Some(dev) = found_ba else {
+            return
+        }
+
+        let fd = inspect_fd_headroom("bloodapple")
+        std.test.assert_msg(fd.found, "live bloodapple found via /proc")
+        std.test.assert_msg(fd.fuse_pid > 0u64, "live fuse-overlayfs pid > 0")
+        std.test.assert_msg(fd.darling_pid > 0u64, "live darlingserver pid > 0")
+        std.test.assert_msg(fd.used_fds > 0u64, "live used_fds > 0")
+        std.test.assert_msg(fd.max_fds >= 1024u64, "live max_fds >= 1024")
+
+        let guest_pids = find_device_guest_pids("bloodapple")
+        std.test.assert_msg(guest_pids.len() >= 10u64, "live bloodapple has >= 10 guest pids")
+
+        let aot = inspect_aot_health("bloodapple")
+        std.test.assert_msg(aot.total_chunks > 0u64, "live AOT total_chunks > 0")
+        std.test.assert_msg(aot.code_mb > 0u64, "live AOT code_mb > 0")
+
+        let fb_opt = sample_simfb_telemetry(dev.clone())
+        let .Some(fb) = fb_opt else {
+            std.test.fail_msg("live bloodapple SFBR telemetry returned None")
+            return
+        }
+        std.test.assert_msg(fb.width > 0u32 && fb.height > 0u32, "live SFBR dimensions > 0")
+        std.test.assert_msg(fb.seq > 0u64, "live SFBR seq > 0")
+        std.test.assert_msg(fb.ring_mb > 1.0, "live SFBR ring_mb > 1 MB")
+
+        let human = format_perf_report(fd.clone(), aot.clone(), .Some(fb.clone()))
+        std.test.assert_msg(human.contains("bloodapple"), "live human report names bloodapple")
+        let js = format_perf_report_json(fd, aot, .Some(fb))
+        let decoded = std.json.decode<PerfReport>(js)?
+        std.test.assert_eq_str("live_decoded_dev", decoded.device, "bloodapple")
+        std.test.assert_msg(decoded.fd.found, "live decoded fd.found")
+    }
+}
+

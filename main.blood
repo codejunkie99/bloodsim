@@ -36,10 +36,29 @@ priv fn parse_u16_arg(s: str, fallback: u16) -> u16 {
     if acc > 65535u64 { fallback } else { acc.to_u16() }
 }
 
+priv fn parse_u32_arg(s: str, fallback: u32) -> u32 {
+    if s.len() == 0u64 {
+        return fallback
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return fallback
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        i += 1u64
+    }
+    if acc > 4294967295u64 { fallback } else { acc.to_u32() }
+}
+
 priv fn print_usage() needs { std.sys.Stdio } {
-    print_out("BloodSim v0.2.0 — Zero-Unsafe iOS Simulator in Blood (Pure-Blood Engine + Direct x86Sim Port)\n\n")
+    print_out("BloodSim v1.0.0 — Zero-Unsafe iOS Simulator in Blood (Pure-Blood Engine + Direct x86Sim Port)\n\n")
     print_out("Usage:\n")
-    print_out("  bloodsim doctor                                  Audit local toolchains (Blood, Swift 6.4, Clang, iOS SDK, Rust, x86Sim)\n")
+    print_out("  bloodsim doctor                                  Audit local toolchains (Blood, Swift 6.4, Clang, expanded iOS SDK, Rust, x86Sim)\n")
+    print_out("  bloodsim sdk audit [--sdk DIR] [--swiftui FILE]  Audit expanded 52-type SwiftUI.swift ABI against iOS 27.2 .tbd stubs\n")
+    print_out("  bloodsim sdk synth [--sdk DIR]                   Synthesize 7-framework Apple iOS SDK symbol report (>100k exports)\n")
     print_out("  bloodsim device list                             List simulated devices\n")
     print_out("  bloodsim device create <name> [--model M]        Create a device (iphone17pro|iphone16|iphonese|ipadpro|watchultra|appletv)\n")
     print_out("  bloodsim device delete <name>                    Delete a device\n")
@@ -47,7 +66,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     print_out("  bloodsim shutdown <name>                         Shut down a simulated device\n")
     print_out("  bloodsim erase <name>                            Erase a stopped simulated device\n")
     print_out("  bloodsim build <file> [--mode fast|arm64] [--out DIR] [--bundle-id ID]\n")
-    print_out("                                                   Build Swift/SwiftUI/ObjC/C/Rust/Blood for iOS\n")
+    print_out("                                                   Build Swift/SwiftUI (expanded 52-type SDK)/ObjC/C/Rust/Blood for iOS\n")
     print_out("  bloodsim run <file.swift> [--device D] [--model M] [--appearance dark|light] [--tap Q] [--screenshot OUT.png] [--frame]\n")
     print_out("                                                   Build, launch, interact, snapshot & screenshot in milliseconds\n")
     print_out("  bloodsim inspect <macho|.app|.ipa>               Inspect real Mach-O 64/Fat binary, .app bundle, or .ipa\n")
@@ -67,12 +86,19 @@ priv fn print_usage() needs { std.sys.Stdio } {
     print_out("  bloodsim apple launch|terminate <name> <bid>     Launch or terminate an app on real Apple iOS 27.2\n")
     print_out("  bloodsim apple run <name> <file.swift> [--bundle-id ID] [--out DIR] [--tap TARGET] [--screenshot OUT.png] [--frame] [--div N]\n")
     print_out("                                                   Build ARM64 SwiftUI Mach-O -> convert -> install -> launch -> tap -> screenshot on real iOS 27.2\n")
+    print_out("  bloodsim apple perf <name> [--json]              Inspect FD headroom, AOT cache health, and live SFBR telemetry\n")
+    print_out("  bloodsim apple pause|resume <name>               Warm-standby freeze/wake (~2 ms) all guest PIDs with 0% idle CPU\n")
+    print_out("  bloodsim apple aot-update <name>                 Consolidate & update ARM64 AOT translation cache\n")
+    print_out("  bloodsim apple reload <name> <patch.swift> [--rev N]\n")
+    print_out("                                                   Sub-second (~200 ms) live ARM64 SwiftUI .dylib hot-reload (no relaunch)\n")
+    print_out("  bloodsim apple watch <name> <patch.swift> [--cycles N]\n")
+    print_out("                                                   Watch patch .swift and live hot-reload on every save\n")
     print_out("  bloodsim apple start|stop|restart <name>         Start, stop, or restart a real Apple iOS 27.2 simulator device\n")
     print_out("  bloodsim verify                                  Run exhaustive formal verification models (2,827 states / 34,971 transitions)\n")
     print_out("  bloodsim bench                                   Run live end-to-end performance benchmarks\n")
     print_out("  bloodsim serve [--port 7480] [--device D] [--swift FILE]\n")
-    print_out("                                                   Start live interactive Web Simulator Hub\n")
-    print_out("  bloodsim mcp [--device D]                        Start stdio MCP server for AI coding agents\n")
+    print_out("                                                   Start Live Interactive Web Simulator Cockpit (ETag 304, swipe, SIMAX, HID keys)\n")
+    print_out("  bloodsim mcp [--device D]                        Start 18-tool stdio MCP server (10 sim_* + 8 apple_*) for AI agents\n")
 }
 
 priv fn parse_f64_arg(s: str, fallback: f64) -> f64 {
@@ -388,6 +414,109 @@ priv fn cmd_apple(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.
         return 0u8
     }
 
+    if sub == "perf" {
+        let dev_name = "default"
+        let want_json = false
+        let i: u64 = 2u64
+        while i < args.len() {
+            if args[i] == "--json" {
+                want_json = true
+                i += 1u64
+            } else {
+                dev_name = args[i].clone()
+                i += 1u64
+            }
+        }
+        let .Some(dev) = find_apple_dev_by_name(dev_name) else {
+            std.sys.Stdio.eprintln("Apple device not found: ${dev_name}")
+            return 1u8
+        }
+        let rep = bloodsim.x86sim.inspect_device_perf(dev)
+        if want_json {
+            let j = bloodsim.x86sim.format_perf_report_json(rep.fd, rep.aot, rep.simfb)
+            print_out("${j}\n")
+        } else {
+            print_out(bloodsim.x86sim.format_perf_report(rep.fd, rep.aot, rep.simfb))
+        }
+        return 0u8
+    }
+
+    if sub == "pause" && args.len() >= 3u64 {
+        let res = bloodsim.x86sim.pause_device(args[2u64])
+        let st = if res.ok { "OK" } else { "FAILED" }
+        print_out("Apple pause [${st}] device=${res.device} method=${res.method} elapsed=${res.elapsed_ms}ms — ${res.message}\n")
+        return if res.ok { 0u8 } else { 1u8 }
+    }
+
+    if sub == "resume" && args.len() >= 3u64 {
+        let res = bloodsim.x86sim.resume_device(args[2u64])
+        let st = if res.ok { "OK" } else { "FAILED" }
+        print_out("Apple resume [${st}] device=${res.device} method=${res.method} elapsed=${res.elapsed_ms}ms — ${res.message}\n")
+        return if res.ok { 0u8 } else { 1u8 }
+    }
+
+    if sub == "aot-update" && args.len() >= 3u64 {
+        let res = bloodsim.x86sim.update_aot_cache(args[2u64])
+        let st = if res.ok { "OK" } else { "FAILED" }
+        print_out("Apple AOT update [${st}] device=${res.device} method=${res.method} elapsed=${res.elapsed_ms}ms — ${res.message}\n")
+        return if res.ok { 0u8 } else { 1u8 }
+    }
+
+    if sub == "reload" && args.len() >= 4u64 {
+        let dev_name = args[2u64].clone()
+        let patch_path = args[3u64].clone()
+        let rev: u32 = 0u32
+        let i: u64 = 4u64
+        while i < args.len() {
+            if args[i] == "--rev" && i + 1u64 < args.len() {
+                rev = parse_u32_arg(args[i + 1u64], 0u32)
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        }
+        let .Some(dev) = find_apple_dev_by_name(dev_name) else {
+            std.sys.Stdio.eprintln("Apple device not found: ${dev_name}")
+            return 1u8
+        }
+        if rev == 0u32 {
+            let marker = std.sys.Fs.read_text(bloodsim.reload.latest_marker_path(dev)) ?? ""
+            rev = bloodsim.reload.parse_latest_revision(marker) + 1u32
+        }
+        let res = bloodsim.reload.compile_and_push_patch(dev, patch_path, rev)
+        print_out("${bloodsim.reload.format_reload_report(res)}\n")
+        return if res.ok { 0u8 } else { 1u8 }
+    }
+
+    if sub == "watch" && args.len() >= 4u64 {
+        let dev_name = args[2u64].clone()
+        let patch_path = args[3u64].clone()
+        let cycles: u32 = 6000u32
+        let i: u64 = 4u64
+        while i < args.len() {
+            if args[i] == "--cycles" && i + 1u64 < args.len() {
+                cycles = parse_u32_arg(args[i + 1u64], 6000u32)
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        }
+        let .Some(dev) = find_apple_dev_by_name(dev_name) else {
+            std.sys.Stdio.eprintln("Apple device not found: ${dev_name}")
+            return 1u8
+        }
+        print_out("Watching ${patch_path} for live ARM64 hot-reload on ${dev.name} (max_cycles=${cycles})...\n")
+        let results = bloodsim.reload.watch_and_reload(dev, patch_path, cycles)
+        let any_fail = false
+        for r in results {
+            print_out("${bloodsim.reload.format_reload_report(r)}\n")
+            if !r.ok {
+                any_fail = true
+            }
+        }
+        return if any_fail { 1u8 } else { 0u8 }
+    }
+
     if (sub == "start" || sub == "stop" || sub == "restart") && args.len() >= 3u64 {
         let (ok, out, err) = bloodsim.x86sim.x86sim_ctl([sub.clone(), args[2u64].clone()], 60000u64)
         if out != "" { print_out(out) }
@@ -395,7 +524,44 @@ priv fn cmd_apple(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.
         return if ok { 0u8 } else { 1u8 }
     }
 
-    std.sys.Stdio.eprintln("usage: bloodsim apple list|screenshot|tap|button|type|ax|install|launch|terminate|run|start|stop|restart ...")
+    std.sys.Stdio.eprintln("usage: bloodsim apple list|screenshot|tap|button|type|ax|install|launch|terminate|run|perf|pause|resume|aot-update|reload|watch|start|stop|restart ...")
+    2u8
+}
+
+priv fn cmd_sdk(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("usage: bloodsim sdk audit|synth [--sdk DIR] [--swiftui FILE]")
+        return 2u8
+    }
+    let sub = args[1u64].clone()
+    let sdk_root = bloodsim.sdk.default_sdk_root()
+    let swiftui_path = bloodsim.sdk.expanded_swiftui_source_path()
+    let i: u64 = 2u64
+    while i < args.len() {
+        if args[i] == "--sdk" && i + 1u64 < args.len() {
+            sdk_root = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--swiftui" && i + 1u64 < args.len() {
+            swiftui_path = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    if sub == "audit" {
+        let audit = bloodsim.sdk.audit_swiftui_symbols(sdk_root, swiftui_path)
+        print_out(bloodsim.sdk.format_audit_report(audit))
+        return if audit.ok { 0u8 } else { 1u8 }
+    }
+
+    if sub == "synth" {
+        let report = bloodsim.sdk.synthesize_sdk_report(sdk_root)
+        print_out(bloodsim.sdk.format_sdk_report(report))
+        return if report.swiftui_audit.ok { 0u8 } else { 1u8 }
+    }
+
+    std.sys.Stdio.eprintln("usage: bloodsim sdk audit|synth [--sdk DIR] [--swiftui FILE]")
     2u8
 }
 
@@ -538,10 +704,19 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
 
     let cmd = args[0u64].clone()
 
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        print_out("BloodSim v1.0.0\n")
+        return 0u8
+    }
+
     if cmd == "doctor" {
         let st = bloodsim.build.detect_toolchains()
         print_out(bloodsim.build.format_toolchains(st))
         return 0u8
+    }
+
+    if cmd == "sdk" {
+        return cmd_sdk(args)
     }
 
     if cmd == "verify" {

@@ -101,7 +101,7 @@ pub fn detect_toolchains() -> ToolchainStatus needs { std.sys.Env, std.sys.Fs, s
 
     let sdk_free = "${home}/.local/share/omarchy-apple-dev/sdk-free"
     st.ios_sdk_free_ok = file_exists("${sdk_free}/swiftc.sh") && file_exists("${sdk_free}/cc.sh") && file_exists("${sdk_free}/iPhoneOS.sdk/SDKSettings.json")
-    st.ios_swiftui_ok = file_exists("${sdk_free}/swiftui/swiftui-build.sh")
+    st.ios_swiftui_ok = file_exists(bloodsim.sdk.expanded_swiftui_source_path()) || file_exists("${sdk_free}/swiftui/swiftui-build.sh")
 
     let (xt_ok, xt_out, _, _) = run_cmd("${home}/.local/bin/xtool", ["--version"], "", 5000u64)
     st.xtool_ok = xt_ok
@@ -123,7 +123,7 @@ pub fn format_toolchains(st: ToolchainStatus) -> str {
     let s = if st.swift_ok { "OK (${st.swift_version})" } else { "MISSING" }
     let c = if st.clang_ok { "OK" } else { "MISSING" }
     let sdk = if st.ios_sdk_free_ok { "OK (arm64-apple-ios17.0 overlays + ld64.lld)" } else { "NOT BUILT" }
-    let sui = if st.ios_swiftui_ok { "OK (swiftui-build.sh)" } else { "NOT BUILT" }
+    let sui = if st.ios_swiftui_ok { "OK (expanded 52-type assets/sdk/SwiftUI.swift + swiftui-build.sh)" } else { "NOT BUILT" }
     let xt = if st.xtool_ok { "OK (${st.xtool_version})" } else { "NOT READY" }
     let rst = if st.rust_ios_ok { "OK (aarch64-apple-ios-sim)" } else { "NOT INSTALLED" }
     let x86 = if st.x86sim_ok { "OK (~/.local/bin/x86sim)" } else { "NOT INSTALLED" }
@@ -251,25 +251,48 @@ pub fn build_app(source_path: str, out_dir: str, mode: str, bundle_id_opt: str) 
         }
     }
 
-    // Real ARM64 iOS Mach-O SwiftUI build via sdk-free/swiftui/swiftui-build.sh + simulator conversion
+    // Real ARM64 iOS Mach-O SwiftUI build via expanded 52-type assets/sdk/SwiftUI.swift
+    // (falling back to sdk-free/swiftui/swiftui-build.sh) + full-screen Info.plist + simulator conversion
     if kind == .SwiftUI && (mode == "arm64" || mode == "macho" || mode == "apple" || mode == "sim") {
         let bin_out = "${app_dir}/${name}"
-        let (ok, so, se, _) = run_cmd(
-            "bash",
-            ["-c", "${env_prelude}; \"${sdk_free}/swiftui/swiftui-build.sh\" -o \"${bin_out}\" \"${source_path}\""],
-            "",
-            120000u64,
-        )
+        let expanded_swiftui = bloodsim.sdk.expanded_swiftui_source_path()
+        let ok = false
+        let so = ""
+        let se = ""
+        let msg = "SwiftUI ARM64 compile failed"
+
+        if file_exists(expanded_swiftui) {
+            let er = bloodsim.sdk.compile_with_expanded_swiftui(source_path, bin_out)
+            let _ = std.sys.Fs.remove("${bin_out}.o") ?? ()
+            ok = er.ok
+            so = er.stdout
+            se = er.stderr
+            if !ok && er.missing_symbols.len() > 0u64 {
+                se = "${se}\nMissing SwiftUI symbols (${er.missing_symbols.len()}): ${er.missing_symbols[0u64]}"
+            }
+            msg = er.message
+        } else {
+            let (sok, sso, sse, _) = run_cmd(
+                "bash",
+                ["-c", "${env_prelude}; \"${sdk_free}/swiftui/swiftui-build.sh\" -o \"${bin_out}\" \"${source_path}\""],
+                "",
+                120000u64,
+            )
+            ok = sok
+            so = sso
+            se = sse
+            msg = if ok { "Compiled ARM64 iOS SwiftUI Mach-O binary" } else { "SwiftUI ARM64 compile failed" }
+        }
+
         let _ = write_info_plist(app_dir, name, bid, name, "iphoneos")
         let final_ok = ok
         let final_so = so
         let final_se = se
-        let msg = if ok { "Compiled ARM64 iOS SwiftUI Mach-O binary" } else { "SwiftUI ARM64 compile failed" }
         if ok && file_exists("${home}/.local/bin/x86sim") {
             let (cok, _, cso, cse) = convert_to_sim_app(home, app_dir, name, out_dir)
             if cok {
                 final_so = "${final_so}\n${cso}"
-                msg = "Compiled & ad-hoc signed ARM64 iOS Simulator SwiftUI .app (zero-Xcode)"
+                msg = "Compiled & ad-hoc signed ARM64 iOS Simulator SwiftUI .app (${msg})"
             } else {
                 final_se = "${final_se}\n${cse}"
                 final_ok = false

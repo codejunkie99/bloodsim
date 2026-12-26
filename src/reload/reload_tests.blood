@@ -1,0 +1,285 @@
+namespace bloodsim.reload
+
+priv fn test_cleanup_tree(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+test "marker_and_hash_helpers" {
+    let a = std.bytes.of_str("title=Hello|step=1")
+    let b = std.bytes.of_str("title=Hello|step=2")
+    let h1 = content_hash_fnv1a(a.view_of())
+    let h2 = content_hash_fnv1a(a.view_of())
+    let h3 = content_hash_fnv1a(b.view_of())
+    std.test.assert_eq("hash_deterministic", h1, h2)
+    std.test.assert_msg(h1 != h3, "1-byte edit changes content hash")
+
+    let marker = format_latest_marker(7u32, "patch_7.dylib", "/Volumes/SystemRoot/tmp/patch_7.dylib")
+    std.test.assert_msg(marker.contains("rev=7"), "marker has rev")
+    std.test.assert_msg(marker.contains("file=patch_7.dylib"), "marker has file")
+    std.test.assert_msg(marker.contains("path=/Volumes/SystemRoot/tmp/patch_7.dylib"), "marker has Darling path")
+    std.test.assert_eq("parse_rev", parse_latest_revision(marker), 7u32)
+    std.test.assert_eq("parse_empty_rev", parse_latest_revision(""), 0u32)
+
+    let dev = bloodsim.x86sim.AppleDevice {
+        name: "testphone"
+        dir: "/tmp/bloodsim_fake_dev"
+    }
+    std.test.assert_eq_str("reload_dir", reload_dir_for_device(dev), "/tmp/bloodsim_fake_dev/data/tmp/bloodreload")
+    std.test.assert_eq_str("latest_marker", latest_marker_path(dev), "/tmp/bloodsim_fake_dev/data/tmp/bloodreload/latest.txt")
+
+    let rep = format_reload_report(ReloadPatchResult {
+        ok: true
+        dylib_path: "/tmp/patch_1.dylib"
+        revision: 1u32
+        compile_ms: 150u64
+        sign_ms: 6u64
+        total_ms: 156u64
+        message: "ok"
+    })
+    std.test.assert_msg(rep.contains("HotReload [OK]"), "report has OK status")
+    std.test.assert_msg(rep.contains("rev=1"), "report has rev")
+    std.test.assert_msg(rep.contains("total=156ms"), "report has total ms")
+}
+
+test "compile_patch_dylib_arm64_retag_and_sign" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let work = "/tmp/bloodsim_reload_unit_compile"
+        let _ = test_cleanup_tree(work)
+        try {
+            std.sys.Fs.make_dir_all(work)?
+        } catch {
+            err => {
+                std.test.assert_msg(false, "mkdir failed: ${err}")
+                return
+            }
+        }
+
+        let patch1_src = generate_sample_patch(HotPatchSpec {
+            revision: 1u32
+            title: "BloodSim Patch v1"
+            subtitle: "Live ARM64 dylib reload"
+            badge: "HOT PATCH #1"
+            accent: "green"
+            icon: "flame.fill"
+            primary_btn: "Turbo Boost +10"
+            step: 10i32
+        })
+        let patch1_path = "${work}/patch_1.swift"
+        let dylib1_path = "${work}/patch_1.dylib"
+        try {
+            std.sys.Fs.write(patch1_path, std.bytes.of_str(patch1_src))?
+        } catch {
+            err => {
+                std.test.assert_msg(false, "write patch1 failed: ${err}")
+                return
+            }
+        }
+
+        let res1 = compile_patch_dylib(patch1_path, dylib1_path, 1u32)
+        std.test.assert_msg(res1.ok, "patch 1 compile+retag+sign ok: ${res1.message}")
+        std.test.assert_eq("rev1", res1.revision, 1u32)
+        std.test.assert_eq_str("dylib1_path", res1.dylib_path, dylib1_path)
+
+        // Validate real ARM64 Mach-O MH_DYLIB header, IOSSimulator platform, and ad-hoc signature
+        let raw1 = std.sys.Fs.read(dylib1_path) ?? []
+        std.test.assert_msg(raw1.len() > 16384u64, "compiled ARM64 dylib non-trivial size")
+        let info1 = try {
+            bloodsim.macho.parse_macho(raw1.view_of())?
+        } catch {
+            err => {
+                std.test.assert_msg(false, "parse_macho failed: ${err}")
+                return
+            }
+        }
+        std.test.assert_eq("file_type_mh_dylib", info1.file_type, MH_DYLIB_FILE_TYPE)
+        std.test.assert_eq_str("arch_arm64", info1.arch_name, "arm64")
+        std.test.assert_eq("platform_iossimulator", info1.platform, bloodsim.macho.BuildPlatform.IOSSimulator)
+        std.test.assert_msg(info1.has_code_signature, "dylib has LC_CODE_SIGNATURE ad-hoc signature")
+        std.test.assert_msg(!info1.encrypted, "dylib is unencrypted")
+        std.test.assert_msg(info1.dylibs.len() >= 3u64, "dylib links libSystem/libobjc/libswiftCore")
+
+        // Second incremental compile with warm PCM cache
+        let patch2_src = generate_sample_patch(HotPatchSpec {
+            revision: 2u32
+            title: "BloodSim Patch v2"
+            subtitle: "Warm incremental patch"
+            badge: "HOT PATCH #2"
+            accent: "blue"
+            icon: "sparkles"
+            primary_btn: "Overdrive +25"
+            step: 25i32
+        })
+        let patch2_path = "${work}/patch_2.swift"
+        let dylib2_path = "${work}/patch_2.dylib"
+        try {
+            std.sys.Fs.write(patch2_path, std.bytes.of_str(patch2_src))?
+        } catch {
+            err => {
+                std.test.assert_msg(false, "write patch2 failed: ${err}")
+                return
+            }
+        }
+        let res2 = compile_patch_dylib(patch2_path, dylib2_path, 2u32)
+        std.test.assert_msg(res2.ok, "patch 2 compile ok: ${res2.message}")
+        std.test.assert_msg(res2.total_ms < 1500u64, "warm incremental patch compile+retag+sign fast (${res2.total_ms}ms)")
+
+        let _ = test_cleanup_tree(work)
+    }
+}
+
+test "push_patch_to_device_atomic_staging_and_watch" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let work = "/tmp/bloodsim_reload_unit_stage"
+        let fake_dev_dir = "${work}/device-a64-unit"
+        let _ = test_cleanup_tree(work)
+        try {
+            std.sys.Fs.make_dir_all("${fake_dev_dir}/data/tmp")?
+        } catch {
+            err => {
+                std.test.assert_msg(false, "mkdir fake device failed: ${err}")
+                return
+            }
+        }
+
+        let dev = bloodsim.x86sim.AppleDevice {
+            name: "unitphone"
+            dir: fake_dev_dir.clone()
+        }
+
+        let patch_path = "${work}/live_patch.swift"
+        let patch_src = generate_sample_patch(HotPatchSpec {
+            revision: 1u32
+            title: "Stage Test v1"
+            subtitle: "Atomic staging check"
+            badge: "STAGED #1"
+            accent: "green"
+            icon: "checkmark.circle.fill"
+            primary_btn: "Boost +5"
+            step: 5i32
+        })
+        try {
+            std.sys.Fs.write(patch_path, std.bytes.of_str(patch_src))?
+        } catch {
+            err => {
+                std.test.assert_msg(false, "write patch failed: ${err}")
+                return
+            }
+        }
+
+        let dylib_out = "${work}/patch_1.dylib"
+        let comp = compile_patch_dylib(patch_path, dylib_out, 1u32)
+        std.test.assert_msg(comp.ok, "compile ok: ${comp.message}")
+
+        let pushed = push_patch_to_device(dev, comp.dylib_path, 1u32)
+        std.test.assert_msg(pushed.ok, "push_patch_to_device ok: ${pushed.message}")
+
+        let staged_dylib = "${fake_dev_dir}/data/tmp/bloodreload/patch_1.dylib"
+        let staged_marker = "${fake_dev_dir}/data/tmp/bloodreload/latest.txt"
+        std.test.assert_eq_str("staged_path", pushed.dylib_path, staged_dylib)
+
+        let marker_text = std.sys.Fs.read_text(staged_marker) ?? ""
+        std.test.assert_eq("marker_rev_1", parse_latest_revision(marker_text), 1u32)
+        std.test.assert_msg(marker_text.contains("file=patch_1.dylib"), "latest.txt names patch_1.dylib")
+        std.test.assert_msg(marker_text.contains("path=/Volumes/SystemRoot${staged_dylib}"), "latest.txt includes Darling path")
+
+        let staged_bytes = std.sys.Fs.read(staged_dylib) ?? []
+        let info = try {
+            bloodsim.macho.parse_macho(staged_bytes.view_of())?
+        } catch {
+            err => {
+                std.test.assert_msg(false, "staged parse_macho failed: ${err}")
+                return
+            }
+        }
+        std.test.assert_eq("staged_mh_dylib", info.file_type, MH_DYLIB_FILE_TYPE)
+        std.test.assert_eq("staged_sim_platform", info.platform, bloodsim.macho.BuildPlatform.IOSSimulator)
+        std.test.assert_msg(info.has_code_signature, "staged dylib retains ad-hoc signature")
+
+        // watch_and_reload should continue monotonically at rev=2 and NOT duplicate on unchanged cycle 2
+        let watch_res = watch_and_reload(dev, patch_path, 2u32)
+        std.test.assert_eq("watch_pushed_once", watch_res.len(), 1u64)
+        std.test.assert_msg(watch_res[0u64].ok, "watch cycle 0 ok: ${watch_res[0u64].message}")
+        std.test.assert_eq("watch_monotonic_rev2", watch_res[0u64].revision, 2u32)
+
+        let marker_after = std.sys.Fs.read_text(staged_marker) ?? ""
+        std.test.assert_eq("marker_rev_2", parse_latest_revision(marker_after), 2u32)
+
+        let cleared = clear_device_patches(dev)
+        std.test.assert_msg(cleared, "clear_device_patches ok")
+        let exists_after = std.sys.Fs.exists(staged_marker) ?? true
+        std.test.assert_msg(!exists_after, "latest.txt removed after clear_device_patches")
+
+        let _ = test_cleanup_tree(work)
+    }
+}
+
+test "build_hot_host_app_end_to_end" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let out_dir = "/tmp/bloodsim_reload_unit_hostapp"
+        let _ = test_cleanup_tree(out_dir)
+
+        let res = build_hot_host_app(HotHostAppSpec {
+            demo_swift_path: "examples/HotReloadDemo.swift"
+            host_swift_path: "assets/reload/HotReloadHost.swift"
+            out_dir: out_dir.clone()
+            app_name: "HotReloadDemo"
+            bundle_id: "com.bloodsim.hotreload.unit"
+        })
+        std.test.assert_msg(res.ok, "build_hot_host_app ok: ${res.message}")
+
+        let bin_path = "${out_dir}/HotReloadDemo.app/HotReloadDemo"
+        let raw = std.sys.Fs.read(bin_path) ?? []
+        std.test.assert_msg(raw.len() > 32768u64, "host app binary non-trivial size")
+        let info = try {
+            bloodsim.macho.parse_macho(raw.view_of())?
+        } catch {
+            err => {
+                std.test.assert_msg(false, "host app parse_macho failed: ${err}")
+                return
+            }
+        }
+        std.test.assert_eq("host_mh_execute", info.file_type, 2u32)
+        std.test.assert_eq_str("host_arm64", info.arch_name, "arm64")
+        std.test.assert_eq("host_sim_platform", info.platform, bloodsim.macho.BuildPlatform.IOSSimulator)
+        std.test.assert_msg(info.has_code_signature, "host app binary ad-hoc signed")
+
+        let _ = test_cleanup_tree(out_dir)
+    }
+}
+
+test "compile_patch_dylib_error_handling" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let missing = compile_patch_dylib("/tmp/does_not_exist_bloodreload_999.swift", "/tmp/out_none.dylib", 1u32)
+        std.test.assert_msg(!missing.ok, "missing patch fails cleanly")
+        std.test.assert_msg(missing.message.contains("not found"), "missing error message clear")
+
+        let bad_dir = "/tmp/bloodsim_reload_unit_bad"
+        let _ = test_cleanup_tree(bad_dir)
+        try {
+            std.sys.Fs.make_dir_all(bad_dir)?
+        } catch {
+            err => {
+                std.test.assert_msg(false, "mkdir bad_dir failed: ${err}")
+                return
+            }
+        }
+        let bad_swift = "${bad_dir}/broken.swift"
+        try {
+            std.sys.Fs.write(bad_swift, std.bytes.of_str("func broken( -> ??? {"))?
+        } catch {
+            err => {
+                std.test.assert_msg(false, "write bad_swift failed: ${err}")
+                return
+            }
+        }
+        let bad = compile_patch_dylib(bad_swift, "${bad_dir}/broken.dylib", 1u32)
+        std.test.assert_msg(!bad.ok, "broken swift fails cleanly")
+        std.test.assert_msg(bad.message.contains("swift-frontend compile failed"), "diagnostic identifies swift-frontend error")
+        let _ = test_cleanup_tree(bad_dir)
+    }
+}

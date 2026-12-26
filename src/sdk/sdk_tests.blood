@@ -1,0 +1,160 @@
+namespace bloodsim.sdk
+
+test "parse_tbd_v4_multi_doc_and_queries" {
+    let sample = "--- !tapi-tbd\ntbd-version:          4\ntargets:              [ arm64-ios, arm64e-ios ]\ninstall-name:         '/System/Library/Frameworks/SwiftUI.framework/SwiftUI'\ncurrent-version:      8.2.11\nreexported-libraries:\n  - targets:          [ arm64-ios, arm64e-ios ]\n    libraries:        [ '/System/Library/Frameworks/SwiftUICore.framework/SwiftUICore', '/System/Library/Frameworks/UIKit.framework/UIKit' ]\nexports:\n  - targets:          [ arm64-ios, arm64e-ios ]\n    symbols:          [ _$$s7SwiftUI6HStackVMn,\n                       _$$s7SwiftUI6ZStackVMn,\n                       _$$s7SwiftUI6ToggleVA2A4TextVRszrlE_4isOnACyAEGqd___AA7BindingVySbGtcSyRd__lufC,\n                       _OBJC_CLASS_$$_SwiftUIBridge,\n                       _swiftui_c_helper ]\n    objc-classes:    [ SwiftUIBridge, HostingController ]\n    objc-ivars:      [ SwiftUIBridge._root ]\n--- !tapi-tbd\ntbd-version:          4\ntargets:              [ arm64-ios ]\ninstall-name:         '/System/Library/Frameworks/SwiftUICore.framework/SwiftUICore'\ncurrent-version:      8.2.11\nexports:\n  - targets:          [ arm64-ios ]\n    symbols:          [ _$$s7SwiftUI4TextVN,\n                       _$$s7SwiftUI5ColorV4cyanACvgZ,\n                       _$$s10Foundation4DateVMn ]\n...\n"
+
+    let idx = parse_tbd_text(sample)?
+    std.test.assert_eq("doc_count", idx.docs.len(), 2u64)
+    std.test.assert_eq("tbd_v4", idx.docs[0u64].tbd_version, 4u32)
+    std.test.assert_eq_str("fw0_name", idx.docs[0u64].framework_name, "SwiftUI")
+    std.test.assert_eq_str("fw0_ver", idx.docs[0u64].current_version, "8.2.11")
+    std.test.assert_eq("fw0_targets", idx.docs[0u64].targets.len(), 2u64)
+    std.test.assert_eq("fw0_reexports", idx.docs[0u64].reexported_libraries.len(), 2u64)
+    std.test.assert_eq_str("fw1_name", idx.docs[1u64].framework_name, "SwiftUICore")
+
+    std.test.assert_eq("total_syms", total_symbol_count(idx), 8u64)
+    std.test.assert_eq("swift_syms", idx.swift_symbol_count, 6u64)
+    std.test.assert_eq("objc_syms", idx.objc_symbol_count, 1u64)
+    std.test.assert_eq("c_syms", idx.c_symbol_count, 1u64)
+    std.test.assert_msg(has_symbol(idx, "_$$s7SwiftUI6HStackVMn"), "has HStack nominal descriptor")
+    std.test.assert_msg(has_symbol(idx, "_$$s7SwiftUI5ColorV4cyanACvgZ"), "has Color.cyan getter")
+    std.test.assert_msg(!has_symbol(idx, "_$$s7SwiftUI99NonExistentVMn"), "missing symbol absent")
+    std.test.assert_msg(has_objc_class(idx, "HostingController"), "has ObjC class")
+    std.test.assert_eq("objc_ivars", idx.objc_ivars.len(), 1u64)
+
+    std.test.assert_eq("prefix_count", count_symbols_with_prefix(idx, "_$$s7SwiftUI"), 5u64)
+    let sui_only = filter_symbols_by_module(idx, "SwiftUI", 0u64)
+    std.test.assert_eq("module_filter_count", sui_only.len(), 5u64)
+    let limited = filter_symbols_by_prefix(idx, "_$$s7SwiftUI", 2u64)
+    std.test.assert_eq("prefix_limit", limited.len(), 2u64)
+
+    let req: Vec<str> = ["_$$s7SwiftUI6HStackVMn", "_$$s7SwiftUI4TextVN", "_$$s7SwiftUI9GhostTypeVMn"]
+    let missing = check_missing_symbols(idx, req.view_of())
+    std.test.assert_eq("missing_count", missing.len(), 1u64)
+    std.test.assert_eq_str("missing_sym", missing[0u64], "_$$s7SwiftUI9GhostTypeVMn")
+}
+
+test "parse_tbd_v5_json_format" {
+    let sample_v5 = "{\n  \"main_library\": {\n    \"current_versions\": [ { \"version\": \"9.0.1\" } ],\n    \"exported_symbols\": [\n      {\n        \"data\": {\n          \"global\": [ \"_$$s7SwiftUI6CircleVMn\", \"_$$s7SwiftUI7CapsuleVMn\" ],\n          \"objc_class\": [ \"UIWindow\", \"UIView\" ],\n          \"objc_ivar\": [ \"UIView._layer\" ]\n        },\n        \"text\": {\n          \"global\": [ \"_$$s7SwiftUI6CircleVACycfC\", \"_UIApplicationMain\" ]\n        }\n      }\n    ],\n    \"install_names\": [ { \"name\": \"/System/Library/Frameworks/UIKit.framework/UIKit\" } ],\n    \"reexported_libraries\": [ { \"names\": [ \"/System/Library/PrivateFrameworks/UIKitCore.framework/UIKitCore\" ] } ],\n    \"target_info\": [ { \"target\": \"arm64-ios\" } ]\n  },\n  \"tapi_tbd_version\": 5\n}\n"
+
+    let idx = parse_tbd_text(sample_v5)?
+    std.test.assert_eq("v5_docs", idx.docs.len(), 1u64)
+    std.test.assert_eq("v5_ver", idx.docs[0u64].tbd_version, 5u32)
+    std.test.assert_eq_str("v5_fw", idx.docs[0u64].framework_name, "UIKit")
+    std.test.assert_eq_str("v5_curver", idx.docs[0u64].current_version, "9.0.1")
+    std.test.assert_eq("v5_targets", idx.docs[0u64].targets.len(), 1u64)
+    std.test.assert_eq("v5_reexports", idx.docs[0u64].reexported_libraries.len(), 1u64)
+    std.test.assert_eq("v5_syms", total_symbol_count(idx), 4u64)
+    std.test.assert_eq("v5_swift_syms", idx.swift_symbol_count, 3u64)
+    std.test.assert_msg(has_symbol(idx, "_$$s7SwiftUI6CircleVACycfC"), "v5 text global parsed")
+    std.test.assert_msg(has_symbol(idx, "_UIApplicationMain"), "v5 C global parsed")
+    std.test.assert_msg(has_objc_class(idx, "UIWindow"), "v5 objc_class parsed")
+    std.test.assert_eq("v5_ivars", idx.objc_ivars.len(), 1u64)
+
+    // Empty input must fail cleanly
+    let empty_failed = try {
+        let _ = parse_tbd_text("   \n\t  ")?
+        false
+    } catch {
+        TbdError.EmptyInput => true
+        TbdError.FileReadFailed(_) => false
+        TbdError.InvalidFormat(_) => false
+    }
+    std.test.assert_msg(empty_failed, "empty .tbd input fails with TbdError.EmptyInput")
+}
+
+test "swift_mangled_symbol_classifier" {
+    std.test.assert_msg(is_swift_mangled("_$$s7SwiftUI4TextVN"), "detects _$$s")
+    std.test.assert_msg(is_swift_mangled("$$s10Foundation4DateVMn"), "detects $$s")
+    std.test.assert_msg(!is_swift_mangled("_objc_msgSend"), "rejects C symbol")
+
+    std.test.assert_eq_str("mod_swiftui", extract_swift_module("_$$s7SwiftUI6HStackVMn"), "SwiftUI")
+    std.test.assert_eq_str("mod_foundation", extract_swift_module("_$$s10Foundation4DateVMn"), "Foundation")
+    std.test.assert_eq_str("mod_uikit", extract_swift_module("_$$s5UIKit11UIColorRefVN"), "UIKit")
+    std.test.assert_eq_str("mod_swift", extract_swift_module("_$$sSSN"), "Swift")
+    std.test.assert_eq_str("mod_c", extract_swift_module("_$$sSo6CGRectVN"), "__C")
+
+    let c1 = classify_swift_symbol("_$$s7SwiftUI6HStackVMn")
+    std.test.assert_eq_str("kind_mn", c1.kind, "nominal_type_descriptor")
+    let c2 = classify_swift_symbol("_$$s7SwiftUI6CircleVACycfC")
+    std.test.assert_eq_str("kind_init", c2.kind, "initializer")
+    let c3 = classify_swift_symbol("_$$s7SwiftUI5ColorV4cyanACvgZ")
+    std.test.assert_eq_str("kind_static_get", c3.kind, "static_getter")
+    let c4 = classify_swift_symbol("_$$s7SwiftUI4ViewPAAE7opacityyQrSdFQOMQ")
+    std.test.assert_eq_str("kind_opaque", c4.kind, "opaque_type_descriptor")
+    let c5 = classify_swift_symbol("_$$s7SwiftUI19_ConditionalContentVyxq_GAA4ViewA2aERzAaER_rlMc")
+    std.test.assert_eq_str("kind_conf", c5.kind, "protocol_conformance")
+    let c6 = classify_swift_symbol("_$$s7SwiftUI4ViewMp")
+    std.test.assert_eq_str("kind_proto", c6.kind, "protocol_descriptor")
+}
+
+test "audit_real_ios27_swiftui_tbd_and_expanded_sdk" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let sdk_root = default_sdk_root()
+        let sui_swift = expanded_swiftui_source_path()
+        let audit = audit_swiftui_symbols(sdk_root, sui_swift)
+
+        std.test.assert_msg(audit.ok, "SwiftUI ABI audit ok: ${audit.message}")
+        std.test.assert_msg(audit.tbd_swiftui_symbols > 60000u64, "SwiftUI.tbd exports > 60k symbols")
+        std.test.assert_msg(audit.tbd_swiftuicore_symbols > 40000u64, "SwiftUICore.tbd exports > 40k symbols")
+        std.test.assert_eq("missing_types_zero", audit.missing_types.len(), 0u64)
+        std.test.assert_eq("missing_key_syms_zero", audit.missing_key_symbols.len(), 0u64)
+        std.test.assert_msg(audit.declared_types >= 35u64, "expanded SDK declares >= 35 SwiftUI types")
+        std.test.assert_msg(audit.frozen_types >= 18u64, "expanded SDK marks ABI-verified @frozen types")
+        std.test.assert_msg(audit.resilient_types >= 12u64, "expanded SDK keeps resilient types non-@frozen")
+        std.test.assert_msg(audit.viewbuilder_max_arity >= 8u32, "ViewBuilder supports >= 8 children")
+        std.test.assert_msg(audit.declared_colors >= 18u64, "expanded SDK exposes >= 18 Colors")
+        std.test.assert_msg(audit.declared_fonts >= 11u64, "expanded SDK exposes >= 11 Fonts")
+        std.test.assert_msg(audit.declared_modifiers >= 20u64, "expanded SDK exposes >= 20 View modifiers")
+
+        let report = synthesize_sdk_report(sdk_root)
+        std.test.assert_msg(report.ok, "synthesize_sdk_report ok: ${report.message}")
+        std.test.assert_eq("fw_count", report.frameworks.len(), 7u64)
+        std.test.assert_msg(report.total_unique_symbols > 100000u64, "total unique symbols across 7 frameworks > 100k")
+        std.test.assert_msg(report.total_objc_classes > 5000u64, "total ObjC classes > 5k")
+        let formatted = format_sdk_report(report)
+        std.test.assert_msg(formatted.contains("VERIFIED (0 missing)"), "formatted report shows VERIFIED")
+    }
+}
+
+test "compile_hyperpulse_with_expanded_swiftui_zero_missing_symbols" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let out_bin = "/tmp/bloodsim_sdk_test/HyperPulse"
+        let res = compile_with_expanded_swiftui("examples/HyperPulse.swift", out_bin)
+        std.test.assert_msg(res.ok, "HyperPulse compile ok: ${res.message} ${res.stderr}")
+        std.test.assert_eq("hyperpulse_missing_zero", res.missing_symbols.len(), 0u64)
+        std.test.assert_msg(res.swiftui_symbol_count >= 100u64, "HyperPulse uses >= 100 SwiftUI symbols")
+
+        let raw = std.sys.Fs.read(out_bin) ?? []
+        std.test.assert_msg(raw.len() > 65536u64, "HyperPulse ARM64 Mach-O > 64KB")
+        let info = try {
+            bloodsim.macho.parse_macho(raw.view_of())?
+        } catch {
+            err => {
+                std.test.assert_msg(false, "parse_macho failed: ${err}")
+                return
+            }
+        }
+        std.test.assert_eq_str("hyperpulse_arch", info.arch_name, "arm64")
+        std.test.assert_eq("hyperpulse_platform", info.platform, bloodsim.macho.BuildPlatform.IOS)
+
+        // Verify retag_ios_to_simulator produces a valid IOSSimulator ARM64 Mach-O
+        let retagged = try {
+            bloodsim.macho.retag_ios_to_simulator(raw.view_of())?
+        } catch {
+            err => {
+                std.test.assert_msg(false, "retag_ios_to_simulator failed: ${err}")
+                return
+            }
+        }
+        let sim_info = try {
+            bloodsim.macho.parse_macho(retagged.view_of())?
+        } catch {
+            err => {
+                std.test.assert_msg(false, "parse_macho(retagged) failed: ${err}")
+                return
+            }
+        }
+        std.test.assert_eq("retagged_platform", sim_info.platform, bloodsim.macho.BuildPlatform.IOSSimulator)
+    }
+}

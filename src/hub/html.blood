@@ -6,56 +6,473 @@ pub fn hub_index_html() -> str {
 <head>
 <meta charset=\"utf-8\">
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
-<title>BloodSim — Zero-VM iOS Simulator in Blood</title>
+<title>BloodSim — Live Interactive Apple iOS 27.2 Simulator Cockpit</title>
 <style>
   :root {
-    --bg: #0b0d12; --panel: #131722; --panel2: #1a2030; --border: #262e42;
-    --text: #eef2ff; --muted: #8b95b0; --accent: #ff4d4f; --blue: #3b82f6; --green: #22c55e;
+    --bg: #07090e;
+    --bg-glow: #121a2d;
+    --panel: #0f131d;
+    --panel2: #161c2a;
+    --panel3: #1d2538;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-hi: rgba(255, 255, 255, 0.16);
+    --text: #f1f5ff;
+    --muted: #8b96b2;
+    --blue: #0a84ff;
+    --green: #30d158;
+    --orange: #ff9f0a;
+    --coral: #ff453a;
+    --cyan: #64d2ff;
+    --purple: #bf5af2;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, 'Inter', sans-serif; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
-  header { height: 52px; padding: 0 20px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; background: var(--panel); }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; letter-spacing: -0.02em; }
-  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); }
-  .pill { font-size: 12px; padding: 4px 10px; border-radius: 999px; background: var(--panel2); border: 1px solid var(--border); color: var(--muted); }
-  .pill strong { color: var(--green); }
-  .layout { flex: 1; display: grid; grid-template-columns: 260px 1fr 410px; overflow: hidden; }
-  aside, .inspector { background: var(--panel); border-right: 1px solid var(--border); padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; }
-  .inspector { border-right: none; border-left: 1px solid var(--border); }
-  h3 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin-bottom: 8px; }
-  .btn-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-  button { background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 10px; padding: 9px 12px; font-size: 12.5px; font-weight: 500; cursor: pointer; transition: all .12s; }
-  button:hover { border-color: var(--blue); background: #20283d; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', system-ui, sans-serif;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+  header {
+    height: 54px;
+    padding: 0 18px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    background: rgba(15, 19, 29, 0.94);
+    backdrop-filter: blur(16px);
+    z-index: 20;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    font-size: 14.5px;
+    letter-spacing: -0.02em;
+    white-space: nowrap;
+  }
+  .pulse-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--coral);
+    box-shadow: 0 0 10px var(--coral);
+    transition: background .2s, box-shadow .2s;
+  }
+  .pulse-dot.live {
+    background: var(--green);
+    box-shadow: 0 0 12px var(--green);
+    animation: livePulse 2s infinite;
+  }
+  @keyframes livePulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.65; transform: scale(0.9); }
+  }
+  .header-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+  }
+  .pill {
+    font-size: 11.5px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--panel2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+  .pill strong { color: var(--text); font-weight: 600; }
+  .pill.live-badge strong { color: var(--green); }
+  .pill.kb-on { border-color: rgba(255, 159, 10, 0.6); color: var(--orange); background: rgba(255, 159, 10, 0.12); }
+
+  .layout {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 284px 1fr 420px;
+    overflow: hidden;
+  }
+  @media (max-width: 1120px) {
+    .layout { grid-template-columns: 250px 1fr 340px; }
+  }
+  @media (max-width: 860px) {
+    body { height: auto; overflow: auto; }
+    .layout { grid-template-columns: 1fr; overflow: visible; }
+  }
+
+  aside, .inspector {
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    padding: 14px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .inspector {
+    border-right: none;
+    border-left: 1px solid var(--border);
+  }
+  .card {
+    background: rgba(22, 28, 42, 0.65);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  h3 {
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .btn-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .btn-grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+  button {
+    background: var(--panel2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 7.5px 10px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all .12s ease;
+    font-family: inherit;
+  }
+  button:hover { border-color: var(--border-hi); background: var(--panel3); }
+  button:active { transform: scale(0.98); }
   button.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
   button.primary:hover { filter: brightness(1.1); }
-  button.danger { background: #3b171b; border-color: #7f1d1d; color: #fecaca; }
-  select, input[type=text], textarea { width: 100%; background: #0d1018; color: var(--text); border: 1px solid var(--border); border-radius: 10px; padding: 9px 11px; font-size: 12.5px; font-family: inherit; }
-  textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.45; resize: vertical; min-height: 360px; }
-  main { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 18px; overflow: auto; background: radial-gradient(circle at 50% 35%, #161d2f 0%, #0b0d12 70%); }
-  .bezel { padding: 12px; border-radius: 44px; background: linear-gradient(145deg, #2b3245, #12151f); box-shadow: 0 24px 60px rgba(0,0,0,0.65), inset 0 1px 1px rgba(255,255,255,0.14); border: 1px solid #353f58; position: relative; }
-  #screen { display: block; max-height: 76vh; width: auto; border-radius: 34px; cursor: pointer; user-select: none; }
-  .controls { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
-  .tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
-  .tab { flex: 1; text-align: center; padding: 7px 8px; font-size: 12px; border-radius: 8px; }
-  .tab.active { background: var(--blue); border-color: var(--blue); color: #fff; }
-  .ax-list { display: flex; flex-direction: column; gap: 6px; }
-  .ax-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border-radius: 9px; background: var(--panel2); border: 1px solid var(--border); font-size: 12px; }
-  .ax-ref { color: #60a5fa; font-family: monospace; font-weight: 700; }
-  pre { background: #0d1018; border: 1px solid var(--border); border-radius: 10px; padding: 10px; font-size: 11.5px; color: #cbd5e1; white-space: pre-wrap; word-break: break-word; max-height: 380px; overflow: auto; }
+  button.active-green { background: rgba(48, 209, 88, 0.16); border-color: rgba(48, 209, 88, 0.55); color: var(--green); }
+  button.active-orange { background: rgba(255, 159, 10, 0.16); border-color: rgba(255, 159, 10, 0.55); color: var(--orange); }
+  button.pill-btn { border-radius: 999px; padding: 6px 12px; font-size: 12px; }
+  select, input[type=text], textarea {
+    width: 100%;
+    background: #0a0d15;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 7.5px 10px;
+    font-size: 12px;
+    font-family: inherit;
+    outline: none;
+  }
+  select:focus, input[type=text]:focus, textarea:focus { border-color: var(--blue); }
+  textarea {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+    font-size: 11.5px;
+    line-height: 1.45;
+    resize: vertical;
+    min-height: 290px;
+  }
+
+  /* Center Stage + Titanium iPhone 17 Pro Bezel */
+  main {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    padding: 16px;
+    overflow: hidden;
+    position: relative;
+    background:
+      radial-gradient(circle at 50% 30%, rgba(10, 132, 255, 0.11) 0%, transparent 52%),
+      radial-gradient(circle at 50% 42%, var(--bg-glow) 0%, var(--bg) 72%);
+  }
+  .titanium-shell {
+    position: relative;
+    padding: 11px;
+    border-radius: 48px;
+    background: linear-gradient(145deg, #646a76 0%, #3a3f4a 22%, #1d2028 55%, #4b515d 100%);
+    box-shadow:
+      0 28px 70px rgba(0, 0, 0, 0.78),
+      0 0 0 1px rgba(255, 255, 255, 0.18),
+      inset 0 1px 1px rgba(255, 255, 255, 0.35),
+      inset 0 -1px 2px rgba(0, 0, 0, 0.7);
+  }
+  .titanium-inner {
+    padding: 4px;
+    border-radius: 39px;
+    background: #050608;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+  }
+  /* Clickable Titanium Side Hardware Buttons */
+  .hw-btn {
+    position: absolute;
+    background: linear-gradient(180deg, #6d7380, #3a3e48);
+    border: 1px solid rgba(255,255,255,0.22);
+    padding: 0;
+    cursor: pointer;
+    z-index: 5;
+  }
+  .hw-btn:hover { background: linear-gradient(180deg, #8b93a3, #525866); }
+  .hw-action { left: -4px; top: 108px; width: 4px; height: 28px; border-radius: 3px 0 0 3px; }
+  .hw-volup { left: -4px; top: 154px; width: 4px; height: 48px; border-radius: 3px 0 0 3px; }
+  .hw-voldown { left: -4px; top: 212px; width: 4px; height: 48px; border-radius: 3px 0 0 3px; }
+  .hw-side { right: -4px; top: 170px; width: 4px; height: 74px; border-radius: 0 3px 3px 0; }
+
+  .screen-stage {
+    position: relative;
+    border-radius: 35px;
+    overflow: hidden;
+    background: #000;
+    line-height: 0;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  #screen {
+    display: block;
+    max-height: 73vh;
+    max-width: 100%;
+    width: auto;
+    height: auto;
+    min-width: 240px;
+    min-height: 480px;
+    object-fit: contain;
+    pointer-events: none;
+    user-select: none;
+  }
+  #ax-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    cursor: crosshair;
+    touch-action: none;
+    z-index: 4;
+  }
+  #ax-tooltip {
+    position: fixed;
+    pointer-events: none;
+    display: none;
+    z-index: 100;
+    background: rgba(11, 15, 24, 0.94);
+    border: 1px solid rgba(48, 209, 88, 0.65);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+    border-radius: 10px;
+    padding: 6px 10px;
+    font-size: 11.5px;
+    line-height: 1.35;
+    color: var(--text);
+    max-width: 280px;
+    backdrop-filter: blur(10px);
+  }
+  .tt-ref { color: var(--green); font-family: ui-monospace, monospace; font-weight: 700; }
+  .tt-role { color: var(--cyan); font-weight: 600; }
+  .tt-frame { color: var(--muted); font-family: ui-monospace, monospace; font-size: 10.5px; }
+
+  .stage-bar {
+    display: flex;
+    gap: 7px;
+    flex-wrap: wrap;
+    justify-content: center;
+    max-width: 620px;
+  }
+  .gesture-hint {
+    font-size: 11px;
+    color: var(--muted);
+    display: flex;
+    gap: 12px;
+    align-items: center;
+  }
+
+  /* Inspector Tabs & Content */
+  .tabs {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 5px;
+    background: #0a0d15;
+    padding: 4px;
+    border-radius: 11px;
+    border: 1px solid var(--border);
+  }
+  .tab {
+    text-align: center;
+    padding: 6.5px 4px;
+    font-size: 11.5px;
+    border-radius: 8px;
+    border: none;
+    background: transparent;
+    color: var(--muted);
+  }
+  .tab:hover { color: var(--text); background: rgba(255,255,255,0.04); }
+  .tab.active { background: var(--blue); color: #fff; }
+
+  .ax-list { display: flex; flex-direction: column; gap: 5px; margin-top: 8px; }
+  .ax-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 9px;
+    border-radius: 9px;
+    background: var(--panel2);
+    border: 1px solid var(--border);
+    font-size: 11.5px;
+    cursor: pointer;
+    transition: border-color .1s, background .1s;
+  }
+  .ax-item:hover { border-color: rgba(48, 209, 88, 0.55); background: #1a2434; }
+  .ax-ref { color: var(--green); font-family: ui-monospace, monospace; font-weight: 700; }
+  .ax-role { color: var(--cyan); font-size: 10.5px; padding: 1px 6px; border-radius: 5px; background: rgba(100, 210, 255, 0.12); }
+  .ax-meta { color: var(--muted); font-size: 10.5px; font-family: ui-monospace, monospace; }
+
+  .stats-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 7px;
+  }
+  .stat-box {
+    background: #0a0d15;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 8px 10px;
+  }
+  .stat-k { font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .stat-v { font-size: 14px; font-weight: 600; font-family: ui-monospace, monospace; margin-top: 2px; color: var(--text); }
+  .stat-v.ok { color: var(--green); }
+  .stat-v.warn { color: var(--orange); }
+
+  .wire-log {
+    background: #070a10;
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    line-height: 1.5;
+    height: 460px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .wire-row { display: flex; gap: 8px; align-items: baseline; border-bottom: 1px solid rgba(255,255,255,0.03); padding-bottom: 3px; }
+  .wire-ts { color: #5b657d; flex-shrink: 0; }
+  .wire-tag { font-weight: 700; flex-shrink: 0; }
+  .wire-tag.ok { color: var(--green); }
+  .wire-tag.err { color: var(--coral); }
+  .wire-tag.info { color: var(--cyan); }
+  .wire-cmd { color: #dbe7ff; word-break: break-all; }
+
+  pre {
+    background: #0a0d15;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px;
+    font-size: 11px;
+    color: #cbd5e1;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 260px;
+    overflow: auto;
+    font-family: ui-monospace, monospace;
+  }
 </style>
 </head>
 <body>
 <header>
-  <div class=\"brand\"><span class=\"dot\"></span> BloodSim <span class=\"pill\">Zero-Unsafe Blood v0.0.23</span></div>
-  <div style=\"display:flex;gap:10px;align-items:center;\">
-    <span class=\"pill\" id=\"status-pill\">Render: <strong id=\"latency\">-- ms</strong></span>
-    <span class=\"pill\" id=\"device-pill\">iPhone 17 Pro • iOS 27.2</span>
+  <div class=\"brand\">
+    <span class=\"pulse-dot\" id=\"live-dot\"></span>
+    BloodSim Live Cockpit
+    <span class=\"pill\">Zero-Unsafe Blood v0.0.23</span>
+  </div>
+  <div class=\"header-right\">
+    <span class=\"pill live-badge\" id=\"stream-pill\">SFBR <strong id=\"seq-val\">--</strong></span>
+    <span class=\"pill\" id=\"perf-pill\"><strong id=\"latency\">-- ms</strong> · <span id=\"skip-count\">0</span> 304 skips</span>
+    <span class=\"pill\" id=\"kb-pill\">Keys: <strong id=\"kb-state\">OFF</strong></span>
+    <span class=\"pill\" id=\"device-pill\">Connecting...</span>
   </div>
 </header>
+
 <div class=\"layout\">
   <aside>
-    <div>
-      <h3>Device Model</h3>
+    <div class=\"card\">
+      <h3>Runtime Backend <span id=\"be-tag\" style=\"color:var(--green)\">APPLE</span></h3>
+      <div class=\"btn-grid\">
+        <button id=\"btn-be-apple\" class=\"primary\" onclick=\"setBackend('apple')\">Apple iOS 27.2</button>
+        <button id=\"btn-be-blood\" onclick=\"setBackend('blood')\">Pure Blood</button>
+      </div>
+      <div id=\"apple-dev-row\" style=\"display:flex;gap:6px;\">
+        <select id=\"apple-dev-sel\" onchange=\"selectAppleDevice(this.value)\"></select>
+        <button onclick=\"refreshDevices()\" title=\"Rediscover devices\">↻</button>
+      </div>
+      <div class=\"btn-grid\">
+        <button id=\"btn-stream\" class=\"active-green\" onclick=\"toggleStream()\">Stream: LIVE</button>
+        <select id=\"div-sel\" onchange=\"setStreamDiv(this.value)\">
+          <option value=\"2\" selected>Retina 1/2 (div=2)</option>
+          <option value=\"1\">Full 3x (div=1)</option>
+          <option value=\"3\">Fast 1/3 (div=3)</option>
+        </select>
+      </div>
+      <div class=\"btn-grid\">
+        <button id=\"btn-ax-overlay\" class=\"active-green\" onclick=\"toggleAxOverlay()\">SIMAX Boxes: ON</button>
+        <button id=\"btn-kb-cap\" onclick=\"toggleKbCapture()\">Live Keys: OFF</button>
+      </div>
+    </div>
+
+    <div class=\"card\" id=\"apple-apps-card\">
+      <h3>Quick Launch (Apple iOS 27.2)</h3>
+      <div class=\"btn-grid\">
+        <button onclick=\"launchApple('com.apple.springboard')\">Home</button>
+        <button onclick=\"launchApple('com.apple.Preferences')\">Settings</button>
+        <button class=\"primary\" onclick=\"launchApple('com.bloodsim.bloodpulse')\">BloodSim Live</button>
+        <button class=\"primary\" onclick=\"launchApple('com.bloodsim.hyperpulse')\">HyperPulse</button>
+      </div>
+      <div style=\"display:flex;gap:6px;\">
+        <input id=\"custom-bundle\" type=\"text\" placeholder=\"com.apple.Preferences\">
+        <button onclick=\"launchCustomBundle()\">Go</button>
+      </div>
+    </div>
+
+    <div class=\"card\" id=\"apple-hw-card\">
+      <h3>Hardware Controls (SIMHID)</h3>
+      <div class=\"btn-grid-3\">
+        <button onclick=\"pressAppleBtn('home')\">Home</button>
+        <button onclick=\"pressAppleBtn('lock')\">Lock</button>
+        <button onclick=\"pressAppleBtn('side')\">Side</button>
+        <button onclick=\"pressAppleBtn('volup')\">Vol +</button>
+        <button onclick=\"pressAppleBtn('voldown')\">Vol −</button>
+        <button onclick=\"pressAppleBtn('action')\">Action</button>
+        <button onclick=\"pressAppleBtn('rotate_left')\">Rotate ↺</button>
+        <button onclick=\"pressAppleBtn('rotate_right')\">Rotate ↻</button>
+        <button onclick=\"pressAppleBtn('shake')\">Shake</button>
+      </div>
+    </div>
+
+    <div class=\"card\">
+      <h3>Hardware Keyboard Input</h3>
+      <div style=\"display:flex;gap:6px;\">
+        <input id=\"type-box\" type=\"text\" placeholder=\"Type into iOS...\" onkeydown=\"if(event.key==='Enter'){sendType();}\">
+        <button onclick=\"sendType()\" class=\"primary\">Send</button>
+      </div>
+      <div class=\"btn-grid-3\">
+        <button onclick=\"sendSpecialKey('enter')\">↵ Return</button>
+        <button onclick=\"sendSpecialKey('backspace')\">⌫ Delete</button>
+        <button onclick=\"sendSpecialKey('tab')\">⇥ Tab</button>
+      </div>
+    </div>
+
+    <div class=\"card\" id=\"blood-controls-card\" style=\"display:none;\">
+      <h3>Pure Blood Studio</h3>
       <select id=\"model-sel\" onchange=\"setModel(this.value)\">
         <option value=\"iphone17pro\">iPhone 17 Pro (402×874)</option>
         <option value=\"iphone17promax\">iPhone 17 Pro Max (440×956)</option>
@@ -65,175 +482,912 @@ pub fn hub_index_html() -> str {
         <option value=\"watchultra\">Apple Watch Ultra 3</option>
         <option value=\"appletv\">Apple TV 4K</option>
       </select>
-    </div>
-    <div>
-      <h3>Apps &amp; Modes</h3>
       <div class=\"btn-grid\">
-        <button onclick=\"launchApp('com.bloodsim.swiftpulse')\" class=\"primary\">SwiftPulse</button>
-        <button onclick=\"launchApp('com.apple.springboard')\">Home Screen</button>
-        <button onclick=\"launchApp('com.apple.Preferences')\">Settings</button>
-        <button onclick=\"launchApp('com.apple.calculator')\">Calculator</button>
-        <button onclick=\"launchApp('com.bloodsim.arm64demo')\" style=\"grid-column:span 2\">ARM64 UIKit HLE Demo</button>
-      </div>
-    </div>
-    <div>
-      <h3>Runtime Backend</h3>
-      <div class=\"btn-grid\">
-        <button onclick=\"setBackend('blood')\" class=\"primary\" id=\"btn-be-blood\">Pure Blood</button>
-        <button onclick=\"setBackend('apple')\" id=\"btn-be-apple\">Apple iOS 27.2</button>
-      </div>
-    </div>
-    <div>
-      <h3>Environment</h3>
-      <div class=\"btn-grid\">
-        <button onclick=\"setAppearance('dark')\">Dark Mode</button>
-        <button onclick=\"setAppearance('light')\">Light Mode</button>
-        <button onclick=\"toggleFrame()\" style=\"grid-column:span 2\">Toggle Titanium Frame</button>
-      </div>
-    </div>
-    <div>
-      <h3>Type into Focused Field</h3>
-      <div style=\"display:flex;gap:6px;\">
-        <input id=\"type-box\" type=\"text\" placeholder=\"Type text...\">
-        <button onclick=\"sendType()\" class=\"primary\">Send</button>
-      </div>
-    </div>
-    <div>
-      <h3>Quick Actions</h3>
-      <div class=\"btn-grid\">
-        <button onclick=\"refreshAll()\">Refresh</button>
-        <a id=\"dl-png\" href=\"/api/frame.png\" download=\"bloodsim.png\" style=\"text-decoration:none;\"><button style=\"width:100%\">Save PNG</button></a>
+        <button onclick=\"launchBlood('com.bloodsim.swiftpulse')\" class=\"primary\">SwiftPulse</button>
+        <button onclick=\"launchBlood('com.apple.springboard')\">Home Screen</button>
+        <button onclick=\"launchBlood('com.apple.Preferences')\">Settings</button>
+        <button onclick=\"launchBlood('com.apple.calculator')\">Calculator</button>
+        <button onclick=\"launchBlood('com.bloodsim.arm64demo')\" style=\"grid-column:span 2\">ARM64 UIKit HLE Demo</button>
+        <button onclick=\"setAppearance('dark')\">Dark</button>
+        <button onclick=\"setAppearance('light')\">Light</button>
       </div>
     </div>
   </aside>
+
   <main>
-    <div class=\"bezel\" id=\"bezel-wrap\">
-      <img id=\"screen\" src=\"/api/frame.png\" alt=\"BloodSim Screen\" onclick=\"onScreenClick(event)\">
-    </div>
-    <div class=\"controls\">
-      <button onclick=\"launchApp('com.apple.springboard')\">Home</button>
-      <button onclick=\"setAppearance('toggle')\">Toggle Appearance</button>
-      <button onclick=\"toggleFrame()\">Titanium Frame</button>
-      <button onclick=\"refreshAll()\">Sync Frame</button>
-    </div>
-  </main>
-  <section class=\"inspector\">
-    <div class=\"tabs\">
-      <button class=\"tab active\" id=\"tab-code\" onclick=\"showTab('code')\">SwiftUI Live</button>
-      <button class=\"tab\" id=\"tab-ax\" onclick=\"showTab('ax')\">Accessibility</button>
-      <button class=\"tab\" id=\"tab-sys\" onclick=\"showTab('sys')\">Verify &amp; Info</button>
-    </div>
-    <div id=\"pane-code\">
-      <h3>SwiftUI Source (Instant Hot-Reload)</h3>
-      <textarea id=\"swift-editor\"></textarea>
-      <div style=\"display:flex;gap:8px;margin-top:10px;\">
-        <button class=\"primary\" style=\"flex:1\" onclick=\"hotReloadSwift()\">Hot Reload into Simulator</button>
+    <div class=\"titanium-shell\">
+      <button class=\"hw-btn hw-action\" title=\"Action Button\" onclick=\"pressAppleBtn('action')\"></button>
+      <button class=\"hw-btn hw-volup\" title=\"Volume Up\" onclick=\"pressAppleBtn('volup')\"></button>
+      <button class=\"hw-btn hw-voldown\" title=\"Volume Down\" onclick=\"pressAppleBtn('voldown')\"></button>
+      <button class=\"hw-btn hw-side\" title=\"Side / Lock Button\" onclick=\"pressAppleBtn('lock')\"></button>
+      <div class=\"titanium-inner\">
+        <div class=\"screen-stage\" id=\"screen-stage\">
+          <img id=\"screen\" alt=\"Live iOS Simulator Screen\" draggable=\"false\">
+          <canvas id=\"ax-canvas\"></canvas>
+        </div>
       </div>
     </div>
-    <div id=\"pane-ax\" style=\"display:none;\">
-      <h3>Accessibility Elements (Click to Tap)</h3>
+
+    <div class=\"stage-bar\">
+      <button class=\"pill-btn\" onclick=\"quickLaunchPill('com.apple.springboard')\">Home</button>
+      <button class=\"pill-btn\" onclick=\"quickLaunchPill('com.apple.Preferences')\">Settings</button>
+      <button class=\"pill-btn primary\" onclick=\"quickLaunchPill('com.bloodsim.bloodpulse')\">BloodSim Live</button>
+      <button class=\"pill-btn primary\" onclick=\"quickLaunchPill('com.bloodsim.hyperpulse')\">HyperPulse</button>
+      <button class=\"pill-btn\" onclick=\"forceRefreshAll()\">Sync Now</button>
+      <a id=\"dl-png\" href=\"/api/apple/frame.png?div=1&framed=1\" download=\"bloodsim_iphone17pro.png\" style=\"text-decoration:none;\"><button class=\"pill-btn\">Save PNG</button></a>
+    </div>
+    <div class=\"gesture-hint\">
+      <span>Click = Tap</span>
+      <span>•</span>
+      <span>Drag = SIMHID Cubic Ease-Out Swipe</span>
+      <span>•</span>
+      <span>Hover Box = Inspect @eN</span>
+    </div>
+  </main>
+
+  <section class=\"inspector\">
+    <div class=\"tabs\">
+      <button class=\"tab active\" id=\"tab-ax\" onclick=\"showTab('ax')\">SIMAX Tree</button>
+      <button class=\"tab\" id=\"tab-sfbr\" onclick=\"showTab('sfbr')\">SFBR Stats</button>
+      <button class=\"tab\" id=\"tab-wire\" onclick=\"showTab('wire')\">SIMHID Wire</button>
+      <button class=\"tab\" id=\"tab-code\" onclick=\"showTab('code')\">SwiftUI</button>
+    </div>
+
+    <div id=\"pane-ax\">
+      <div style=\"display:flex;gap:6px;align-items:center;\">
+        <input id=\"ax-filter\" type=\"text\" placeholder=\"Filter @eN, role, or label...\" oninput=\"renderAxList()\">
+        <button onclick=\"refreshAx()\">↻ AX</button>
+      </div>
+      <div style=\"font-size:11px;color:var(--muted);margin-top:6px;display:flex;justify-content:space-between;\">
+        <span id=\"ax-count\">0 elements</span>
+        <span>Hover to highlight · Click to tap</span>
+      </div>
       <div class=\"ax-list\" id=\"ax-list\"></div>
     </div>
-    <div id=\"pane-sys\" style=\"display:none;\">
-      <h3>State &amp; Formal Verification</h3>
+
+    <div id=\"pane-sfbr\" style=\"display:none;\">
+      <div style=\"display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;\">
+        <h3>Live SFBR Shared-Memory Ring</h3>
+        <button onclick=\"refreshAppleStatus()\">Refresh Status</button>
+      </div>
+      <div class=\"stats-grid\" id=\"sfbr-grid\"></div>
+      <h3 style=\"margin-top:12px;\">FrameCheck &amp; Ring Endpoints</h3>
+      <pre id=\"sfbr-json\">Waiting for Apple iOS 27.2 status...</pre>
+    </div>
+
+    <div id=\"pane-wire\" style=\"display:none;\">
+      <div style=\"display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;\">
+        <h3>Live SIMHID Wire Stream</h3>
+        <button onclick=\"clearWireLog()\">Clear</button>
+      </div>
+      <div class=\"wire-log\" id=\"wire-log\"></div>
+    </div>
+
+    <div id=\"pane-code\" style=\"display:none;\">
+      <h3>Pure Blood SwiftUI Hot-Reload</h3>
+      <textarea id=\"swift-editor\"></textarea>
+      <div style=\"display:flex;gap:8px;margin-top:8px;\">
+        <button class=\"primary\" style=\"flex:1\" onclick=\"hotReloadSwift()\">Hot Reload (Pure Blood)</button>
+      </div>
+      <h3 style=\"margin-top:12px;\">Formal Verification Proofs</h3>
       <pre id=\"sys-out\">Loading...</pre>
     </div>
   </section>
 </div>
+
+<div id=\"ax-tooltip\"></div>
+
 <script>
-let meta = { width_pt: 402, height_pt: 874, appearance: 'Dark' };
+let backend = 'apple';
+let activeDevice = '';
+let streamLive = true;
+let streamDiv = 2;
+let axOverlay = true;
+let kbCapture = false;
+let lastEtag = '';
+let currentSeq = 0;
+let skip304Count = 0;
+let frameBusy = false;
+let currentBlobUrl = null;
+let lastPollAt = 0;
+let burstUntil = 0;
+let axMeta = { width_pt: 402, height_pt: 874, elements: [] };
+let hoveredNode = null;
+let dragState = null;
+let ripples = [];
+let kbQueue = '';
+let kbFlushTimer = null;
+
 function showTab(t) {
-  ['code','ax','sys'].forEach(k => {
+  ['ax', 'sfbr', 'wire', 'code'].forEach(function(k) {
     document.getElementById('pane-' + k).style.display = k === t ? 'block' : 'none';
     document.getElementById('tab-' + k).classList.toggle('active', k === t);
   });
+  if (t === 'sfbr') refreshAppleStatus();
+  if (t === 'ax') refreshAx();
 }
-async function refreshFrame() {
+
+function logWire(kind, text) {
+  const el = document.getElementById('wire-log');
+  const now = new Date();
+  const ts = now.toTimeString().slice(0, 8) + '.' + String(now.getMilliseconds()).padStart(3, '0');
+  const row = document.createElement('div');
+  row.className = 'wire-row';
+  const sTs = document.createElement('span');
+  sTs.className = 'wire-ts';
+  sTs.textContent = ts;
+  const sTag = document.createElement('span');
+  sTag.className = 'wire-tag ' + kind;
+  sTag.textContent = kind.toUpperCase();
+  const sCmd = document.createElement('span');
+  sCmd.className = 'wire-cmd';
+  sCmd.textContent = text;
+  row.appendChild(sTs);
+  row.appendChild(sTag);
+  row.appendChild(sCmd);
+  el.appendChild(row);
+  while (el.children.length > 200) el.removeChild(el.firstChild);
+  el.scrollTop = el.scrollHeight;
+}
+
+function logWireLines(ok, lines, fallback) {
+  if (lines && lines.length > 0) {
+    if (lines.length <= 6) {
+      lines.forEach(function(ln) { logWire(ok ? 'ok' : 'err', ln); });
+    } else {
+      logWire(ok ? 'ok' : 'err', lines[0] + '  ... (' + lines.length + ' SIMHID steps) ...  ' + lines[lines.length - 1]);
+    }
+  } else if (fallback) {
+    logWire(ok ? 'ok' : 'err', fallback);
+  }
+}
+
+function clearWireLog() {
+  document.getElementById('wire-log').innerHTML = '';
+}
+
+function devQuery() {
+  return activeDevice ? '&device=' + encodeURIComponent(activeDevice) : '';
+}
+
+function scheduleBurst(ms) {
+  burstUntil = Math.max(burstUntil, performance.now() + (ms || 1400));
+  if (backend === 'apple') {
+    setTimeout(function() { pollAppleFrame(false); }, 60);
+    setTimeout(function() { pollAppleFrame(false); }, 220);
+    setTimeout(function() { pollAppleFrame(false); refreshAx(); }, 550);
+  }
+}
+
+async function pollAppleFrame(force) {
+  if (backend !== 'apple' || frameBusy) return;
+  if (!streamLive && !force) return;
+  frameBusy = true;
+  const t0 = performance.now();
+  try {
+    const headers = {};
+    if (lastEtag && !force) {
+      headers['If-None-Match'] = lastEtag;
+    }
+    const url = '/api/apple/frame.png?div=' + streamDiv + devQuery();
+    const res = await fetch(url, { headers: headers, cache: 'no-store' });
+    const dt = Math.round(performance.now() - t0);
+    if (res.status === 304) {
+      skip304Count += 1;
+      document.getElementById('skip-count').textContent = String(skip304Count);
+      document.getElementById('latency').textContent = dt + ' ms';
+      document.getElementById('live-dot').classList.add('live');
+      return;
+    }
+    if (!res.ok) {
+      document.getElementById('live-dot').classList.remove('live');
+      return;
+    }
+    const etag = res.headers.get('ETag') || '';
+    const seqHdr = res.headers.get('X-SFBR-Seq') || '';
+    const fw = parseInt(res.headers.get('X-Frame-Width') || '0', 10);
+    const fh = parseInt(res.headers.get('X-Frame-Height') || '0', 10);
+    if (fw > 0 && fh > 0) {
+      const sc = (fw >= 1000 && fh >= 2000) ? 3 : 2;
+      axMeta.width_pt = Math.round(fw / sc);
+      axMeta.height_pt = Math.round(fh / sc);
+    }
+    const blob = await res.blob();
+    const nextUrl = URL.createObjectURL(blob);
+    const img = document.getElementById('screen');
+    img.onload = function() {
+      if (currentBlobUrl && currentBlobUrl !== nextUrl) {
+        URL.revokeObjectURL(currentBlobUrl);
+      }
+      currentBlobUrl = nextUrl;
+      syncCanvasSize();
+      drawOverlay();
+    };
+    img.src = nextUrl;
+    if (etag) lastEtag = etag;
+    if (seqHdr) {
+      currentSeq = parseInt(seqHdr, 10) || currentSeq;
+      document.getElementById('seq-val').textContent = '#' + currentSeq;
+    }
+    document.getElementById('latency').textContent = dt + ' ms';
+    document.getElementById('live-dot').classList.add('live');
+  } catch (e) {
+    document.getElementById('live-dot').classList.remove('live');
+  } finally {
+    frameBusy = false;
+  }
+}
+
+function rafLoop(ts) {
+  if (backend === 'apple' && streamLive) {
+    const interval = ts < burstUntil ? 90 : 200;
+    if (ts - lastPollAt >= interval && !frameBusy) {
+      lastPollAt = ts;
+      pollAppleFrame(false);
+    }
+  }
+  if (ripples.length > 0 || dragState) {
+    drawOverlay();
+  }
+  requestAnimationFrame(rafLoop);
+}
+
+async function refreshBloodFrame() {
   const t0 = performance.now();
   const img = document.getElementById('screen');
-  img.onload = () => {
+  img.onload = function() {
     document.getElementById('latency').textContent = Math.round(performance.now() - t0) + ' ms';
+    syncCanvasSize();
+    drawOverlay();
   };
   img.src = '/api/frame.png?t=' + Date.now();
 }
-async function refreshSnapshot() {
-  const res = await fetch('/api/snapshot');
-  const data = await res.json();
-  meta = data;
-  document.getElementById('device-pill').textContent = data.device_name + ' • ' + data.width_pt + 'x' + data.height_pt + 'pt';
+
+async function refreshAx() {
+  try {
+    const url = backend === 'apple'
+      ? '/api/apple/ax?' + (activeDevice ? 'device=' + encodeURIComponent(activeDevice) : '')
+      : '/api/snapshot';
+    const res = await fetch(url, { cache: 'no-store' });
+    const data = await res.json();
+    if (data.width_pt) axMeta.width_pt = data.width_pt;
+    if (data.height_pt) axMeta.height_pt = data.height_pt;
+    axMeta.elements = data.elements || [];
+    renderAxList();
+    drawOverlay();
+  } catch (e) {}
+}
+
+function renderAxList() {
   const list = document.getElementById('ax-list');
+  const filter = (document.getElementById('ax-filter').value || '').toLowerCase();
   list.innerHTML = '';
-  (data.elements || []).forEach(el => {
+  const els = (axMeta.elements || []).filter(function(el) {
+    if (!filter) return true;
+    const hay = ((el.ref_id || '') + ' ' + (el.role || '') + ' ' + (el.label || '') + ' ' + (el.value || '') + ' ' + (el.identifier || '')).toLowerCase();
+    return hay.indexOf(filter) >= 0;
+  });
+  document.getElementById('ax-count').textContent = els.length + ' / ' + (axMeta.elements || []).length + ' elements';
+  els.forEach(function(el) {
     const row = document.createElement('div');
     row.className = 'ax-item';
+    row.onmouseenter = function() { hoveredNode = el; drawOverlay(); };
+    row.onmouseleave = function() { hoveredNode = null; drawOverlay(); };
+    row.onclick = function() { tapAxRef(el.ref_id); };
+
     const left = document.createElement('div');
-    left.innerHTML = '<span class=\"ax-ref\">' + el.ref_id + '</span> ' + el.role + ' \"' + (el.label || el.value || '') + '\"';
+    left.style.minWidth = '0';
+    const top = document.createElement('div');
+    const spRef = document.createElement('span');
+    spRef.className = 'ax-ref';
+    spRef.textContent = el.ref_id + ' ';
+    const spRole = document.createElement('span');
+    spRole.className = 'ax-role';
+    spRole.textContent = el.role;
+    const spLbl = document.createElement('span');
+    spLbl.textContent = ' ' + (el.label || el.value || el.identifier || '(unnamed)');
+    top.appendChild(spRef);
+    top.appendChild(spRole);
+    top.appendChild(spLbl);
+
+    const metaLine = document.createElement('div');
+    metaLine.className = 'ax-meta';
+    const f = el.frame || { x: 0, y: 0, w: 0, h: 0 };
+    metaLine.textContent = '(' + f.x + ',' + f.y + ' ' + f.w + '×' + f.h + ')';
+    left.appendChild(top);
+    left.appendChild(metaLine);
     row.appendChild(left);
-    if (el.interactive) {
-      const b = document.createElement('button');
-      b.textContent = 'Tap';
-      b.onclick = () => tapRef(el.ref_id);
-      row.appendChild(b);
-    }
+
+    const btn = document.createElement('button');
+    btn.textContent = 'Tap';
+    btn.onclick = function(ev) { ev.stopPropagation(); tapAxRef(el.ref_id); };
+    row.appendChild(btn);
     list.appendChild(row);
   });
 }
-async function refreshAll() {
-  await refreshFrame();
-  await refreshSnapshot();
+
+async function refreshAppleStatus() {
+  try {
+    const url = '/api/apple/status' + (activeDevice ? '?device=' + encodeURIComponent(activeDevice) : '');
+    const res = await fetch(url, { cache: 'no-store' });
+    const st = await res.json();
+    const grid = document.getElementById('sfbr-grid');
+    if (!st.ok) {
+      grid.innerHTML = '<div class=\"stat-box\" style=\"grid-column:span 2\"><div class=\"stat-k\">Status</div><div class=\"stat-v warn\">Offline / Not Detected</div></div>';
+      document.getElementById('sfbr-json').textContent = JSON.stringify(st, null, 2);
+      return st;
+    }
+    if (!activeDevice && st.device) activeDevice = st.device;
+    currentSeq = st.seq || currentSeq;
+    document.getElementById('seq-val').textContent = '#' + currentSeq;
+    document.getElementById('device-pill').textContent = st.device + ' · ' + (st.model || 'iPhone') + ' · iOS ' + (st.runtime || '27.2') + ' (' + st.width + '×' + st.height + ')';
+    if (st.pt_width && st.pt_height) {
+      axMeta.width_pt = st.pt_width;
+      axMeta.height_pt = st.pt_height;
+    }
+    const s = st.stats || {};
+    const avgCopyUs = s.copied ? Math.round((s.copy_ns / s.copied) / 1000) : 0;
+    const maxCopyUs = Math.round((s.copy_max_ns || 0) / 1000);
+    const items = [
+      ['SFBR Seq', '#' + st.seq, 'ok'],
+      ['HID Ready', st.hid_ready ? 'READY (hid=1)' : (st.hid_connected ? 'CONNECTED' : 'OFFLINE'), st.hid_ready ? 'ok' : 'warn'],
+      ['Resolution', st.width + '×' + st.height + ' @' + st.scale + 'x', ''],
+      ['Home Ready', st.home ? 'YES' : 'APP / BOOT', st.home ? 'ok' : ''],
+      ['Submits', String(s.submits || 0), ''],
+      ['Copied', String(s.copied || 0), ''],
+      ['Superseded', String(s.superseded || 0), ''],
+      ['Copy µs (avg/max)', avgCopyUs + ' / ' + maxCopyUs, ''],
+      ['Ring Slots', st.latest_slot + ' / ' + st.nslots, ''],
+      ['Watchdog / Held', (s.watchdog || 0) + ' / ' + (st.held || 0), '']
+    ];
+    grid.innerHTML = '';
+    items.forEach(function(it) {
+      const box = document.createElement('div');
+      box.className = 'stat-box';
+      const k = document.createElement('div');
+      k.className = 'stat-k';
+      k.textContent = it[0];
+      const v = document.createElement('div');
+      v.className = 'stat-v ' + it[2];
+      v.textContent = it[1];
+      box.appendChild(k);
+      box.appendChild(v);
+      grid.appendChild(box);
+    });
+    document.getElementById('sfbr-json').textContent =
+      'device:     ' + st.device + ' (' + st.udid + ')\\n' +
+      'ring:       ' + st.ring_path + '\\n' +
+      'hid_sock:   ' + st.hid_sock + '\\n' +
+      'framecheck: ' + (st.framecheck || 'n/a') + '\\n' +
+      'pid:        ' + (s.pid || 0);
+    return st;
+  } catch (e) {
+    return { ok: false };
+  }
 }
-async function onScreenClick(ev) {
+
+async function refreshDevices() {
+  try {
+    const res = await fetch('/api/apple/devices', { cache: 'no-store' });
+    const devs = await res.json();
+    const sel = document.getElementById('apple-dev-sel');
+    sel.innerHTML = '';
+    if (!devs || devs.length === 0) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = 'No Apple device found';
+      sel.appendChild(opt);
+      return devs;
+    }
+    devs.forEach(function(d) {
+      const opt = document.createElement('option');
+      opt.value = d.name;
+      opt.textContent = d.name + ' (' + (d.runtime || 'iOS') + (d.running ? ' • LIVE' : '') + ')';
+      if (d.name === activeDevice) opt.selected = true;
+      sel.appendChild(opt);
+    });
+    if (!activeDevice && devs.length > 0) {
+      activeDevice = devs[0].name;
+    }
+    return devs;
+  } catch (e) {
+    return [];
+  }
+}
+
+function selectAppleDevice(name) {
+  activeDevice = name;
+  lastEtag = '';
+  fetch('/api/backend?mode=apple&device=' + encodeURIComponent(name), { method: 'POST' });
+  forceRefreshAll();
+}
+
+async function setBackend(mode) {
+  backend = mode;
+  lastEtag = '';
+  await fetch('/api/backend?mode=' + encodeURIComponent(mode) + devQuery(), { method: 'POST' });
+  document.getElementById('btn-be-apple').classList.toggle('primary', mode === 'apple');
+  document.getElementById('btn-be-blood').classList.toggle('primary', mode !== 'apple');
+  document.getElementById('be-tag').textContent = mode === 'apple' ? 'APPLE' : 'BLOOD';
+  document.getElementById('apple-apps-card').style.display = mode === 'apple' ? 'flex' : 'none';
+  document.getElementById('apple-hw-card').style.display = mode === 'apple' ? 'flex' : 'none';
+  document.getElementById('apple-dev-row').style.display = mode === 'apple' ? 'flex' : 'none';
+  document.getElementById('blood-controls-card').style.display = mode === 'blood' ? 'flex' : 'none';
+  document.getElementById('dl-png').href = mode === 'apple' ? '/api/apple/frame.png?div=1&framed=1' + devQuery() : '/api/frame.png';
+  await forceRefreshAll();
+}
+
+function toggleStream() {
+  streamLive = !streamLive;
+  const b = document.getElementById('btn-stream');
+  b.textContent = streamLive ? 'Stream: LIVE' : 'Stream: PAUSED';
+  b.classList.toggle('active-green', streamLive);
+  if (streamLive) pollAppleFrame(true);
+}
+
+function setStreamDiv(v) {
+  streamDiv = parseInt(v, 10) || 2;
+  lastEtag = '';
+  pollAppleFrame(true);
+}
+
+function toggleAxOverlay() {
+  axOverlay = !axOverlay;
+  const b = document.getElementById('btn-ax-overlay');
+  b.textContent = axOverlay ? 'SIMAX Boxes: ON' : 'SIMAX Boxes: OFF';
+  b.classList.toggle('active-green', axOverlay);
+  if (axOverlay) refreshAx();
+  drawOverlay();
+}
+
+function toggleKbCapture() {
+  kbCapture = !kbCapture;
+  const b = document.getElementById('btn-kb-cap');
+  b.textContent = kbCapture ? 'Live Keys: ON' : 'Live Keys: OFF';
+  b.classList.toggle('active-orange', kbCapture);
+  document.getElementById('kb-state').textContent = kbCapture ? 'CAPTURED' : 'OFF';
+  document.getElementById('kb-pill').classList.toggle('kb-on', kbCapture);
+  logWire('info', 'Hardware keyboard capture ' + (kbCapture ? 'ENABLED (type anywhere to send HID Page 0x07)' : 'DISABLED'));
+}
+
+async function forceRefreshAll() {
+  if (backend === 'apple') {
+    await pollAppleFrame(true);
+    await refreshAx();
+    await refreshAppleStatus();
+  } else {
+    await refreshBloodFrame();
+    await refreshAx();
+  }
+}
+
+/* ============================================================================
+ * Interactive SIMAX Overlay Canvas + Drag-to-Swipe / Tap Gesture Capture
+ * ========================================================================== */
+
+function syncCanvasSize() {
   const img = document.getElementById('screen');
+  const cv = document.getElementById('ax-canvas');
   const rect = img.getBoundingClientRect();
-  const x_pt = Math.round((ev.clientX - rect.left) / rect.width * meta.width_pt);
-  const y_pt = Math.round((ev.clientY - rect.top) / rect.height * meta.height_pt);
-  await fetch('/api/tap?x=' + x_pt + '&y=' + y_pt, { method: 'POST' });
-  await refreshAll();
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.max(1, Math.round(rect.width * dpr));
+  const h = Math.max(1, Math.round(rect.height * dpr));
+  if (cv.width !== w || cv.height !== h) {
+    cv.width = w;
+    cv.height = h;
+  }
 }
-async function tapRef(ref) {
-  await fetch('/api/tap?ref=' + encodeURIComponent(ref), { method: 'POST' });
-  await refreshAll();
+
+function hitTestAxNode(nx, ny) {
+  const px = nx * axMeta.width_pt;
+  const py = ny * axMeta.height_pt;
+  let best = null;
+  let bestArea = 1e12;
+  (axMeta.elements || []).forEach(function(el) {
+    const f = el.frame;
+    if (!f || f.w <= 0 || f.h <= 0) return;
+    if (px >= f.x && py >= f.y && px <= f.x + f.w && py <= f.y + f.h) {
+      const area = f.w * f.h;
+      const prefer = el.interactive ? area * 0.25 : area;
+      if (prefer < bestArea) {
+        bestArea = prefer;
+        best = el;
+      }
+    }
+  });
+  return best;
 }
-async function launchApp(bid) {
+
+function drawOverlay() {
+  const cv = document.getElementById('ax-canvas');
+  const ctx = cv.getContext('2d');
+  if (!ctx) return;
+  const W = cv.width;
+  const H = cv.height;
+  ctx.clearRect(0, 0, W, H);
+  const dpr = window.devicePixelRatio || 1;
+
+  if (axOverlay && axMeta.elements && axMeta.elements.length > 0 && axMeta.width_pt > 0 && axMeta.height_pt > 0) {
+    const sx = W / axMeta.width_pt;
+    const sy = H / axMeta.height_pt;
+    axMeta.elements.forEach(function(el) {
+      const f = el.frame;
+      if (!f || f.w <= 0 || f.h <= 0) return;
+      const isHover = hoveredNode && hoveredNode.ref_id === el.ref_id;
+      const x = f.x * sx;
+      const y = f.y * sy;
+      const w = f.w * sx;
+      const h = f.h * sy;
+
+      ctx.save();
+      if (isHover) {
+        ctx.fillStyle = 'rgba(48, 209, 88, 0.24)';
+        ctx.strokeStyle = '#64d2ff';
+        ctx.lineWidth = 2.2 * dpr;
+      } else if (el.interactive) {
+        ctx.fillStyle = 'rgba(48, 209, 88, 0.08)';
+        ctx.strokeStyle = 'rgba(48, 209, 88, 0.85)';
+        ctx.lineWidth = 1.4 * dpr;
+      } else {
+        ctx.fillStyle = 'rgba(48, 209, 88, 0.02)';
+        ctx.strokeStyle = 'rgba(48, 209, 88, 0.35)';
+        ctx.setLineDash([4 * dpr, 3 * dpr]);
+        ctx.lineWidth = 1 * dpr;
+      }
+      ctx.fillRect(x, y, w, h);
+      ctx.strokeRect(x, y, w, h);
+
+      if (isHover || (el.interactive && w > 28 * dpr && h > 16 * dpr)) {
+        const tag = el.ref_id;
+        ctx.setLineDash([]);
+        ctx.font = '700 ' + Math.round(10 * dpr) + 'px ui-monospace, monospace';
+        const tw = ctx.measureText(tag).width + 8 * dpr;
+        const th = 14 * dpr;
+        ctx.fillStyle = isHover ? '#0a84ff' : 'rgba(12, 18, 28, 0.86)';
+        ctx.fillRect(x, Math.max(0, y - th), tw, th);
+        ctx.fillStyle = isHover ? '#ffffff' : '#30d158';
+        ctx.fillText(tag, x + 4 * dpr, Math.max(10 * dpr, y - 3.5 * dpr));
+      }
+      ctx.restore();
+    });
+  }
+
+  // Draw active drag-to-swipe vector trail
+  if (dragState && dragState.moved) {
+    const x1 = dragState.x1 * W;
+    const y1 = dragState.y1 * H;
+    const x2 = dragState.x2 * W;
+    const y2 = dragState.y2 * H;
+    ctx.save();
+    ctx.strokeStyle = '#ff9f0a';
+    ctx.lineWidth = 3 * dpr;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+
+    ctx.fillStyle = 'rgba(10, 132, 255, 0.85)';
+    ctx.beginPath();
+    ctx.arc(x1, y1, 6 * dpr, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#ff9f0a';
+    ctx.beginPath();
+    ctx.arc(x2, y2, 7 * dpr, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Draw tap ripples
+  const now = performance.now();
+  ripples = ripples.filter(function(r) { return now - r.t0 < 360; });
+  ripples.forEach(function(r) {
+    const p = (now - r.t0) / 360;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(100, 210, 255, ' + (1 - p).toFixed(2) + ')';
+    ctx.lineWidth = 2.5 * dpr;
+    ctx.beginPath();
+    ctx.arc(r.nx * W, r.ny * H, (8 + p * 26) * dpr, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  });
+}
+
+function updateTooltip(ev, node) {
+  const tt = document.getElementById('ax-tooltip');
+  if (!axOverlay || !node) {
+    tt.style.display = 'none';
+    return;
+  }
+  const f = node.frame || { x: 0, y: 0, w: 0, h: 0 };
+  tt.innerHTML =
+    '<span class=\"tt-ref\">' + node.ref_id + '</span> ' +
+    '<span class=\"tt-role\">' + node.role + '</span><br>' +
+    '<span>' + (node.label || node.value || node.identifier || '(no label)') + '</span><br>' +
+    '<span class=\"tt-frame\">frame=(' + f.x + ', ' + f.y + ', ' + f.w + '×' + f.h + ')</span>';
+  tt.style.left = Math.min(window.innerWidth - 290, ev.clientX + 14) + 'px';
+  tt.style.top = Math.min(window.innerHeight - 90, ev.clientY + 14) + 'px';
+  tt.style.display = 'block';
+}
+
+function initCanvasGestures() {
+  const cv = document.getElementById('ax-canvas');
+  function normCoords(ev) {
+    const rect = cv.getBoundingClientRect();
+    const nx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+    const ny = Math.max(0, Math.min(1, (ev.clientY - rect.top) / Math.max(1, rect.height)));
+    return { nx: nx, ny: ny, rect: rect };
+  }
+
+  cv.addEventListener('pointerdown', function(ev) {
+    if (ev.button !== 0) return;
+    cv.setPointerCapture(ev.pointerId);
+    const p = normCoords(ev);
+    dragState = {
+      pointerId: ev.pointerId,
+      x1: p.nx,
+      y1: p.ny,
+      x2: p.nx,
+      y2: p.ny,
+      t0: performance.now(),
+      moved: false
+    };
+  });
+
+  cv.addEventListener('pointermove', function(ev) {
+    const p = normCoords(ev);
+    if (dragState && dragState.pointerId === ev.pointerId) {
+      dragState.x2 = p.nx;
+      dragState.y2 = p.ny;
+      const distPx = Math.hypot((p.nx - dragState.x1) * p.rect.width, (p.ny - dragState.y1) * p.rect.height);
+      if (distPx >= 12) dragState.moved = true;
+      drawOverlay();
+      return;
+    }
+    if (axOverlay) {
+      const hit = hitTestAxNode(p.nx, p.ny);
+      if (hit !== hoveredNode) {
+        hoveredNode = hit;
+        drawOverlay();
+      }
+      updateTooltip(ev, hit);
+    }
+  });
+
+  cv.addEventListener('pointerleave', function() {
+    hoveredNode = null;
+    document.getElementById('ax-tooltip').style.display = 'none';
+    drawOverlay();
+  });
+
+  cv.addEventListener('pointerup', async function(ev) {
+    if (!dragState || dragState.pointerId !== ev.pointerId) return;
+    const p = normCoords(ev);
+    const st = dragState;
+    dragState = null;
+    const distPx = Math.hypot((p.nx - st.x1) * p.rect.width, (p.ny - st.y1) * p.rect.height);
+    const elapsedMs = Math.max(80, Math.min(900, Math.round(performance.now() - st.t0)));
+    drawOverlay();
+
+    if (distPx >= 12 && backend === 'apple') {
+      await sendAppleSwipe(st.x1, st.y1, p.nx, p.ny, elapsedMs);
+      return;
+    }
+
+    ripples.push({ nx: p.nx, ny: p.ny, t0: performance.now() });
+    drawOverlay();
+    if (backend === 'apple') {
+      const hit = axOverlay ? hitTestAxNode(p.nx, p.ny) : null;
+      if (hit && hit.interactive) {
+        await tapAxRef(hit.ref_id);
+      } else {
+        await sendAppleTap(p.nx, p.ny);
+      }
+    } else {
+      const x_pt = Math.round(p.nx * axMeta.width_pt);
+      const y_pt = Math.round(p.ny * axMeta.height_pt);
+      await fetch('/api/tap?x=' + x_pt + '&y=' + y_pt, { method: 'POST' });
+      await forceRefreshAll();
+    }
+  });
+
+  cv.addEventListener('pointercancel', function() {
+    dragState = null;
+    drawOverlay();
+  });
+}
+
+/* ============================================================================
+ * Apple iOS 27.2 & Pure Blood Actions
+ * ========================================================================== */
+
+async function sendAppleTap(nx, ny) {
+  const url = '/api/apple/tap?nx=' + nx.toFixed(5) + '&ny=' + ny.toFixed(5) + devQuery();
+  const res = await fetch(url, { method: 'POST' });
+  const data = await res.json();
+  logWireLines(data.ok, data.wire, 'tap (' + nx.toFixed(3) + ', ' + ny.toFixed(3) + ')');
+  scheduleBurst(1200);
+}
+
+async function sendAppleSwipe(x1, y1, x2, y2, ms) {
+  const url = '/api/apple/swipe?x1=' + x1.toFixed(5) + '&y1=' + y1.toFixed(5) + '&x2=' + x2.toFixed(5) + '&y2=' + y2.toFixed(5) + '&ms=' + ms + devQuery();
+  const res = await fetch(url, { method: 'POST' });
+  const data = await res.json();
+  logWireLines(data.ok, data.wire, 'swipe ' + ms + 'ms');
+  scheduleBurst(1600);
+}
+
+async function tapAxRef(ref) {
+  if (backend === 'apple') {
+    const res = await fetch('/api/apple/tap-ax?target=' + encodeURIComponent(ref) + devQuery(), { method: 'POST' });
+    const data = await res.json();
+    logWireLines(data.ok, data.wire, 'tap-ax ' + ref + ' -> ' + (data.detail || data.error || ''));
+    scheduleBurst(1400);
+  } else {
+    await fetch('/api/tap?ref=' + encodeURIComponent(ref), { method: 'POST' });
+    await forceRefreshAll();
+  }
+}
+
+async function pressAppleBtn(name) {
+  if (backend !== 'apple') {
+    if (name === 'home') await launchBlood('com.apple.springboard');
+    return;
+  }
+  const res = await fetch('/api/apple/button?name=' + encodeURIComponent(name) + devQuery(), { method: 'POST' });
+  const data = await res.json();
+  logWireLines(data.ok, data.wire, 'button ' + name);
+  scheduleBurst(1500);
+}
+
+async function launchApple(bundleId) {
+  logWire('info', 'launch ' + bundleId + '...');
+  const res = await fetch('/api/apple/launch?bundle_id=' + encodeURIComponent(bundleId) + devQuery(), { method: 'POST' });
+  const data = await res.json();
+  logWire(data.ok ? 'ok' : 'err', 'launch ' + bundleId + ': ' + (data.ok ? (data.stdout || 'ok').trim() : (data.error || 'failed')));
+  scheduleBurst(2400);
+}
+
+function quickLaunchPill(bundleId) {
+  if (backend === 'apple') {
+    launchApple(bundleId);
+  } else {
+    if (bundleId === 'com.bloodsim.bloodpulse' || bundleId === 'com.bloodsim.hyperpulse') {
+      launchBlood('com.bloodsim.swiftpulse');
+    } else {
+      launchBlood(bundleId);
+    }
+  }
+}
+
+function launchCustomBundle() {
+  const bid = document.getElementById('custom-bundle').value.trim();
+  if (!bid) return;
+  if (backend === 'apple') launchApple(bid);
+  else launchBlood(bid);
+}
+
+async function sendType() {
+  const box = document.getElementById('type-box');
+  const txt = box.value;
+  if (!txt) return;
+  box.value = '';
+  if (backend === 'apple') {
+    const res = await fetch('/api/apple/type?' + (activeDevice ? 'device=' + encodeURIComponent(activeDevice) : ''), { method: 'POST', body: txt });
+    const data = await res.json();
+    logWireLines(data.ok, data.wire, 'type \"' + txt + '\"');
+    scheduleBurst(1000);
+  } else {
+    await fetch('/api/type', { method: 'POST', body: txt });
+    await forceRefreshAll();
+  }
+}
+
+async function sendSpecialKey(keyName) {
+  if (backend !== 'apple') return;
+  const res = await fetch('/api/apple/type?key=' + encodeURIComponent(keyName) + devQuery(), { method: 'POST' });
+  const data = await res.json();
+  logWireLines(data.ok, data.wire, 'key ' + keyName);
+  scheduleBurst(900);
+}
+
+/* Batched Live Hardware Keyboard Capture */
+async function flushKbQueue() {
+  kbFlushTimer = null;
+  if (!kbQueue) return;
+  const chunk = kbQueue;
+  kbQueue = '';
+  if (backend === 'apple') {
+    const res = await fetch('/api/apple/type?' + (activeDevice ? 'device=' + encodeURIComponent(activeDevice) : ''), { method: 'POST', body: chunk });
+    const data = await res.json();
+    logWireLines(data.ok, data.wire, 'kb \"' + chunk + '\"');
+    scheduleBurst(900);
+  } else {
+    await fetch('/api/type', { method: 'POST', body: chunk });
+    await forceRefreshAll();
+  }
+}
+
+window.addEventListener('keydown', function(ev) {
+  if (!kbCapture) return;
+  const tag = (ev.target && ev.target.tagName) ? ev.target.tagName.toUpperCase() : '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+
+  if (ev.key === 'Enter') {
+    ev.preventDefault();
+    kbQueue += '\\n';
+  } else if (ev.key === 'Backspace') {
+    ev.preventDefault();
+    kbQueue += '\\b';
+  } else if (ev.key === 'Tab') {
+    ev.preventDefault();
+    kbQueue += '\\t';
+  } else if (ev.key === 'Escape' || ev.key === 'ArrowUp' || ev.key === 'ArrowDown' || ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
+    ev.preventDefault();
+    sendSpecialKey(ev.key);
+    return;
+  } else if (ev.key.length === 1 && ev.key.charCodeAt(0) >= 32 && ev.key.charCodeAt(0) <= 126) {
+    ev.preventDefault();
+    kbQueue += ev.key;
+  } else {
+    return;
+  }
+  if (!kbFlushTimer) {
+    kbFlushTimer = setTimeout(flushKbQueue, 40);
+  }
+});
+
+/* Pure Blood Studio helpers */
+async function launchBlood(bid) {
   await fetch('/api/launch?bundle=' + encodeURIComponent(bid), { method: 'POST' });
-  await refreshAll();
+  await forceRefreshAll();
 }
 async function setModel(m) {
   await fetch('/api/model?name=' + encodeURIComponent(m), { method: 'POST' });
-  await refreshAll();
+  await forceRefreshAll();
 }
 async function setAppearance(mode) {
   await fetch('/api/appearance?mode=' + encodeURIComponent(mode), { method: 'POST' });
-  await refreshAll();
-}
-async function setBackend(mode) {
-  await fetch('/api/backend?mode=' + encodeURIComponent(mode), { method: 'POST' });
-  document.getElementById('btn-be-blood').classList.toggle('primary', mode !== 'apple');
-  document.getElementById('btn-be-apple').classList.toggle('primary', mode === 'apple');
-  await refreshAll();
-}
-async function toggleFrame() {
-  await fetch('/api/framed', { method: 'POST' });
-  await refreshAll();
-}
-async function sendType() {
-  const box = document.getElementById('type-box');
-  await fetch('/api/type', { method: 'POST', body: box.value });
-  box.value = '';
-  await refreshAll();
+  await forceRefreshAll();
 }
 async function hotReloadSwift() {
   const src = document.getElementById('swift-editor').value;
   await fetch('/api/swiftui', { method: 'POST', body: src });
-  await refreshAll();
+  if (backend !== 'blood') await setBackend('blood');
+  else await forceRefreshAll();
 }
+
+window.addEventListener('resize', function() {
+  syncCanvasSize();
+  drawOverlay();
+});
+
 async function bootInit() {
-  const s = await fetch('/api/swiftui');
-  document.getElementById('swift-editor').value = await s.text();
-  const v = await fetch('/api/verify');
-  document.getElementById('sys-out').textContent = await v.text();
-  await refreshAll();
+  initCanvasGestures();
+  try {
+    const s = await fetch('/api/swiftui');
+    document.getElementById('swift-editor').value = await s.text();
+    const v = await fetch('/api/verify');
+    document.getElementById('sys-out').textContent = await v.text();
+  } catch (e) {}
+
+  await refreshDevices();
+  const st = await refreshAppleStatus();
+  if (st && st.ok && st.running) {
+    logWire('info', 'Connected to live Apple iOS ' + (st.runtime || '27.2') + ' (' + st.device + ', SFBR #' + st.seq + ')');
+    await setBackend('apple');
+  } else {
+    logWire('info', 'No running Apple runtime detected — starting in Pure Blood Studio mode');
+    await setBackend('blood');
+  }
+  requestAnimationFrame(rafLoop);
+  setInterval(function() {
+    if (backend === 'apple' && streamLive) refreshAppleStatus();
+  }, 5000);
 }
+
 bootInit();
 </script>
 </body>

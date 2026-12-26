@@ -1,0 +1,1559 @@
+namespace bloodsim.sdk
+
+// BloodSim Zero-Xcode Apple SDK Synthesizer, .tbd v4/v5 Parser & ABI Auditor.
+// 100% pure safe Blood with zero raw pointers and zero foreign C bindings.
+
+@derive(Eq, Show, std.Json)
+pub enum TbdError {
+    EmptyInput
+    FileReadFailed(str)
+    InvalidFormat(str)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TbdDocument {
+    pub tbd_version: u32 = 4u32
+    pub install_name: str = ""
+    pub framework_name: str = ""
+    pub current_version: str = ""
+    pub targets: Vec<str> = []
+    pub reexported_libraries: Vec<str> = []
+    pub symbol_count: u64 = 0u64
+    pub swift_symbol_count: u64 = 0u64
+    pub objc_class_count: u64 = 0u64
+    pub objc_ivar_count: u64 = 0u64
+}
+
+pub struct TbdIndex {
+    pub docs: Vec<TbdDocument>
+    pub symbols: std.Set<str>
+    pub objc_classes: std.Set<str>
+    pub objc_ivars: std.Set<str>
+    pub swift_symbol_count: u64
+    pub objc_symbol_count: u64
+    pub c_symbol_count: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SwiftSymbolInfo {
+    pub mangled: str = ""
+    pub is_swift: bool = false
+    pub module_name: str = ""
+    pub kind: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FrameworkSummary {
+    pub framework: str = ""
+    pub tbd_path: str = ""
+    pub exists: bool = false
+    pub tbd_version: u32 = 0u32
+    pub document_count: u64 = 0u64
+    pub total_symbols: u64 = 0u64
+    pub swift_symbols: u64 = 0u64
+    pub objc_classes: u64 = 0u64
+    pub objc_ivars: u64 = 0u64
+    pub reexported_count: u64 = 0u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SwiftUIAuditReport {
+    pub ok: bool = false
+    pub sdk_root: str = ""
+    pub swiftui_swift_path: str = ""
+    pub tbd_swiftui_symbols: u64 = 0u64
+    pub tbd_swiftuicore_symbols: u64 = 0u64
+    pub tbd_swift_mangled_total: u64 = 0u64
+    pub declared_types: u64 = 0u64
+    pub frozen_types: u64 = 0u64
+    pub resilient_types: u64 = 0u64
+    pub verified_types: u64 = 0u64
+    pub missing_types: Vec<str> = []
+    pub viewbuilder_max_arity: u32 = 0u32
+    pub declared_colors: u64 = 0u64
+    pub declared_fonts: u64 = 0u64
+    pub declared_modifiers: u64 = 0u64
+    pub verified_key_symbols: u64 = 0u64
+    pub checked_key_symbols: u64 = 0u64
+    pub missing_key_symbols: Vec<str> = []
+    pub message: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SdkSynthReport {
+    pub ok: bool = false
+    pub sdk_root: str = ""
+    pub expanded_swiftui_path: str = ""
+    pub frameworks: Vec<FrameworkSummary> = []
+    pub total_unique_symbols: u64 = 0u64
+    pub total_swift_symbols: u64 = 0u64
+    pub total_objc_classes: u64 = 0u64
+    pub swiftui_audit: SwiftUIAuditReport = SwiftUIAuditReport {}
+    pub elapsed_ms: u64 = 0u64
+    pub message: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ExpandedCompileResult {
+    pub ok: bool = false
+    pub source_path: str = ""
+    pub binary_path: str = ""
+    pub swiftui_swift_path: str = ""
+    pub swiftui_module_dir: str = ""
+    pub undef_symbol_count: u64 = 0u64
+    pub swiftui_symbol_count: u64 = 0u64
+    pub missing_symbols: Vec<str> = []
+    pub module_compile_ms: u64 = 0u64
+    pub app_compile_ms: u64 = 0u64
+    pub link_ms: u64 = 0u64
+    pub elapsed_ms: u64 = 0u64
+    pub stdout: str = ""
+    pub stderr: str = ""
+    pub message: str = ""
+}
+
+// MARK: - Low-level Byte & String Helpers
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+priv fn trim_view(s: view str) -> view str {
+    let n = s.len()
+    let a: u64 = 0u64
+    while a < n && is_ws(s.byte(a)) {
+        a += 1u64
+    }
+    let b = n
+    while b > a && is_ws(s.byte(b - 1u64)) {
+        b -= 1u64
+    }
+    s[a..b]
+}
+
+priv fn strip_quotes(s: view str) -> view str {
+    let t = trim_view(s)
+    let n = t.len()
+    if n >= 2u64 {
+        let first = t.byte(0u64)
+        let last = t.byte(n - 1u64)
+        if (first == 39u8 && last == 39u8) || (first == 34u8 && last == 34u8) {
+            return t[1u64..(n - 1u64)]
+        }
+    }
+    t
+}
+
+priv fn parse_u32_view(s: view str) -> u32 {
+    let t = trim_view(s)
+    let n = t.len()
+    let acc: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let b = t.byte(i)
+        if !is_digit(b) {
+            break
+        }
+        acc = acc * 10u32 + (b - 48u8).to_u32()
+        i += 1u64
+    }
+    acc
+}
+
+priv fn framework_basename(install_name: view str) -> str {
+    let n = install_name.len()
+    if n == 0u64 {
+        return ""
+    }
+    let last_slash: u64 = 0u64
+    let has_slash = false
+    let i: u64 = 0u64
+    while i < n {
+        if install_name.byte(i) == 47u8 {
+            last_slash = i + 1u64
+            has_slash = true
+        }
+        i += 1u64
+    }
+    let start = if has_slash { last_slash } else { 0u64 }
+    install_name[start..n].clone()
+}
+
+priv fn str_contains_prefix_at(s: view str, pos: u64, needle: str) -> bool {
+    let nl = needle.len()
+    if pos + nl > s.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < nl {
+        if s.byte(pos + i) != needle.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// MARK: - Swift Mangled Symbol Classifier
+
+pub fn is_swift_mangled(sym: str) -> bool {
+    sym.starts_with("_$$s") || sym.starts_with("$$s") || sym.starts_with("_$$S") || sym.starts_with("$$S")
+}
+
+priv fn is_swift_mangled_view(sym: view str) -> bool {
+    let n = sym.len()
+    if n >= 3u64 && sym.byte(0u64) == 95u8 && sym.byte(1u64) == 36u8 {
+        let c = sym.byte(2u64)
+        return c == 115u8 || c == 83u8
+    }
+    if n >= 2u64 && sym.byte(0u64) == 36u8 {
+        let c = sym.byte(1u64)
+        return c == 115u8 || c == 83u8
+    }
+    false
+}
+
+priv fn is_objc_mangled_view(sym: view str) -> bool {
+    sym.len() >= 6u64 && (
+        str_contains_prefix_at(sym, 0u64, "_OBJC_") ||
+        str_contains_prefix_at(sym, 0u64, "OBJC_") ||
+        str_contains_prefix_at(sym, 0u64, "_TtC") ||
+        str_contains_prefix_at(sym, 0u64, "_TtP")
+    )
+}
+
+pub fn extract_swift_module(sym: str) -> str {
+    let n = sym.len()
+    let p: u64 = 0u64
+    if n >= 3u64 && sym.byte(0u64) == 95u8 && sym.byte(1u64) == 36u8 && (sym.byte(2u64) == 115u8 || sym.byte(2u64) == 83u8) {
+        p = 3u64
+    } else if n >= 2u64 && sym.byte(0u64) == 36u8 && (sym.byte(1u64) == 115u8 || sym.byte(1u64) == 83u8) {
+        p = 2u64
+    } else {
+        return ""
+    }
+    if p >= n {
+        return ""
+    }
+    // ObjC imported C/bridged type shorthand: 'So'
+    if p + 1u64 < n && sym.byte(p) == 83u8 && sym.byte(p + 1u64) == 111u8 {
+        return "__C"
+    }
+    // Swift stdlib shorthand: 's' prefix (e.g. _$ss5NeverO) or 'S' shorthand (e.g. _$sSSN, _$sSiN)
+    if sym.byte(p) == 115u8 || sym.byte(p) == 83u8 {
+        return "Swift"
+    }
+    // Length-prefixed module name (e.g. 7SwiftUI, 10Foundation, 5UIKit)
+    if !is_digit(sym.byte(p)) {
+        return ""
+    }
+    let len_acc: u64 = 0u64
+    while p < n && is_digit(sym.byte(p)) {
+        len_acc = len_acc * 10u64 + (sym.byte(p) - 48u8).to_u64()
+        p += 1u64
+    }
+    if len_acc == 0u64 || p + len_acc > n {
+        return ""
+    }
+    sym[p..(p + len_acc)].clone()
+}
+
+pub fn classify_swift_symbol(sym: str) -> SwiftSymbolInfo {
+    let is_sw = is_swift_mangled(sym)
+    if !is_sw {
+        return SwiftSymbolInfo {
+            mangled: sym.clone()
+            is_swift: false
+            module_name: ""
+            kind: if sym.starts_with("_OBJC_") { "objc" } else { "c" }
+        }
+    }
+    let module_name = extract_swift_module(sym)
+    let kind = "symbol"
+    if sym.ends_with("QOMQ") {
+        kind = "opaque_type_descriptor"
+    } else if sym.ends_with("Ma") {
+        kind = "metadata_accessor"
+    } else if sym.ends_with("Mn") {
+        kind = "nominal_type_descriptor"
+    } else if sym.ends_with("Mp") {
+        kind = "protocol_descriptor"
+    } else if sym.ends_with("Mc") {
+        kind = "protocol_conformance"
+    } else if sym.ends_with("WP") {
+        kind = "witness_table"
+    } else if sym.ends_with("WV") {
+        kind = "value_witness_table"
+    } else if sym.ends_with("cfC") || sym.ends_with("ufC") {
+        kind = "initializer"
+    } else if sym.ends_with("vgZ") {
+        kind = "static_getter"
+    } else if sym.ends_with("vg") {
+        kind = "getter"
+    } else if sym.ends_with("vs") {
+        kind = "setter"
+    } else if sym.ends_with("vM") {
+        kind = "modify"
+    } else if sym.ends_with("vpMV") || sym.ends_with("vpZMV") {
+        kind = "property_descriptor"
+    } else if sym.ends_with("FZ") {
+        kind = "static_method"
+    } else if sym.ends_with("F") {
+        kind = "method"
+    } else if sym.ends_with("N") {
+        kind = "type_metadata"
+    }
+    SwiftSymbolInfo {
+        mangled: sym.clone()
+        is_swift: true
+        module_name: module_name
+        kind: kind
+    }
+}
+
+// MARK: - TbdIndex Helpers
+
+pub fn new_tbd_index(capacity_hint: u64) -> TbdIndex {
+    let cap = if capacity_hint < 64u64 { 64u64 } else { capacity_hint }
+    TbdIndex {
+        docs: []
+        symbols: std.Set.with_capacity(cap)
+        objc_classes: std.Set.with_capacity(256u64)
+        objc_ivars: std.Set.with_capacity(256u64)
+        swift_symbol_count: 0u64
+        objc_symbol_count: 0u64
+        c_symbol_count: 0u64
+    }
+}
+
+priv fn record_symbol(mut idx: TbdIndex, mut doc: TbdDocument, sym: view str) {
+    if sym.len() == 0u64 {
+        return
+    }
+    doc.symbol_count += 1u64
+    let is_sw = is_swift_mangled_view(sym)
+    if is_sw {
+        doc.swift_symbol_count += 1u64
+    }
+    if idx.symbols.insert_str_view(sym) {
+        if is_sw {
+            idx.swift_symbol_count += 1u64
+        } else if is_objc_mangled_view(sym) {
+            idx.objc_symbol_count += 1u64
+        } else {
+            idx.c_symbol_count += 1u64
+        }
+    }
+}
+
+priv fn record_objc_class(mut idx: TbdIndex, mut doc: TbdDocument, cls: view str) {
+    if cls.len() == 0u64 {
+        return
+    }
+    doc.objc_class_count += 1u64
+    let _ = idx.objc_classes.insert_str_view(cls)
+}
+
+priv fn record_objc_ivar(mut idx: TbdIndex, mut doc: TbdDocument, ivar: view str) {
+    if ivar.len() == 0u64 {
+        return
+    }
+    doc.objc_ivar_count += 1u64
+    let _ = idx.objc_ivars.insert_str_view(ivar)
+}
+
+pub fn has_symbol(idx: TbdIndex, sym: str) -> bool {
+    idx.symbols.contains_str(sym)
+}
+
+pub fn has_objc_class(idx: TbdIndex, cls: str) -> bool {
+    idx.objc_classes.contains_str(cls)
+}
+
+pub fn total_symbol_count(idx: TbdIndex) -> u64 {
+    idx.symbols.len()
+}
+
+pub fn count_symbols_with_prefix(idx: TbdIndex, prefix: str) -> u64 {
+    let items = idx.symbols.items_view()
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].starts_with(prefix) {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+pub fn filter_symbols_by_prefix(idx: TbdIndex, prefix: str, limit: u64) -> Vec<str> {
+    let items = idx.symbols.items_view()
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].starts_with(prefix) {
+            out.push(items[i].clone())
+            if limit > 0u64 && out.len() >= limit {
+                break
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn filter_symbols_by_module(idx: TbdIndex, module_name: str, limit: u64) -> Vec<str> {
+    let prefix = "_$$s${module_name.len()}${module_name}"
+    filter_symbols_by_prefix(idx, prefix, limit)
+}
+
+pub fn check_missing_symbols(idx: TbdIndex, required: [str]) -> Vec<str> {
+    let missing: Vec<str> = []
+    let i: u64 = 0u64
+    while i < required.len() {
+        if !idx.symbols.contains_str(required[i]) {
+            missing.push(required[i].clone())
+        }
+        i += 1u64
+    }
+    missing
+}
+
+// MARK: - Apple .tbd v4 YAML Parser (Multi-Document, Streaming O(N))
+
+// Parses a bracketed `[ a, b, 'c' ]` list starting at `start_pos` (pointing at '[' or after it).
+// Returns the byte position right after the closing ']'.
+priv fn parse_yaml_bracket_list(
+    text: str,
+    start_pos: u64,
+    kind: u8,
+    mut idx: TbdIndex,
+    mut doc: TbdDocument,
+) -> u64 {
+    // kind: 1=symbols, 2=objc_classes, 3=objc_ivars, 4=targets, 5=reexports
+    let n = text.len()
+    let p = start_pos
+    while p < n && text.byte(p) != 91u8 {
+        p += 1u64
+    }
+    if p >= n {
+        return n
+    }
+    p += 1u64 // skip '['
+    while p < n {
+        while p < n && (is_ws(text.byte(p)) || text.byte(p) == 44u8) {
+            p += 1u64
+        }
+        if p >= n {
+            break
+        }
+        let b = text.byte(p)
+        if b == 93u8 {
+            return p + 1u64
+        }
+        if b == 39u8 || b == 34u8 {
+            let quote = b
+            p += 1u64
+            let tok_start = p
+            while p < n && text.byte(p) != quote {
+                if text.byte(p) == 92u8 && p + 1u64 < n {
+                    p += 2u64
+                } else {
+                    p += 1u64
+                }
+            }
+            let tok = text[tok_start..p]
+            if p < n {
+                p += 1u64
+            }
+            if kind == 1u8 {
+                record_symbol(mut idx, mut doc, tok)
+            } else if kind == 2u8 {
+                record_objc_class(mut idx, mut doc, tok)
+            } else if kind == 3u8 {
+                record_objc_ivar(mut idx, mut doc, tok)
+            } else if kind == 4u8 {
+                doc.targets.push(tok.clone())
+            } else if kind == 5u8 {
+                doc.reexported_libraries.push(tok.clone())
+            }
+        } else {
+            let tok_start = p
+            while p < n {
+                let c = text.byte(p)
+                if c == 44u8 || c == 93u8 || c == 10u8 || c == 13u8 {
+                    break
+                }
+                p += 1u64
+            }
+            let tok = strip_quotes(text[tok_start..p])
+            if tok.len() > 0u64 {
+                if kind == 1u8 {
+                    record_symbol(mut idx, mut doc, tok)
+                } else if kind == 2u8 {
+                    record_objc_class(mut idx, mut doc, tok)
+                } else if kind == 3u8 {
+                    record_objc_ivar(mut idx, mut doc, tok)
+                } else if kind == 4u8 {
+                    doc.targets.push(tok.to_owned())
+                } else if kind == 5u8 {
+                    doc.reexported_libraries.push(tok.to_owned())
+                }
+            }
+        }
+    }
+    p
+}
+
+priv fn parse_tbd_v4_into(text: str, mut idx: TbdIndex) {
+    let n = text.len()
+    let p: u64 = 0u64
+    let cur = TbdDocument {}
+    let has_doc = false
+    let in_exports = false
+    let in_reexports = false
+
+    while p < n {
+        let line_start = p
+        while p < n && text.byte(p) != 10u8 {
+            p += 1u64
+        }
+        let line_end = p
+        if p < n && text.byte(p) == 10u8 {
+            p += 1u64
+        }
+        let line = text[line_start..line_end]
+        let trimmed = trim_view(line)
+        if trimmed.len() == 0u64 {
+            continue
+        }
+        // Document separator
+        if str_contains_prefix_at(trimmed, 0u64, "---") {
+            if has_doc {
+                idx.docs.push(move cur)
+                cur = TbdDocument {}
+            }
+            has_doc = true
+            in_exports = false
+            in_reexports = false
+            continue
+        }
+        if str_contains_prefix_at(trimmed, 0u64, "...") {
+            continue
+        }
+        if !has_doc {
+            has_doc = true
+        }
+        if str_contains_prefix_at(trimmed, 0u64, "tbd-version:") {
+            let val = trimmed[12u64..trimmed.len()]
+            cur.tbd_version = parse_u32_view(val)
+            continue
+        }
+        if str_contains_prefix_at(trimmed, 0u64, "install-name:") {
+            let val = strip_quotes(trimmed[13u64..trimmed.len()])
+            cur.install_name = val.to_owned()
+            cur.framework_name = framework_basename(val)
+            continue
+        }
+        if str_contains_prefix_at(trimmed, 0u64, "current-version:") {
+            let val = strip_quotes(trimmed[16u64..trimmed.len()])
+            cur.current_version = val.to_owned()
+            continue
+        }
+        if str_contains_prefix_at(trimmed, 0u64, "exports:") {
+            in_exports = true
+            in_reexports = false
+            continue
+        }
+        if str_contains_prefix_at(trimmed, 0u64, "reexported-libraries:") {
+            in_reexports = true
+            in_exports = false
+            continue
+        }
+        if str_contains_prefix_at(trimmed, 0u64, "targets:") && !in_exports && !in_reexports {
+            p = parse_yaml_bracket_list(text, line_start, 4u8, mut idx, mut cur)
+            continue
+        }
+        if str_contains_prefix_at(trimmed, 0u64, "libraries:") && in_reexports {
+            p = parse_yaml_bracket_list(text, line_start, 5u8, mut idx, mut cur)
+            continue
+        }
+        if str_contains_prefix_at(trimmed, 0u64, "symbols:") {
+            p = parse_yaml_bracket_list(text, line_start, 1u8, mut idx, mut cur)
+            continue
+        }
+        if str_contains_prefix_at(trimmed, 0u64, "objc-classes:") {
+            p = parse_yaml_bracket_list(text, line_start, 2u8, mut idx, mut cur)
+            continue
+        }
+        if str_contains_prefix_at(trimmed, 0u64, "objc-ivars:") {
+            p = parse_yaml_bracket_list(text, line_start, 3u8, mut idx, mut cur)
+            continue
+        }
+    }
+
+    if has_doc {
+        idx.docs.push(move cur)
+    }
+}
+
+// MARK: - Apple .tbd v5 JSON Parser (Zero-Unsafe Streaming Scanner)
+
+priv fn skip_json_ws(text: str, start: u64) -> u64 {
+    let n = text.len()
+    let p = start
+    while p < n && is_ws(text.byte(p)) {
+        p += 1u64
+    }
+    p
+}
+
+priv fn read_json_string_span(text: str, start: u64) -> (u64, u64, u64) {
+    let n = text.len()
+    let p = skip_json_ws(text, start)
+    if p >= n || text.byte(p) != 34u8 {
+        return (p, p, p)
+    }
+    p += 1u64
+    let s0 = p
+    while p < n && text.byte(p) != 34u8 {
+        if text.byte(p) == 92u8 && p + 1u64 < n {
+            p += 2u64
+        } else {
+            p += 1u64
+        }
+    }
+    let s1 = p
+    if p < n {
+        p += 1u64
+    }
+    (s0, s1, p)
+}
+
+priv fn parse_json_string_array(
+    text: str,
+    start: u64,
+    kind: u8,
+    mut idx: TbdIndex,
+    mut doc: TbdDocument,
+) -> u64 {
+    let n = text.len()
+    let p = skip_json_ws(text, start)
+    if p >= n || text.byte(p) != 91u8 {
+        return p
+    }
+    p += 1u64
+    while p < n {
+        p = skip_json_ws(text, p)
+        if p >= n {
+            break
+        }
+        let b = text.byte(p)
+        if b == 93u8 {
+            return p + 1u64
+        }
+        if b == 44u8 {
+            p += 1u64
+            continue
+        }
+        if b == 34u8 {
+            let (s0, s1, next_p) = read_json_string_span(text, p)
+            let tok = text[s0..s1]
+            p = next_p
+            if kind == 1u8 {
+                record_symbol(mut idx, mut doc, tok)
+            } else if kind == 2u8 {
+                record_objc_class(mut idx, mut doc, tok)
+            } else if kind == 3u8 {
+                record_objc_ivar(mut idx, mut doc, tok)
+            } else if kind == 5u8 {
+                doc.reexported_libraries.push(tok.clone())
+            }
+        } else {
+            p += 1u64
+        }
+    }
+    p
+}
+
+priv fn parse_tbd_v5_into(text: str, mut idx: TbdIndex) {
+    let n = text.len()
+    let doc = TbdDocument { tbd_version: 5u32 }
+    let p: u64 = 0u64
+    let in_install_names = false
+    let in_reexports = false
+
+    while p < n {
+        let b = text.byte(p)
+        if b != 34u8 {
+            p += 1u64
+            continue
+        }
+        let (k0, k1, after_key) = read_json_string_span(text, p)
+        let key = text[k0..k1]
+        let q = skip_json_ws(text, after_key)
+        if q >= n || text.byte(q) != 58u8 {
+            p = after_key
+            continue
+        }
+        q = skip_json_ws(text, q + 1u64)
+
+        if key == "tapi_tbd_version" {
+            let v0 = q
+            while q < n && is_digit(text.byte(q)) {
+                q += 1u64
+            }
+            doc.tbd_version = parse_u32_view(text[v0..q])
+            p = q
+            continue
+        }
+        if key == "install_names" {
+            in_install_names = true
+            in_reexports = false
+            p = q
+            continue
+        }
+        if key == "reexported_libraries" {
+            in_reexports = true
+            in_install_names = false
+            p = q
+            continue
+        }
+        if key == "name" && in_install_names && q < n && text.byte(q) == 34u8 {
+            let (v0, v1, next_p) = read_json_string_span(text, q)
+            let val = text[v0..v1]
+            if doc.install_name == "" {
+                doc.install_name = val.clone()
+                doc.framework_name = framework_basename(val)
+            }
+            in_install_names = false
+            p = next_p
+            continue
+        }
+        if key == "version" && q < n && text.byte(q) == 34u8 {
+            let (v0, v1, next_p) = read_json_string_span(text, q)
+            let val = text[v0..v1]
+            if doc.current_version == "" {
+                doc.current_version = val.clone()
+            }
+            p = next_p
+            continue
+        }
+        if key == "target" && q < n && text.byte(q) == 34u8 {
+            let (v0, v1, next_p) = read_json_string_span(text, q)
+            doc.targets.push(text[v0..v1].clone())
+            p = next_p
+            continue
+        }
+        if key == "names" && in_reexports && q < n && text.byte(q) == 91u8 {
+            p = parse_json_string_array(text, q, 5u8, mut idx, mut doc)
+            in_reexports = false
+            continue
+        }
+        if key == "global" && q < n && text.byte(q) == 91u8 {
+            p = parse_json_string_array(text, q, 1u8, mut idx, mut doc)
+            continue
+        }
+        if key == "objc_class" && q < n && text.byte(q) == 91u8 {
+            p = parse_json_string_array(text, q, 2u8, mut idx, mut doc)
+            continue
+        }
+        if key == "objc_ivar" && q < n && text.byte(q) == 91u8 {
+            p = parse_json_string_array(text, q, 3u8, mut idx, mut doc)
+            continue
+        }
+        p = q
+    }
+
+    idx.docs.push(move doc)
+}
+
+pub fn parse_tbd_into(text: str, mut idx: TbdIndex) fails { TbdError } {
+    if text.len() == 0u64 {
+        fail TbdError.EmptyInput
+    }
+    let first = skip_json_ws(text, 0u64)
+    if first >= text.len() {
+        fail TbdError.EmptyInput
+    }
+    if text.byte(first) == 123u8 {
+        parse_tbd_v5_into(text, mut idx)
+    } else {
+        parse_tbd_v4_into(text, mut idx)
+    }
+}
+
+pub fn parse_tbd_text(text: str) -> TbdIndex fails { TbdError } {
+    let hint = (text.len() / 64u64) + 64u64
+    let idx = new_tbd_index(hint)
+    parse_tbd_into(text, mut idx)?
+    idx
+}
+
+pub fn parse_tbd_file_into(path: str, mut idx: TbdIndex) needs { std.sys.Fs } fails { TbdError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail TbdError.FileReadFailed("io error reading ${path}")
+        std.Malformed { .. } => fail TbdError.FileReadFailed("utf-8 error reading ${path}")
+    }
+    parse_tbd_into(text, mut idx)?
+}
+
+pub fn parse_tbd_file(path: str) -> TbdIndex needs { std.sys.Fs } fails { TbdError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail TbdError.FileReadFailed("io error reading ${path}")
+        std.Malformed { .. } => fail TbdError.FileReadFailed("utf-8 error reading ${path}")
+    }
+    parse_tbd_text(text)?
+}
+
+// MARK: - SwiftUI.swift Declaration Inspector & ABI Verification
+
+priv struct SwiftUIDeclStats {
+    declared_types: Vec<str>
+    frozen_types: u64
+    resilient_types: u64
+    viewbuilder_max_arity: u32
+    declared_colors: u64
+    declared_fonts: u64
+    declared_modifiers: u64
+}
+
+priv fn extract_ident_after(line: view str, kw: str) -> str {
+    let n = line.len()
+    let kl = kw.len()
+    let i: u64 = 0u64
+    while i + kl <= n {
+        if str_contains_prefix_at(line, i, kw) {
+            let p = i + kl
+            while p < n && line.byte(p) == 32u8 {
+                p += 1u64
+            }
+            let s0 = p
+            while p < n && is_ident_byte(line.byte(p)) {
+                p += 1u64
+            }
+            if p > s0 {
+                return line[s0..p].clone()
+            }
+            return ""
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn inspect_swiftui_source(src: str) -> SwiftUIDeclStats {
+    let stats = SwiftUIDeclStats {
+        declared_types: []
+        frozen_types: 0u64
+        resilient_types: 0u64
+        viewbuilder_max_arity: 0u32
+        declared_colors: 0u64
+        declared_fonts: 0u64
+        declared_modifiers: 0u64
+    }
+    let n = src.len()
+    let p: u64 = 0u64
+    let in_color = false
+    let in_font = false
+    let in_view_ext = false
+    let in_viewbuilder = false
+    let brace_depth: i32 = 0i32
+    let section_depth: i32 = 0i32
+
+    while p < n {
+        let ls = p
+        while p < n && src.byte(p) != 10u8 {
+            p += 1u64
+        }
+        let le = p
+        if p < n {
+            p += 1u64
+        }
+        let raw = src[ls..le]
+        let t = trim_view(raw)
+        if t.len() == 0u64 || str_contains_prefix_at(t, 0u64, "//") {
+            continue
+        }
+
+        // Track top-level and nested struct/enum/protocol declarations
+        let is_frozen = t.contains("@frozen ")
+        let is_struct = t.contains("public struct ")
+        let is_enum = t.contains("public enum ")
+        let is_proto = t.contains("public protocol ")
+        if is_struct || is_enum || is_proto {
+            let name = if is_struct {
+                extract_ident_after(t, "public struct ")
+            } else if is_enum {
+                extract_ident_after(t, "public enum ")
+            } else {
+                extract_ident_after(t, "public protocol ")
+            }
+            if name != "" && brace_depth == 0i32 {
+                stats.declared_types.push(name.clone())
+                if is_struct || is_enum {
+                    if is_frozen {
+                        stats.frozen_types += 1u64
+                    } else {
+                        stats.resilient_types += 1u64
+                    }
+                }
+                if name == "Color" {
+                    in_color = true
+                    section_depth = brace_depth
+                } else if name == "Font" {
+                    in_font = true
+                    section_depth = brace_depth
+                } else if name == "ViewBuilder" {
+                    in_viewbuilder = true
+                    section_depth = brace_depth
+                }
+            }
+        }
+
+        if brace_depth == 0i32 && str_contains_prefix_at(t, 0u64, "extension View") {
+            in_view_ext = true
+            section_depth = brace_depth
+        }
+
+        if in_viewbuilder {
+            let arity: u32 = 0u32
+            if t.contains("C9:") {
+                arity = 10u32
+            } else if t.contains("C8:") {
+                arity = 9u32
+            } else if t.contains("C7:") {
+                arity = 8u32
+            } else if t.contains("C6:") {
+                arity = 7u32
+            } else if t.contains("C5:") {
+                arity = 6u32
+            } else if t.contains("C4:") {
+                arity = 5u32
+            } else if t.contains("C3:") {
+                arity = 4u32
+            } else if t.contains("C2:") {
+                arity = 3u32
+            } else if t.contains("C1:") {
+                arity = 2u32
+            } else if t.contains("static func buildBlock") && t.contains("Content:") {
+                arity = 1u32
+            }
+            if arity > stats.viewbuilder_max_arity {
+                stats.viewbuilder_max_arity = arity
+            }
+        }
+
+        if in_color && brace_depth == section_depth + 1i32 && t.contains("public static var ") && t.contains(": Color") {
+            stats.declared_colors += 1u64
+        }
+        if in_font && brace_depth == section_depth + 1i32 && t.contains("public static var ") && t.contains(": Font") {
+            stats.declared_fonts += 1u64
+        }
+        if in_view_ext && brace_depth == section_depth + 1i32 && t.contains("public func ") {
+            stats.declared_modifiers += 1u64
+        }
+
+        // Update brace depth
+        let k: u64 = 0u64
+        while k < t.len() {
+            let c = t.byte(k)
+            if c == 123u8 {
+                brace_depth += 1i32
+            } else if c == 125u8 {
+                brace_depth -= 1i32
+            }
+            k += 1u64
+        }
+        if brace_depth <= section_depth {
+            in_color = false
+            in_font = false
+            in_view_ext = false
+            in_viewbuilder = false
+        }
+    }
+    stats
+}
+
+priv fn swiftui_type_exists_in_tbd(idx: TbdIndex, type_name: str) -> bool {
+    // Result builders & compile-time stub helpers have no runtime type descriptor
+    if type_name == "ViewBuilder" || type_name == "SceneBuilder" || type_name == "EmptyScene" {
+        return true
+    }
+    let base = "_$$s7SwiftUI${type_name.len()}${type_name}"
+    if idx.symbols.contains_str("${base}VMn") {
+        return true
+    }
+    if idx.symbols.contains_str("${base}OMn") {
+        return true
+    }
+    if idx.symbols.contains_str("${base}Mp") {
+        return true
+    }
+    if idx.symbols.contains_str("${base}CMn") {
+        return true
+    }
+    if idx.symbols.contains_str("${base}VN") {
+        return true
+    }
+    if idx.symbols.contains_str("${base}ON") {
+        return true
+    }
+    false
+}
+
+priv fn key_expanded_swiftui_symbols() -> Vec<str> {
+    [
+        // Layout containers & alignments
+        "_$$s7SwiftUI6HStackV9alignment7spacing7contentACyxGAA17VerticalAlignmentV_12CoreGraphics7CGFloatVSgxyXEtcfC",
+        "_$$s7SwiftUI6ZStackV9alignment7contentACyxGAA9AlignmentV_xyXEtcfC",
+        "_$$s7SwiftUI17VerticalAlignmentV6centerACvgZ",
+        "_$$s7SwiftUI9AlignmentV6centerACvgZ",
+        "_$$s7SwiftUI6SpacerV9minLengthAC12CoreGraphics7CGFloatVSg_tcfC",
+        "_$$s7SwiftUI7DividerVACycfC",
+        "_$$s7SwiftUI10ScrollViewV_15showsIndicators7contentACyxGAA4AxisO3SetV_SbxyXEtcfC",
+        "_$$s7SwiftUI15NavigationStackV4rootACyAA0C4PathVq_Gq_yXE_tcAFRszrlufC",
+        "_$$s7SwiftUI7SectionVA2A4TextVRszAA4ViewR_AA05EmptyE0VRs0_rlE_7contentACyAEq_AHGqd___q_yXEtcSyRd__lufC",
+        // Controls & Shapes
+        "_$$s7SwiftUI6ToggleVA2A4TextVRszrlE_4isOnACyAEGqd___AA7BindingVySbGtcSyRd__lufC",
+        "_$$s7SwiftUI12ProgressViewVA2A05EmptyD0VRs_rlEACyA2EGycAERszrlufC",
+        "_$$s7SwiftUI12ProgressViewV5value5totalACyAA05EmptyD0VAGGqd__Sg_qd__tcAGRszAGRs_SBRd__lufC",
+        "_$$s7SwiftUI6CircleVACycfC",
+        "_$$s7SwiftUI7CapsuleV5styleAcA18RoundedCornerStyleO_tcfC",
+        "_$$s7SwiftUI16RoundedRectangleV12cornerRadius5styleAC12CoreGraphics7CGFloatV_AA0C11CornerStyleOtcfC",
+        "_$$s7SwiftUI5ShapePAAE4fill_5styleQrqd___AA9FillStyleVtAA0cG0Rd__lF",
+        // Colors, Gradients & Fonts
+        "_$$s7SwiftUI5ColorV4cyanACvgZ",
+        "_$$s7SwiftUI5ColorV6indigoACvgZ",
+        "_$$s7SwiftUI5ColorV4mintACvgZ",
+        "_$$s7SwiftUI5ColorV4tealACvgZ",
+        "_$$s7SwiftUI5ColorV6purpleACvgZ",
+        "_$$s7SwiftUI5ColorV06accentC0ACvgZ",
+        "_$$s7SwiftUI5ColorV7opacityyACSdF",
+        "_$$s7SwiftUI14LinearGradientV8gradient10startPoint03endG0AcA0D0V_AA04UnitG0VAJtcfC",
+        "_$$s7SwiftUI4FontV6title2ACvgZ",
+        "_$$s7SwiftUI4FontV11subheadlineACvgZ",
+        "_$$s7SwiftUI4FontV7calloutACvgZ",
+        "_$$s7SwiftUI4FontV7captionACvgZ",
+        "_$$s7SwiftUI4FontV8footnoteACvgZ",
+        "_$$s7SwiftUI4FontV6system4size6weight6designAC12CoreGraphics7CGFloatV_AC6WeightVAC6DesignOtFZ",
+        // View modifiers
+        "_$$s7SwiftUI4ViewPAAE4boldyQrSbF",
+        "_$$s7SwiftUI4ViewPAAE6italicyQrSbF",
+        "_$$s7SwiftUI4ViewPAAE7opacityyQrSdF",
+        "_$$s7SwiftUI4ViewPAAE12cornerRadius_11antialiasedQr12CoreGraphics7CGFloatV_SbtF",
+        "_$$s7SwiftUI4ViewPAAE5frame5width6height9alignmentQr12CoreGraphics7CGFloatVSg_AkA9AlignmentVtF",
+        "_$$s7SwiftUI4ViewPAAE10background_2in9fillStyleQrqd___qd_0_AA04FillG0VtAA05ShapeG0Rd__AA0I0Rd_0_r0_lF",
+        "_$$s7SwiftUI4ViewPAAE4tintyQrAA5ColorVSgF",
+        "_$$s7SwiftUI4ViewPAAE7paddingyQrAA4EdgeO3SetV_12CoreGraphics7CGFloatVSgtF",
+        "_$$s7SwiftUI4ViewPAAE9clipShape_5styleQrqd___AA9FillStyleVtAA0E0Rd__lF",
+        "_$$s7SwiftUI19_ConditionalContentVyxq_GAA4ViewA2aERzAaER_rlMc",
+    ]
+}
+
+// MARK: - Default Paths & Public Audit / Report APIs
+
+priv fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? "/home/antigravity"
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+pub fn default_sdk_root() -> str needs { std.sys.Env } {
+    let home = home_dir()
+    "${home}/.local/share/omarchy-apple-dev/sdk-free/iPhoneOS.sdk"
+}
+
+pub fn expanded_swiftui_source_path() -> str needs { std.sys.Fs } {
+    if file_exists("assets/sdk/SwiftUI.swift") {
+        return "assets/sdk/SwiftUI.swift"
+    }
+    "/home/antigravity/codejunkie99/bloodsim/assets/sdk/SwiftUI.swift"
+}
+
+pub fn audit_swiftui_symbols(sdk_root: str, swiftui_swift_path: str) -> SwiftUIAuditReport needs { std.sys.Fs } {
+    let report = SwiftUIAuditReport {
+        sdk_root: sdk_root.clone()
+        swiftui_swift_path: swiftui_swift_path.clone()
+    }
+    let sui_tbd = "${sdk_root}/System/Library/Frameworks/SwiftUI.framework/SwiftUI.tbd"
+    let core_tbd = "${sdk_root}/System/Library/Frameworks/SwiftUICore.framework/SwiftUICore.tbd"
+
+    let idx = new_tbd_index(80000u64)
+    let sui_loaded = try {
+        parse_tbd_file_into(sui_tbd, mut idx)?
+        true
+    } catch {
+        err => {
+            report.message = "failed to parse SwiftUI.tbd: ${err}"
+            false
+        }
+    }
+    if !sui_loaded {
+        return report
+    }
+    let sui_count = idx.symbols.len()
+
+    let core_idx = new_tbd_index(50000u64)
+    let core_count: u64 = 0u64
+    let _ = try {
+        parse_tbd_file_into(core_tbd, mut core_idx)?
+        core_count = core_idx.symbols.len()
+        true
+    } catch {
+        TbdError.EmptyInput => false
+        TbdError.FileReadFailed(_) => false
+        TbdError.InvalidFormat(_) => false
+    }
+    // Also merge SwiftUICore into main index if not already re-exported inside SwiftUI.tbd
+    let _ = try {
+        parse_tbd_file_into(core_tbd, mut idx)?
+        true
+    } catch {
+        TbdError.EmptyInput => false
+        TbdError.FileReadFailed(_) => false
+        TbdError.InvalidFormat(_) => false
+    }
+
+    report.tbd_swiftui_symbols = sui_count
+    report.tbd_swiftuicore_symbols = core_count
+    report.tbd_swift_mangled_total = idx.swift_symbol_count
+
+    let src = try {
+        std.sys.Fs.read_text(swiftui_swift_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            report.message = "cannot read ${swiftui_swift_path}: io error"
+            return report
+        }
+        std.Malformed { .. } => {
+            report.message = "cannot read ${swiftui_swift_path}: invalid utf-8"
+            return report
+        }
+    }
+
+    let stats = inspect_swiftui_source(src)
+    report.declared_types = stats.declared_types.len()
+    report.frozen_types = stats.frozen_types
+    report.resilient_types = stats.resilient_types
+    report.viewbuilder_max_arity = stats.viewbuilder_max_arity
+    report.declared_colors = stats.declared_colors
+    report.declared_fonts = stats.declared_fonts
+    report.declared_modifiers = stats.declared_modifiers
+
+    let verified_t: u64 = 0u64
+    let missing_t: Vec<str> = []
+    let i: u64 = 0u64
+    while i < stats.declared_types.len() {
+        let tname = stats.declared_types[i].clone()
+        if swiftui_type_exists_in_tbd(idx, tname) {
+            verified_t += 1u64
+        } else {
+            missing_t.push(move tname)
+        }
+        i += 1u64
+    }
+    report.verified_types = verified_t
+    report.missing_types = move missing_t
+
+    let keys = key_expanded_swiftui_symbols()
+    let missing_keys = check_missing_symbols(idx, keys.view_of())
+    report.checked_key_symbols = keys.len()
+    report.verified_key_symbols = keys.len() - missing_keys.len()
+    report.missing_key_symbols = move missing_keys
+
+    report.ok = report.missing_types.len() == 0u64 && report.missing_key_symbols.len() == 0u64 && report.declared_types > 0u64
+    report.message = if report.ok {
+        "Verified ${report.verified_types}/${report.declared_types} SwiftUI types (${report.frozen_types} @frozen, ${report.resilient_types} resilient), ${report.verified_key_symbols}/${report.checked_key_symbols} key ABI symbols, 0 missing against ${report.tbd_swift_mangled_total} Swift exports"
+    } else {
+        "Audit found ${report.missing_types.len()} missing types and ${report.missing_key_symbols.len()} missing key symbols"
+    }
+    report
+}
+
+priv fn summarize_framework_tbd(framework: str, path: str, mut all_idx: TbdIndex) -> FrameworkSummary needs { std.sys.Fs } {
+    let summary = FrameworkSummary {
+        framework: framework.clone()
+        tbd_path: path.clone()
+        exists: file_exists(path)
+    }
+    if !summary.exists {
+        return summary
+    }
+    let local = try {
+        parse_tbd_file(path)?
+    } catch {
+        TbdError.EmptyInput => return summary
+        TbdError.FileReadFailed(_) => return summary
+        TbdError.InvalidFormat(_) => return summary
+    }
+    summary.document_count = local.docs.len()
+    if local.docs.len() > 0u64 {
+        summary.tbd_version = local.docs[0u64].tbd_version
+        summary.reexported_count = local.docs[0u64].reexported_libraries.len()
+    }
+    summary.total_symbols = local.symbols.len()
+    summary.swift_symbols = local.swift_symbol_count
+    summary.objc_classes = local.objc_classes.len()
+    summary.objc_ivars = local.objc_ivars.len()
+
+    let _ = try {
+        parse_tbd_file_into(path, mut all_idx)?
+        true
+    } catch {
+        TbdError.EmptyInput => false
+        TbdError.FileReadFailed(_) => false
+        TbdError.InvalidFormat(_) => false
+    }
+    summary
+}
+
+pub fn synthesize_sdk_report(sdk_root: str) -> SdkSynthReport needs { std.sys.Clock, std.sys.Fs } {
+    let t0 = std.sys.Clock.now()
+    let swiftui_path = expanded_swiftui_source_path()
+    let fw_root = "${sdk_root}/System/Library/Frameworks"
+    let all_idx = new_tbd_index(120000u64)
+
+    let fws: Vec<FrameworkSummary> = []
+    fws.push(summarize_framework_tbd("SwiftUI", "${fw_root}/SwiftUI.framework/SwiftUI.tbd", mut all_idx))
+    fws.push(summarize_framework_tbd("SwiftUICore", "${fw_root}/SwiftUICore.framework/SwiftUICore.tbd", mut all_idx))
+    fws.push(summarize_framework_tbd("UIKit", "${fw_root}/UIKit.framework/UIKit.tbd", mut all_idx))
+    fws.push(summarize_framework_tbd("Foundation", "${fw_root}/Foundation.framework/Foundation.tbd", mut all_idx))
+    fws.push(summarize_framework_tbd("CoreGraphics", "${fw_root}/CoreGraphics.framework/CoreGraphics.tbd", mut all_idx))
+    fws.push(summarize_framework_tbd("Combine", "${fw_root}/Combine.framework/Combine.tbd", mut all_idx))
+    fws.push(summarize_framework_tbd("QuartzCore", "${fw_root}/QuartzCore.framework/QuartzCore.tbd", mut all_idx))
+
+    let audit = audit_swiftui_symbols(sdk_root, swiftui_path)
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
+
+    SdkSynthReport {
+        ok: audit.ok && all_idx.symbols.len() > 0u64
+        sdk_root: sdk_root.clone()
+        expanded_swiftui_path: swiftui_path
+        frameworks: move fws
+        total_unique_symbols: all_idx.symbols.len()
+        total_swift_symbols: all_idx.swift_symbol_count
+        total_objc_classes: all_idx.objc_classes.len()
+        swiftui_audit: move audit
+        elapsed_ms: elapsed_ms
+        message: "Synthesized iOS SDK report across 7 frameworks (${all_idx.symbols.len()} unique symbols, ${all_idx.swift_symbol_count} Swift, ${all_idx.objc_classes.len()} ObjC classes) in ${elapsed_ms}ms"
+    }
+}
+
+pub fn format_audit_report(a: SwiftUIAuditReport) -> str {
+    let status = if a.ok { "VERIFIED (0 missing)" } else { "FAILED" }
+    "SwiftUI Zero-Xcode ABI Audit [${status}]\n  SDK root        : ${a.sdk_root}\n  SwiftUI.swift   : ${a.swiftui_swift_path}\n  .tbd SwiftUI    : ${a.tbd_swiftui_symbols} unique symbols (SwiftUICore: ${a.tbd_swiftuicore_symbols}, Swift mangled: ${a.tbd_swift_mangled_total})\n  Declared types  : ${a.verified_types}/${a.declared_types} verified (${a.frozen_types} @frozen, ${a.resilient_types} resilient)\n  ViewBuilder     : up to ${a.viewbuilder_max_arity} children (+ if/else conditionals)\n  Rich Surface    : ${a.declared_colors} Colors, ${a.declared_fonts} Fonts, ${a.declared_modifiers} View modifiers\n  Key ABI Symbols : ${a.verified_key_symbols}/${a.checked_key_symbols} verified\n"
+}
+
+pub fn format_sdk_report(r: SdkSynthReport) -> str {
+    let out = "BloodSim Zero-Xcode Apple SDK Synthesis Report (${r.elapsed_ms}ms)\n"
+    let i: u64 = 0u64
+    while i < r.frameworks.len() {
+        let fw = r.frameworks[i].clone()
+        if fw.exists {
+            out = "${out}  - ${fw.framework} (tbd v${fw.tbd_version}, ${fw.document_count} docs): ${fw.total_symbols} syms (${fw.swift_symbols} Swift, ${fw.objc_classes} ObjC classes)\n"
+        } else {
+            out = "${out}  - ${fw.framework}: MISSING\n"
+        }
+        i += 1u64
+    }
+    let audit_str = format_audit_report(r.swiftui_audit)
+    "${out}Total Unique Exported Symbols: ${r.total_unique_symbols} (${r.total_swift_symbols} Swift, ${r.total_objc_classes} ObjC classes)\n\n${audit_str}"
+}
+
+// MARK: - Expanded SwiftUI Compiler & Symbol Verification Pipeline
+
+priv fn run_cmd(program: str, move args: Vec<str>, cwd: str, timeout_ms: u64) -> (bool, str, str, u64) needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone()
+        args: move args
+        cwd: cwd.clone()
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: timeout_ms * 1000000u64
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        (true, out.stdout, out.stderr, out.elapsed_ms)
+    } catch {
+        std.sys.Nonzero { output } => (false, output.stdout, output.stderr, output.elapsed_ms)
+        err => (false, "", "${err}", 0u64)
+    }
+}
+
+priv fn fnv1a_hash_str(s: str) -> u64 {
+    let h: u64 = 2166136261u64
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let lo = (h ^ s.byte(i).to_u64()) & 4294967295u64
+        let hi = (h >> 24u64) & 4294967295u64
+        h = (lo * 2654435761u64) ^ (hi * 16777619u64)
+        i += 1u64
+    }
+    h
+}
+
+priv fn parent_dir(path: str) -> str {
+    let n = path.len()
+    let last_slash: u64 = 0u64
+    let has_slash = false
+    let i: u64 = 0u64
+    while i < n {
+        if path.byte(i) == 47u8 {
+            last_slash = i
+            has_slash = true
+        }
+        i += 1u64
+    }
+    if !has_slash || last_slash == 0u64 {
+        return "."
+    }
+    path[0u64..last_slash].clone()
+}
+
+pub fn build_expanded_swiftui_module(
+    swiftui_swift_path: str,
+    out_mod_dir: str,
+) -> (bool, str, u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let t0 = std.sys.Clock.now()
+    let home = home_dir()
+    let sdk_free = "${home}/.local/share/omarchy-apple-dev/sdk-free"
+    let shims = "${home}/.local/share/x86sim-dev/toolchains/swift-6.4.4-RELEASE-ubuntu24.04/usr/lib/swift/shims"
+    let mod_path = "${out_mod_dir}/SwiftUI.swiftmodule"
+    let stamp_path = "${out_mod_dir}/SwiftUI.hash"
+
+    let src = try {
+        std.sys.Fs.read_text(swiftui_swift_path)?
+    } catch {
+        std.sys.IoError { .. } => return (false, "cannot read ${swiftui_swift_path}: io error", 0u64)
+        std.Malformed { .. } => return (false, "cannot read ${swiftui_swift_path}: invalid utf-8", 0u64)
+    }
+    let want_stamp = "${src.len()}:${fnv1a_hash_str(src)}"
+    if file_exists(mod_path) && file_exists(stamp_path) {
+        let cur_stamp = std.sys.Fs.read_text(stamp_path) ?? ""
+        if cur_stamp == want_stamp {
+            let ms = (std.sys.Clock.now() - t0) / 1000000u64
+            return (true, "cached SwiftUI.swiftmodule", ms)
+        }
+    }
+
+    try {
+        std.sys.Fs.make_dir_all(out_mod_dir)?
+    } catch {
+        err => return (false, "mkdir ${out_mod_dir} failed: ${err}", 0u64)
+    }
+
+    let env_prelude = "eval \"$$(\"${home}/.local/bin/x86sim\" dev env 2>/dev/null || true)\"; export PATH=\"${home}/.local/share/x86sim-dev/swift/usr/bin:${home}/.local/bin:$$PATH\"; export SWIFT_DRIVER_SWIFT_FRONTEND_EXEC=\"${home}/.local/share/x86sim-dev/swift-frontend/usr/bin/swift-frontend\""
+    let cmd_str = "${env_prelude}; swiftc -O -parse-as-library -enable-library-evolution -swift-version 5 -target arm64-apple-ios17.0 -sdk \"${sdk_free}/iPhoneOS.sdk\" -resource-dir \"${sdk_free}/swift/res\" -I \"${sdk_free}/swift/ovl\" -I \"${sdk_free}/swift/darwin/usr/include\" -Xcc -isystem -Xcc \"${sdk_free}/swift/darwin/usr/include\" -I \"${sdk_free}/swift/sdkm/ovlshims\" -F \"${sdk_free}/swift/sdkm/Frameworks\" -Xcc -F -Xcc \"${sdk_free}/swift/sdkm/Frameworks\" -Xcc -fapinotes-modules -Xcc -fapinotes -Xcc \"-fmodule-map-file=${shims}/module.modulemap\" -Xcc \"-I${shims}\" -Xcc -isystem -Xcc \"${sdk_free}/iPhoneOS.sdk/usr/include\" -module-name SwiftUI -emit-module -emit-module-path \"${mod_path}\" \"${swiftui_swift_path}\""
+
+    let (ok, _, se, _) = run_cmd("bash", ["-c", move cmd_str], "", 120000u64)
+    if ok {
+        let _ = try {
+            std.sys.Fs.write(stamp_path, std.bytes.of_str(want_stamp))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
+    (ok, se, elapsed_ms)
+}
+
+pub fn verify_object_symbols(
+    obj_path: str,
+    sdk_root: str,
+) -> (u64, u64, Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let home = home_dir()
+    let llvm_nm = "${home}/.local/share/x86sim-dev/toolchains/swift-6.4.4-RELEASE-ubuntu24.04/usr/bin/llvm-nm"
+    let (ok, so, _, _) = run_cmd(llvm_nm, ["-u", obj_path.clone()], "", 30000u64)
+    if !ok {
+        return (0u64, 0u64, ["llvm-nm failed on ${obj_path}"])
+    }
+
+    // Load SwiftUI + SwiftUICore .tbd exports
+    let idx = new_tbd_index(80000u64)
+    let fw = "${sdk_root}/System/Library/Frameworks"
+    let _ = try {
+        parse_tbd_file_into("${fw}/SwiftUI.framework/SwiftUI.tbd", mut idx)?
+        true
+    } catch {
+        TbdError.EmptyInput => false
+        TbdError.FileReadFailed(_) => false
+        TbdError.InvalidFormat(_) => false
+    }
+    let _ = try {
+        parse_tbd_file_into("${fw}/SwiftUICore.framework/SwiftUICore.tbd", mut idx)?
+        true
+    } catch {
+        TbdError.EmptyInput => false
+        TbdError.FileReadFailed(_) => false
+        TbdError.InvalidFormat(_) => false
+    }
+
+    let total_undef: u64 = 0u64
+    let swiftui_undef: u64 = 0u64
+    let missing: Vec<str> = []
+
+    let n = so.len()
+    let p: u64 = 0u64
+    while p < n {
+        let ls = p
+        while p < n && so.byte(p) != 10u8 {
+            p += 1u64
+        }
+        let le = p
+        if p < n {
+            p += 1u64
+        }
+        let line = trim_view(so[ls..le])
+        if line.len() == 0u64 {
+            continue
+        }
+        // Format from llvm-nm -u is typically: "                 U _symbol_name" or "_symbol_name"
+        let tok_start = line.len()
+        while tok_start > 0u64 && !is_ws(line.byte(tok_start - 1u64)) {
+            tok_start -= 1u64
+        }
+        let sym = line[tok_start..line.len()].clone()
+        if sym == "" || sym == "U" {
+            continue
+        }
+        total_undef += 1u64
+        if sym.contains("7SwiftUI") {
+            swiftui_undef += 1u64
+            if !idx.symbols.contains_str(sym) {
+                missing.push(move sym)
+            }
+        }
+    }
+    (total_undef, swiftui_undef, missing)
+}
+
+pub fn compile_with_expanded_swiftui(
+    swift_src: str,
+    out_bin: str,
+) -> ExpandedCompileResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let t0 = std.sys.Clock.now()
+    let home = home_dir()
+    let sdk_free = "${home}/.local/share/omarchy-apple-dev/sdk-free"
+    let sdk_root = "${sdk_free}/iPhoneOS.sdk"
+    let shims = "${home}/.local/share/x86sim-dev/toolchains/swift-6.4.4-RELEASE-ubuntu24.04/usr/lib/swift/shims"
+    let swiftui_src = expanded_swiftui_source_path()
+    let mod_dir = "${home}/.cache/bloodsim/swiftui"
+
+    let res = ExpandedCompileResult {
+        source_path: swift_src.clone()
+        binary_path: out_bin.clone()
+        swiftui_swift_path: swiftui_src.clone()
+        swiftui_module_dir: mod_dir.clone()
+    }
+
+    if !file_exists(swift_src) {
+        res.message = "source file not found: ${swift_src}"
+        return res
+    }
+    if !file_exists(swiftui_src) {
+        res.message = "expanded SwiftUI.swift not found: ${swiftui_src}"
+        return res
+    }
+
+    // 1. Build (or reuse cached) expanded SwiftUI.swiftmodule
+    let (mod_ok, mod_err, mod_ms) = build_expanded_swiftui_module(swiftui_src, mod_dir)
+    res.module_compile_ms = mod_ms
+    if !mod_ok {
+        res.stderr = mod_err
+        res.elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
+        res.message = "failed to compile expanded SwiftUI.swiftmodule"
+        return res
+    }
+
+    // 2. Ensure parent dir for out_bin exists
+    let out_parent = parent_dir(out_bin)
+    try {
+        std.sys.Fs.make_dir_all(out_parent)?
+    } catch {
+        err => {
+            res.message = "mkdir ${out_parent} failed: ${err}"
+            return res
+        }
+    }
+
+    // 3. Compile Swift app source -> ARM64 Mach-O object file
+    let obj_path = "${out_bin}.o"
+    let env_prelude = "eval \"$$(\"${home}/.local/bin/x86sim\" dev env 2>/dev/null || true)\"; export PATH=\"${home}/.local/share/x86sim-dev/swift/usr/bin:${home}/.local/bin:$$PATH\"; export SWIFT_DRIVER_SWIFT_FRONTEND_EXEC=\"${home}/.local/share/x86sim-dev/swift-frontend/usr/bin/swift-frontend\""
+    let t_app = std.sys.Clock.now()
+    let compile_cmd = "${env_prelude}; swiftc -O -wmo -parse-as-library -enable-bare-slash-regex -swift-version 5 -target arm64-apple-ios17.0 -sdk \"${sdk_root}\" -resource-dir \"${sdk_free}/swift/res\" -I \"${sdk_free}/swift/ovl\" -I \"${sdk_free}/swift/darwin/usr/include\" -Xcc -isystem -Xcc \"${sdk_free}/swift/darwin/usr/include\" -I \"${sdk_free}/swift/sdkm/ovlshims\" -F \"${sdk_free}/swift/sdkm/Frameworks\" -Xcc -F -Xcc \"${sdk_free}/swift/sdkm/Frameworks\" -Xcc -fapinotes-modules -Xcc -fapinotes -Xcc \"-fmodule-map-file=${shims}/module.modulemap\" -Xcc \"-I${shims}\" -Xcc -isystem -Xcc \"${sdk_root}/usr/include\" -I \"${mod_dir}\" -emit-object -o \"${obj_path}\" \"${swift_src}\""
+    let (c_ok, c_so, c_se, _) = run_cmd("bash", ["-c", move compile_cmd], "", 120000u64)
+    res.app_compile_ms = (std.sys.Clock.now() - t_app) / 1000000u64
+    res.stdout = c_so
+    res.stderr = c_se
+    if !c_ok {
+        res.elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
+        res.message = "swiftc failed for ${swift_src}"
+        return res
+    }
+
+    // 4. Verify 0 missing SwiftUI symbols against real iPhoneOS.sdk .tbd stubs
+    let (total_u, sui_u, missing) = verify_object_symbols(obj_path, sdk_root)
+    res.undef_symbol_count = total_u
+    res.swiftui_symbol_count = sui_u
+    if missing.len() > 0u64 {
+        res.missing_symbols = move missing
+        res.elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
+        res.message = "ABI symbol audit failed: ${res.missing_symbols.len()} missing SwiftUI symbols"
+        return res
+    }
+
+    // 5. Link ARM64 Mach-O executable with ld64.lld
+    let t_link = std.sys.Clock.now()
+    let (l_ok, l_so, l_se, _) = run_cmd(
+        "${sdk_free}/toolset/ld64.lld",
+        [
+            "-arch", "arm64",
+            "-platform_version", "ios", "17.0", "26.0",
+            "-syslibroot", sdk_root.clone(),
+            "-L${sdk_root}/usr/lib",
+            "-L${sdk_root}/usr/lib/swift",
+            "-lSystem", "-lobjc",
+            "-lswiftCore", "-lswift_Concurrency", "-lswift_StringProcessing", "-lswift_RegexParser",
+            "-framework", "SwiftUI", "-framework", "SwiftUICore", "-framework", "Combine",
+            "-framework", "CoreGraphics", "-framework", "Foundation",
+            "-rpath", "/usr/lib/swift",
+            "-o", out_bin.clone(),
+            obj_path.clone(),
+        ],
+        "",
+        60000u64,
+    )
+    res.link_ms = (std.sys.Clock.now() - t_link) / 1000000u64
+    if l_so != "" {
+        res.stdout = "${res.stdout}\n${l_so}"
+    }
+    if l_se != "" {
+        res.stderr = "${res.stderr}\n${l_se}"
+    }
+    res.elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
+    res.ok = l_ok
+    res.message = if l_ok {
+        "Compiled & linked ARM64 Mach-O with expanded SwiftUI SDK (${res.swiftui_symbol_count} SwiftUI symbols, 0 missing) in ${res.elapsed_ms}ms"
+    } else {
+        "ld64.lld link failed"
+    }
+    res
+}
