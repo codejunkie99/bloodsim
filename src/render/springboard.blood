@@ -1,0 +1,511 @@
+namespace bloodsim.render
+
+// Pixel-exact Apple iPhone 17 Pro (iOS 27.2) SpringBoard Home Screen renderer
+// and synchronized Accessibility hit-test layout.
+// Pure safe Blood v0.0.23, zero unsafe.
+
+priv struct SbAppEntry {
+    title: str
+    icon_id: str
+    bundle_id: str
+    action: str
+}
+
+priv fn default_sb_grid_apps() -> Vec<SbAppEntry> {
+    [
+        SbAppEntry { title: "Calendar", icon_id: "calendar", bundle_id: "com.apple.mobilecal", action: "open_app:com.apple.springboard" },
+        SbAppEntry { title: "Photos", icon_id: "photos", bundle_id: "com.apple.mobileslideshow", action: "open_app:com.apple.springboard" },
+        SbAppEntry { title: "Camera", icon_id: "camera", bundle_id: "com.apple.camera", action: "open_app:com.apple.springboard" },
+        SbAppEntry { title: "Mail", icon_id: "mail", bundle_id: "com.apple.mobilemail", action: "open_app:com.apple.springboard" },
+        SbAppEntry { title: "Clock", icon_id: "clock", bundle_id: "com.apple.mobiletimer", action: "open_app:com.apple.springboard" },
+        SbAppEntry { title: "Maps", icon_id: "maps", bundle_id: "com.apple.Maps", action: "open_app:com.apple.springboard" },
+        SbAppEntry { title: "Weather", icon_id: "weather", bundle_id: "com.apple.weather", action: "open_app:com.apple.springboard" },
+        SbAppEntry { title: "Notes", icon_id: "notes", bundle_id: "com.apple.mobilenotes", action: "open_app:com.apple.mobilenotes" },
+        SbAppEntry { title: "Health", icon_id: "health", bundle_id: "com.apple.Health", action: "open_app:com.apple.springboard" },
+        SbAppEntry { title: "App Store", icon_id: "appstore", bundle_id: "com.apple.AppStore", action: "open_app:com.apple.springboard" },
+        SbAppEntry { title: "Calculator", icon_id: "calculator", bundle_id: "com.apple.calculator", action: "open_app:com.apple.calculator" },
+        SbAppEntry { title: "Settings", icon_id: "settings", bundle_id: "com.apple.Preferences", action: "open_app:com.apple.Preferences" },
+        SbAppEntry { title: "Files", icon_id: "files", bundle_id: "com.apple.DocumentsApp", action: "open_app:com.apple.springboard" },
+        SbAppEntry { title: "SwiftPulse", icon_id: "swiftpulse", bundle_id: "com.bloodsim.swiftpulse", action: "open_app:com.bloodsim.swiftpulse" },
+        SbAppEntry { title: "ARM64", icon_id: "arm64", bundle_id: "com.bloodsim.arm64demo", action: "open_app:com.bloodsim.arm64demo" },
+        SbAppEntry { title: "Counter", icon_id: "counter", bundle_id: "com.bloodsim.demo", action: "open_app:com.bloodsim.demo" },
+    ]
+}
+
+priv fn default_sb_dock_apps() -> Vec<SbAppEntry> {
+    [
+        SbAppEntry { title: "Phone", icon_id: "phone", bundle_id: "com.apple.mobilephone", action: "open_app:com.apple.springboard" },
+        SbAppEntry { title: "Safari", icon_id: "safari", bundle_id: "com.apple.mobilesafari", action: "open_app:com.apple.springboard" },
+        SbAppEntry { title: "Messages", icon_id: "messages", bundle_id: "com.apple.MobileSMS", action: "open_app:com.apple.springboard" },
+        SbAppEntry { title: "Music", icon_id: "music", bundle_id: "com.apple.Music", action: "open_app:com.apple.springboard" },
+    ]
+}
+
+priv struct SbGeometry {
+    icon_pt: i32
+    margin_x_pt: i32
+    col_gap_pt: i32
+    widget_rect: bloodsim.types.SimRect
+    grid_y0_pt: i32
+    row_pitch_pt: i32
+    search_rect: bloodsim.types.SimRect
+    dock_rect: bloodsim.types.SimRect
+    dock_icon_y_pt: i32
+}
+
+/// Computes exact iOS 27 SpringBoard geometry in points (calibrated to iPhone 17 Pro 402x874 pt,
+/// scaling cleanly across all iPhone/iPad models).
+priv fn sb_geometry(spec: bloodsim.types.DeviceSpec) -> SbGeometry {
+    let w = spec.width_pt.to_i32()
+    let h = spec.height_pt.to_i32()
+
+    // Exact iPhone 17 Pro 4-column math: 27 + 4*60 + 3*36 + 27 = 402 pt
+    let icon_pt = if w >= 700i32 {
+        68i32
+    } else if w <= 380i32 {
+        56i32
+    } else {
+        60i32
+    }
+    let margin_x = if w == 402i32 {
+        27i32
+    } else if w >= 700i32 {
+        72i32
+    } else {
+        max_i32(18i32, (w - icon_pt * 4i32) / 5i32)
+    }
+    let col_gap = max_i32(16i32, (w - margin_x * 2i32 - icon_pt * 4i32) / 3i32)
+    let grid_w = icon_pt * 4i32 + col_gap * 3i32
+
+    let top_safe = max_i32(54i32, spec.safe_top_pt.to_i32())
+    let widget_y = if h >= 850i32 { 76i32 } else { top_safe + 14i32 }
+    let widget_h = if h >= 850i32 { 156i32 } else { max_i32(124i32, (h * 17i32) / 100i32) }
+    let widget_rect = bloodsim.types.SimRect {
+        x: margin_x
+        y: widget_y
+        w: grid_w
+        h: widget_h
+    }
+
+    let dock_h = icon_pt + 34i32
+    let dock_margin = max_i32(12i32, margin_x - 13i32)
+    let dock_w = w - dock_margin * 2i32
+    let dock_y = h - dock_h - 26i32
+    let dock_rect = bloodsim.types.SimRect {
+        x: dock_margin
+        y: dock_y
+        w: dock_w
+        h: dock_h
+    }
+    let dock_icon_y = dock_y + (dock_h - icon_pt) / 2i32
+
+    let search_w = 82i32
+    let search_h = 28i32
+    let search_y = dock_y - search_h - 24i32
+    let search_rect = bloodsim.types.SimRect {
+        x: (w - search_w) / 2i32
+        y: search_y
+        w: search_w
+        h: search_h
+    }
+
+    let grid_y0 = widget_y + widget_h + 26i32
+    let avail_grid_h = max_i32(280i32, search_y - 16i32 - grid_y0)
+    let row_pitch = if h == 874i32 { 102i32 } else { max_i32(icon_pt + 28i32, avail_grid_h / 4i32) }
+
+    SbGeometry {
+        icon_pt: icon_pt
+        margin_x_pt: margin_x
+        col_gap_pt: col_gap
+        widget_rect: widget_rect
+        grid_y0_pt: grid_y0
+        row_pitch_pt: row_pitch
+        search_rect: search_rect
+        dock_rect: dock_rect
+        dock_icon_y_pt: dock_icon_y
+    }
+}
+
+priv fn sb_col_x_pt(geom: SbGeometry, col: i32) -> i32 {
+    geom.margin_x_pt + col * (geom.icon_pt + geom.col_gap_pt)
+}
+
+/// Draw crisp shadowed TrueType text centered horizontally inside `[x, x + w]` at top `y`.
+priv fn draw_shadowed_ttf_centered(
+    mut fonts: FontFamily,
+    mut pixels: Vec<u8>,
+    buf_w: u32,
+    buf_h: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    text: str,
+    size_px: f32,
+    weight: bloodsim.types.TextWeight,
+    color: bloodsim.types.SimColor,
+    sc: i32,
+    strong_shadow: bool,
+) {
+    let dims = FontFamily.measure_text(fonts, text, size_px, weight)
+    let tx = x + (w - dims.0.to_i32()) / 2i32
+    let s1_a = if strong_shadow { 155u8 } else { 128u8 }
+    let s2_a = if strong_shadow { 88u8 } else { 60u8 }
+    let shadow1 = bloodsim.types.SimColor.rgba(0u8, 0u8, 0u8, s1_a)
+    let shadow2 = bloodsim.types.SimColor.rgba(0u8, 0u8, 0u8, s2_a)
+    FontFamily.draw_text(mut fonts, mut pixels, buf_w, buf_h, tx, y + max_i32(1i32, sc), text, size_px, weight, shadow1)
+    FontFamily.draw_text(mut fonts, mut pixels, buf_w, buf_h, tx, y + max_i32(2i32, sc + 1i32), text, size_px, weight, shadow2)
+    FontFamily.draw_text(mut fonts, mut pixels, buf_w, buf_h, tx, y, text, size_px, weight, color)
+}
+
+/// Draw the 4x2 Apple Weather Liquid Glass Widget on SpringBoard with a single seamless
+/// continuous-squircle sky-blue gradient + Liquid Glass rim (zero double border).
+priv fn draw_weather_widget(
+    mut fonts: FontFamily,
+    mut pixels: Vec<u8>,
+    buf_w: u32,
+    buf_h: u32,
+    rect_pt: bloodsim.types.SimRect,
+    sc: i32,
+    dark: bool,
+) {
+    let wx = rect_pt.x * sc
+    let wy = rect_pt.y * sc
+    let ww = rect_pt.w * sc
+    let wh = rect_pt.h * sc
+    let rad = (26i32 * sc).to_f32()
+
+    // 1. Real 2-pass Gaussian backdrop blur + ambient elevation shadow + continuous squircle rim
+    //    with authentic Apple Weather atmospheric sky tint composited inside the exact same SDF!
+    let sky_top = if dark {
+        bloodsim.types.SimColor.rgba(22u8, 68u8, 142u8, 168u8)
+    } else {
+        bloodsim.types.SimColor.rgba(46u8, 126u8, 214u8, 196u8)
+    }
+    let sky_bot = if dark {
+        bloodsim.types.SimColor.rgba(44u8, 108u8, 186u8, 148u8)
+    } else {
+        bloodsim.types.SimColor.rgba(96u8, 168u8, 238u8, 178u8)
+    }
+    // Paint smooth sky glaze underneath, then apply Liquid Glass refraction + caustic rim on top
+    // so both share a single exact continuous-squircle silhouette!
+    backdrop_blur_rect(mut pixels, buf_w, buf_h, wx, wy, ww, wh, 14i32 * sc)
+    draw_rounded_rect_grad(mut pixels, buf_w, buf_h, wx, wy, ww, wh, 26i32 * sc, sky_top, sky_bot)
+    draw_liquid_glass_panel(mut pixels, buf_w, buf_h, wx, wy, ww, wh, rad, 4i32 * sc, dark, false)
+
+    let white = bloodsim.types.SimColor.rgb(255u8, 255u8, 255u8)
+    let white_soft = bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 235u8)
+    let white_dim = bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 200u8)
+
+    let pad_l = wx + 18i32 * sc
+    let pad_t = wy + 16i32 * sc
+
+    // Left column: City + Location arrow + 72° + Condition + H/L
+    FontFamily.draw_text(mut fonts, mut pixels, buf_w, buf_h, pad_l, pad_t, "Cupertino", (15.5f32 * sc.to_f32()), .Semibold, white)
+    let city_dims = FontFamily.measure_text(fonts, "Cupertino", (15.5f32 * sc.to_f32()), .Semibold)
+    let loc_cx = (pad_l + city_dims.0.to_i32() + 9i32 * sc).to_f32()
+    let loc_cy = (pad_t + 8i32 * sc).to_f32()
+    draw_circle(mut pixels, buf_w, buf_h, loc_cx, loc_cy, 3.2f32 * sc.to_f32(), white_soft)
+
+    // Hero temperature "72°"
+    FontFamily.draw_text(mut fonts, mut pixels, buf_w, buf_h, pad_l - 2i32 * sc, pad_t + 22i32 * sc, "72°", (46.0f32 * sc.to_f32()), .Regular, white)
+
+    // Condition & High/Low
+    FontFamily.draw_text(mut fonts, mut pixels, buf_w, buf_h, pad_l, wy + wh - 42i32 * sc, "Partly Cloudy", (12.5f32 * sc.to_f32()), .Medium, white_soft)
+    FontFamily.draw_text(mut fonts, mut pixels, buf_w, buf_h, pad_l, wy + wh - 25i32 * sc, "H:76°  L:59°", (12.0f32 * sc.to_f32()), .Medium, white_dim)
+
+    // Right column top: Layered golden sun + soft Apple Weather cloud
+    let sun_cx = (wx + ww - 44i32 * sc).to_f32()
+    let sun_cy = (wy + 38i32 * sc).to_f32()
+    draw_circle(mut pixels, buf_w, buf_h, sun_cx, sun_cy, 22.0f32 * sc.to_f32(), bloodsim.types.SimColor.rgba(255u8, 214u8, 10u8, 56u8))
+    draw_circle(mut pixels, buf_w, buf_h, sun_cx, sun_cy, 13.5f32 * sc.to_f32(), bloodsim.types.SimColor.rgb(255u8, 212u8, 38u8))
+    draw_circle(mut pixels, buf_w, buf_h, sun_cx - 1.5f32 * sc.to_f32(), sun_cy - 1.5f32 * sc.to_f32(), 9.0f32 * sc.to_f32(), bloodsim.types.SimColor.rgb(255u8, 236u8, 128u8))
+    let cl_y = sun_cy + 10.0f32 * sc.to_f32()
+    let cl_col = bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 244u8)
+    let cl_sh = bloodsim.types.SimColor.rgba(195u8, 220u8, 252u8, 228u8)
+    draw_circle(mut pixels, buf_w, buf_h, sun_cx - 16.0f32 * sc.to_f32(), cl_y + 1.5f32 * sc.to_f32(), 10.5f32 * sc.to_f32(), cl_sh)
+    draw_circle(mut pixels, buf_w, buf_h, sun_cx - 5.0f32 * sc.to_f32(), cl_y - 3.0f32 * sc.to_f32(), 12.5f32 * sc.to_f32(), cl_col)
+    draw_circle(mut pixels, buf_w, buf_h, sun_cx + 7.5f32 * sc.to_f32(), cl_y + 2.0f32 * sc.to_f32(), 9.0f32 * sc.to_f32(), cl_col)
+    draw_rounded_rect(
+        mut pixels,
+        buf_w,
+        buf_h,
+        (sun_cx - 24.0f32 * sc.to_f32()).to_i32(),
+        (cl_y + 2.0f32 * sc.to_f32()).to_i32(),
+        40i32 * sc,
+        10i32 * sc,
+        5i32 * sc,
+        cl_col,
+    )
+
+    // Right column bottom: 4 hourly forecast columns
+    let hrs: Vec<str> = ["10AM", "11AM", "12PM", "1PM"]
+    let temps: Vec<str> = ["72°", "74°", "75°", "76°"]
+    let hr_x0 = wx + ww - 188i32 * sc
+    let hr_col_w = 43i32 * sc
+    let hr_y_lbl = wy + wh - 66i32 * sc
+    let hr_y_dot = (wy + wh - 40i32 * sc).to_f32()
+    let hr_y_tmp = wy + wh - 27i32 * sc
+    for hi in 0u64..4u64 {
+        let cx_box = hr_x0 + hi.to_i32() * hr_col_w
+        let lbl = hrs[hi]
+        let ldims = FontFamily.measure_text(fonts, lbl, 10.5f32 * sc.to_f32(), .Semibold)
+        FontFamily.draw_text(
+            mut fonts,
+            mut pixels,
+            buf_w,
+            buf_h,
+            cx_box + (hr_col_w - ldims.0.to_i32()) / 2i32,
+            hr_y_lbl,
+            lbl,
+            10.5f32 * sc.to_f32(),
+            .Semibold,
+            white_dim,
+        )
+        let dot_cx = (cx_box + hr_col_w / 2i32).to_f32()
+        draw_circle(mut pixels, buf_w, buf_h, dot_cx, hr_y_dot, 5.2f32 * sc.to_f32(), bloodsim.types.SimColor.rgb(255u8, 214u8, 10u8))
+        if hi == 0u64 || hi == 3u64 {
+            draw_circle(mut pixels, buf_w, buf_h, dot_cx + 3.0f32 * sc.to_f32(), hr_y_dot + 2.5f32 * sc.to_f32(), 4.2f32 * sc.to_f32(), cl_col)
+        }
+        let tmp = temps[hi]
+        let tdims = FontFamily.measure_text(fonts, tmp, 12.5f32 * sc.to_f32(), .Semibold)
+        FontFamily.draw_text(
+            mut fonts,
+            mut pixels,
+            buf_w,
+            buf_h,
+            cx_box + (hr_col_w - tdims.0.to_i32()) / 2i32,
+            hr_y_tmp,
+            tmp,
+            12.5f32 * sc.to_f32(),
+            .Semibold,
+            white,
+        )
+    }
+}
+
+/// Draw the frosted Liquid Glass "Search" pill above the Dock.
+priv fn draw_search_pill(
+    mut fonts: FontFamily,
+    mut pixels: Vec<u8>,
+    buf_w: u32,
+    buf_h: u32,
+    rect_pt: bloodsim.types.SimRect,
+    sc: i32,
+    dark: bool,
+) {
+    let sx = rect_pt.x * sc
+    let sy = rect_pt.y * sc
+    let sw = rect_pt.w * sc
+    let sh = rect_pt.h * sc
+    draw_liquid_glass_panel(mut pixels, buf_w, buf_h, sx, sy, sw, sh, (sh / 2i32).to_f32(), 12i32 * sc, dark, true)
+
+    let fg = if dark {
+        bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 238u8)
+    } else {
+        bloodsim.types.SimColor.rgba(28u8, 28u8, 34u8, 235u8)
+    }
+    let font_px = 11.5f32 * sc.to_f32()
+    let tdims = FontFamily.measure_text(fonts, "Search", font_px, .Medium)
+    let icon_w = 11i32 * sc
+    let gap = 4i32 * sc
+    let total_w = icon_w + gap + tdims.0.to_i32()
+    let start_x = sx + (sw - total_w) / 2i32
+    let cy = sy + sh / 2i32
+
+    // Crisp mini magnifying glass icon
+    let gx = (start_x + 4i32 * sc).to_f32()
+    let gy = (cy - sc).to_f32()
+    let gr = 3.6f32 * sc.to_f32()
+    draw_circle(mut pixels, buf_w, buf_h, gx, gy, gr + 0.7f32 * sc.to_f32(), fg)
+    let inner_bg = if dark {
+        bloodsim.types.SimColor.rgb(58u8, 66u8, 86u8)
+    } else {
+        bloodsim.types.SimColor.rgb(228u8, 230u8, 238u8)
+    }
+    draw_circle(mut pixels, buf_w, buf_h, gx, gy, gr - 0.8f32 * sc.to_f32(), inner_bg)
+    for step in 0i32..(4i32 * sc) {
+        let hx = (gx + 2.6f32 * sc.to_f32()).to_i32() + step
+        let hy = (gy + 2.6f32 * sc.to_f32()).to_i32() + step
+        draw_circle(mut pixels, buf_w, buf_h, hx.to_f32(), hy.to_f32(), 0.9f32 * sc.to_f32(), fg)
+    }
+
+    let ty = cy - tdims.1.to_i32() / 2i32
+    FontFamily.draw_text(mut fonts, mut pixels, buf_w, buf_h, start_x + icon_w + gap, ty, "Search", font_px, .Medium, fg)
+}
+
+/// Build an exact AX FrameSnapshot aligned 1:1 with the pixel-exact SpringBoard icons & dock.
+pub fn build_springboard_snapshot(
+    device_name: str,
+    spec: bloodsim.types.DeviceSpec,
+    appearance: bloodsim.types.Appearance,
+) -> bloodsim.types.FrameSnapshot {
+    let geom = sb_geometry(spec)
+    let grid_apps = default_sb_grid_apps()
+    let dock_apps = default_sb_dock_apps()
+    let els: Vec<bloodsim.types.AxNode> = []
+    let next_ref: u32 = 1u32
+
+    // @e1: Weather Widget
+    els.push(bloodsim.types.AxNode {
+        ref_id: "@e${next_ref}"
+        node_id: next_ref
+        role: "widget"
+        label: "Cupertino 72° Partly Cloudy"
+        value: "72°"
+        identifier: "widget.weather"
+        action: ""
+        frame: geom.widget_rect
+        interactive: false
+        enabled: true
+    })
+    next_ref = next_ref + 1u32
+
+    // 4x4 App Grid icons
+    for idx in 0u64..grid_apps.len() {
+        let row = (idx / 4u64).to_i32()
+        let col = (idx % 4u64).to_i32()
+        let ix = sb_col_x_pt(geom, col)
+        let iy = geom.grid_y0_pt + row * geom.row_pitch_pt
+        let app = grid_apps[idx]
+        els.push(bloodsim.types.AxNode {
+            ref_id: "@e${next_ref}"
+            node_id: next_ref
+            role: "icon"
+            label: app.title.clone()
+            value: ""
+            identifier: "app.${app.bundle_id}"
+            action: app.action.clone()
+            frame: bloodsim.types.SimRect { x: ix, y: iy, w: geom.icon_pt, h: geom.icon_pt + 20i32 }
+            interactive: true
+            enabled: true
+        })
+        next_ref = next_ref + 1u32
+    }
+
+    // Search pill
+    els.push(bloodsim.types.AxNode {
+        ref_id: "@e${next_ref}"
+        node_id: next_ref
+        role: "searchfield"
+        label: "Search"
+        value: ""
+        identifier: "springboard.search"
+        action: ""
+        frame: geom.search_rect
+        interactive: true
+        enabled: true
+    })
+    next_ref = next_ref + 1u32
+
+    // 4 Dock icons
+    for di in 0u64..dock_apps.len() {
+        let ix = sb_col_x_pt(geom, di.to_i32())
+        let app = dock_apps[di]
+        els.push(bloodsim.types.AxNode {
+            ref_id: "@e${next_ref}"
+            node_id: next_ref
+            role: "icon"
+            label: app.title.clone()
+            value: ""
+            identifier: "dock.${app.bundle_id}"
+            action: app.action.clone()
+            frame: bloodsim.types.SimRect { x: ix, y: geom.dock_icon_y_pt, w: geom.icon_pt, h: geom.icon_pt }
+            interactive: true
+            enabled: true
+        })
+        next_ref = next_ref + 1u32
+    }
+
+    bloodsim.types.FrameSnapshot {
+        device_name: device_name.clone()
+        model: spec.model
+        appearance: appearance
+        bundle_id: "com.apple.springboard"
+        width_pt: spec.width_pt
+        height_pt: spec.height_pt
+        scale: spec.scale
+        elements: move els
+    }
+}
+
+/// Render the full pixel-exact iOS 27.2 SpringBoard Home Screen into `pixels`.
+pub fn render_springboard_ios27(
+    mut fonts: FontFamily,
+    mut pixels: Vec<u8>,
+    width_px: u32,
+    height_px: u32,
+    spec: bloodsim.types.DeviceSpec,
+    appearance: bloodsim.types.Appearance,
+    status_bar: bloodsim.types.StatusBar,
+) {
+    let dark = appearance == .Dark
+    let sc = max_u32(1u32, spec.scale).to_i32()
+    let geom = sb_geometry(spec)
+    let icon_px = geom.icon_pt * sc
+
+    // 1. Silky multi-lobe Gaussian iOS 27 wallpaper
+    draw_ios_wallpaper(mut pixels, width_px, height_px, dark)
+
+    // 2. 4x2 Frosted Liquid Glass Weather Widget
+    draw_weather_widget(mut fonts, mut pixels, width_px, height_px, geom.widget_rect, sc, dark)
+
+    // 3. 4x4 Apple Continuous-Squircle App Grid + centered shadowed Inter Medium labels underneath
+    let grid_apps = default_sb_grid_apps()
+    let lbl_col = bloodsim.types.SimColor.rgb(255u8, 255u8, 255u8)
+    let lbl_size_px = 11.5f32 * sc.to_f32()
+    for idx in 0u64..grid_apps.len() {
+        let row = (idx / 4u64).to_i32()
+        let col = (idx % 4u64).to_i32()
+        let ix = sb_col_x_pt(geom, col) * sc
+        let iy = (geom.grid_y0_pt + row * geom.row_pitch_pt) * sc
+        let app = grid_apps[idx]
+        draw_ios_app_icon(mut pixels, width_px, height_px, ix, iy, icon_px, app.icon_id)
+        let lbl_y = iy + icon_px + 5i32 * sc
+        draw_shadowed_ttf_centered(
+            mut fonts,
+            mut pixels,
+            width_px,
+            height_px,
+            ix - 10i32 * sc,
+            lbl_y,
+            icon_px + 20i32 * sc,
+            app.title,
+            lbl_size_px,
+            .Medium,
+            lbl_col,
+            sc,
+            !dark,
+        )
+    }
+
+    // 4. Frosted Search Pill
+    draw_search_pill(mut fonts, mut pixels, width_px, height_px, geom.search_rect, sc, dark)
+
+    // 5. Frosted Liquid Glass Dock with 4 pure squircle icons (zero labels inside Dock)
+    draw_liquid_glass_panel(
+        mut pixels,
+        width_px,
+        height_px,
+        geom.dock_rect.x * sc,
+        geom.dock_rect.y * sc,
+        geom.dock_rect.w * sc,
+        geom.dock_rect.h * sc,
+        (34i32 * sc).to_f32(),
+        18i32 * sc,
+        dark,
+        true,
+    )
+    let dock_apps = default_sb_dock_apps()
+    for di in 0u64..dock_apps.len() {
+        let ix = sb_col_x_pt(geom, di.to_i32()) * sc
+        let iy = geom.dock_icon_y_pt * sc
+        draw_ios_app_icon(mut pixels, width_px, height_px, ix, iy, icon_px, dock_apps[di].icon_id)
+    }
+
+    // 6. Crisp TrueType iOS 27 Status Bar + Dynamic Island + Home Indicator
+    // Adapts automatically to dark vs light wallpaper luminance just like real iOS
+    draw_ios_chrome_ttf(mut fonts, mut pixels, width_px, height_px, spec, appearance, status_bar, dark)
+
+    // 7. Smooth continuous display corner clip
+    apply_display_corner_clip(mut pixels, width_px, height_px, spec.corner_radius_pt, max_u32(1u32, spec.scale))
+}

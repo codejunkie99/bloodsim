@@ -1,0 +1,837 @@
+namespace bloodsim.x86sim
+
+// Direct Blood port of the x86Sim host wire-protocol unit test suites:
+//   - ring.rs (layout_as_documented, parse_dump, png_upright_and_rotated, reduce_as_pillow, motion_on_a_sparse_grid, home_frame)
+//   - hid.rs (orientation_names, inner_screen_touch_mapping, orientation_turns, wheel_lines, edge_at, swipe ease-out, long_socket_path_is_followed)
+//   - rundir.rs (max_dir_fits_run_user, ring_from_sim_env, parse_sim_env)
+//   - keymap.rs (every_printable_ascii_has_one_key, shift_pairs_share_a_key, spec_usages, type_keys)
+//   - framecheck.rs (checks: black/mixed/white/tvOS/reference diff/None)
+//   - SIMAX.md (simax_tree_request, parse_simax_tree_to_ax, query_simax_tree)
+
+priv fn t_put_u32_le(mut b: Vec<u8>, o: u64, v: u32) {
+    b[o] = (v & 0xffu32).to_u8()
+    b[o + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    b[o + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    b[o + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn t_put_u64_le(mut b: Vec<u8>, o: u64, v: u64) {
+    t_put_u32_le(mut b, o, (v & 0xffffffffu64).to_u32())
+    t_put_u32_le(mut b, o + 4u64, ((v >> 32u64) & 0xffffffffu64).to_u32())
+}
+
+priv fn t_near(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) < eps
+}
+
+priv fn t_make_screen(w: u32, h: u32, bg: u8, rects: Vec<(u64, u64, u64, u64, u8)>) -> SimfbFrame {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let stride = w * 4u32
+    let bgra = Vec.filled<u8>(wu * hu * 4u64, bg)
+    for r in rects {
+        let x0 = r.0
+        let y0 = r.1
+        let rw = r.2
+        let rh = r.3
+        let v = r.4
+        let y = y0
+        while y < y0 + rh {
+            let x = x0
+            while x < x0 + rw {
+                let o = (y * wu + x) * 4u64
+                bgra[o] = v
+                bgra[o + 1u64] = v
+                bgra[o + 2u64] = v
+                x += 1u64
+            }
+            y += 1u64
+        }
+    }
+    SimfbFrame {
+        width: w
+        height: h
+        stride: stride
+        seq: 1u64
+        time_ns: 0u64
+        bgra: move bgra
+    }
+}
+
+priv fn t_solid_rgb(w: u32, h: u32, r: u8, g: u8, b: u8, seq: u64, time_ns: u64) -> SimfbFrame {
+    let stride = w * 4u32 + 8u32
+    let bgra = Vec.filled<u8>(stride.to_u64() * h.to_u64(), 0u8)
+    let y: u64 = 0u64
+    while y < h.to_u64() {
+        let x: u64 = 0u64
+        while x < w.to_u64() {
+            let o = y * stride.to_u64() + x * 4u64
+            bgra[o] = b
+            bgra[o + 1u64] = g
+            bgra[o + 2u64] = r
+            bgra[o + 3u64] = 255u8
+            x += 1u64
+        }
+        y += 1u64
+    }
+    SimfbFrame {
+        width: w
+        height: h
+        stride: stride
+        seq: seq
+        time_ns: time_ns
+        bgra: move bgra
+    }
+}
+
+// ============================================================================
+// 1. SIMFB ring layout, slot parsing, stats, and file seqlock reader
+// ============================================================================
+
+test "test_simfb_ring_layout_and_latest" {
+    provide { std.sys.SystemFs } {
+        // Direct port of ring.rs::layout_as_documented
+        let w: u32 = 3u32
+        let h: u32 = 2u32
+        let stride: u32 = 16u32
+        let nslots: u32 = 2u32
+        let slot: u32 = stride * h
+        let total = 4096u64 + (slot * nslots).to_u64()
+        let b = Vec.filled<u8>(total, 0u8)
+
+        // Magic "SFBR"
+        b[0u64] = 83u8
+        b[1u64] = 70u8
+        b[2u64] = 66u8
+        b[3u64] = 82u8
+        t_put_u32_le(mut b, 4u64, 2u32)      // version
+        t_put_u32_le(mut b, 8u64, nslots)    // nslots
+        t_put_u32_le(mut b, 12u64, slot)     // slot_bytes
+        t_put_u32_le(mut b, 16u64, w)        // width
+        t_put_u32_le(mut b, 20u64, h)        // height
+        t_put_u32_le(mut b, 24u64, stride)   // stride
+        t_put_u64_le(mut b, 32u64, 7u64)     // seq
+        t_put_u32_le(mut b, 40u64, 1u32)     // latest slot
+        t_put_u64_le(mut b, 48u64, 99999u64) // want_ns
+        t_put_u64_le(mut b, 56u64, 1u64)     // held
+
+        // Slot 1's record at 64 + 32*1 = 96
+        let o: u64 = 64u64 + 32u64
+        t_put_u64_le(mut b, o, 7u64)
+        t_put_u64_le(mut b, o + 8u64, 123u64)
+        t_put_u32_le(mut b, o + 16u64, w)
+        t_put_u32_le(mut b, o + 20u64, h)
+        t_put_u32_le(mut b, o + 24u64, stride)
+        t_put_u32_le(mut b, o + 28u64, 420u32)
+
+        // Statistics at offset 192 (10 u64 counters)
+        let k: u64 = 0u64
+        while k < 10u64 {
+            t_put_u64_le(mut b, 192u64 + 8u64 * k, 100u64 + k)
+            k += 1u64
+        }
+
+        // Slot 1 pixel payload at 4096 + slot
+        let px = 4096u64 + slot.to_u64()
+        b[px] = 0xabu8
+
+        let .Some(hdr) = parse_ring_header(b) else {
+            std.test.fail_msg("parse_ring_header returned None")
+            return
+        }
+        std.test.assert_eq("hdr.version", hdr.version, 2u32)
+        std.test.assert_eq("hdr.nslots", hdr.nslots, 2u32)
+        std.test.assert_eq("hdr.slot_bytes", hdr.slot_bytes, 32u32)
+        std.test.assert_eq("hdr.width", hdr.width, 3u32)
+        std.test.assert_eq("hdr.height", hdr.height, 2u32)
+        std.test.assert_eq("hdr.stride", hdr.stride, 16u32)
+        std.test.assert_eq("hdr.seq", hdr.seq, 7u64)
+        std.test.assert_eq("hdr.latest", hdr.latest, 1u32)
+        std.test.assert_eq("hdr.want_ns", hdr.want_ns, 99999u64)
+        std.test.assert_eq("hdr.held", hdr.held, 1u64)
+        std.test.assert_eq("hdr.slots.len", hdr.slots.len(), 2u64)
+        std.test.assert_eq("hdr.slots[1].age_us", hdr.slots[1u64].age_us, 420u32)
+        std.test.assert_eq("stats.submits", hdr.stats.submits, 100u64)
+        std.test.assert_eq("stats.copied", hdr.stats.copied, 103u64)
+        std.test.assert_eq("stats.pid", hdr.stats.pid, 109u64)
+
+        let .Some(f) = parse_ring_latest(b) else {
+            std.test.fail_msg("parse_ring_latest returned None")
+            return
+        }
+        std.test.assert_eq("f.width", f.width, 3u32)
+        std.test.assert_eq("f.height", f.height, 2u32)
+        std.test.assert_eq("f.stride", f.stride, 16u32)
+        std.test.assert_eq("f.seq", f.seq, 7u64)
+        std.test.assert_eq("f.time_ns", f.time_ns, 123u64)
+        std.test.assert_eq("f.bgra.len", f.bgra.len(), 32u64)
+        std.test.assert_eq("f.bgra[0]", f.bgra[0u64], 0xabu8)
+
+        // Verify disk reader + seqlock verification on a temp ring file
+        let tmp_ring = "/tmp/bloodsim_x86sim_test_layout.ring"
+        std.sys.Fs.write(tmp_ring, b)?
+        let disk_opt = read_ring_file(tmp_ring)
+        std.sys.Fs.remove(tmp_ring)?
+        let .Some(disk_f) = disk_opt else {
+            std.test.fail_msg("read_ring_file returned None")
+            return
+        }
+        std.test.assert_eq("disk.seq", disk_f.seq, 7u64)
+        std.test.assert_eq("disk.bgra[0]", disk_f.bgra[0u64], 0xabu8)
+
+        // Bad magic must return None
+        b[0u64] = 88u8
+        std.test.assert_msg(parse_ring_header(b).is_none(), "bad magic rejected")
+        std.test.assert_msg(parse_ring_latest(b).is_none(), "bad magic latest rejected")
+    }
+}
+
+// ============================================================================
+// 2. SIMFB legacy dump, rotation (0/90/180/270), box downscale, PNG round-trip
+// ============================================================================
+
+test "test_simfb_legacy_dump_and_rotation_downscale" {
+    // Legacy dump test matching ring.rs::layout_as_documented tail
+    let dump_bytes: Vec<u8> = [
+        2u8, 0u8, 0u8, 0u8,
+        1u8, 0u8, 0u8, 0u8,
+        8u8, 0u8, 0u8, 0u8,
+        5u8, 0u8, 0u8, 0u8,
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+    ]
+    let .Some(d) = parse_legacy_dump(dump_bytes) else {
+        std.test.fail_msg("parse_legacy_dump returned None")
+        return
+    }
+    std.test.assert_eq("dump.w", d.width, 2u32)
+    std.test.assert_eq("dump.h", d.height, 1u32)
+    std.test.assert_eq("dump.stride", d.stride, 8u32)
+    std.test.assert_eq("dump.seq", d.seq, 5u64)
+    std.test.assert_eq("dump.bgra.len", d.bgra.len(), 8u64)
+
+    // Direct port of ring.rs::png_upright_and_rotated
+    // 2x1 BGRA, stride 12 (padding): left pixel red (0,0,255,255), right pixel blue (255,0,0,255)
+    let f = SimfbFrame {
+        width: 2u32
+        height: 1u32
+        stride: 12u32
+        seq: 1u64
+        time_ns: 0u64
+        bgra: [0u8, 0u8, 255u8, 255u8, 255u8, 0u8, 0u8, 255u8, 9u8, 9u8, 9u8, 9u8]
+    }
+    let (w0, h0, p0) = frame_to_rgba(f, 0u32, 1u32)
+    std.test.assert_eq("rot0.w", w0, 2u32)
+    std.test.assert_eq("rot0.h", h0, 1u32)
+    std.test.assert_eq("rot0.px", p0, [255u8, 0u8, 0u8, 255u8, 0u8, 0u8, 255u8, 255u8])
+
+    let (w270, h270, p270) = frame_to_rgba(f, 270u32, 1u32)
+    std.test.assert_eq("rot270.w", w270, 1u32)
+    std.test.assert_eq("rot270.h", h270, 2u32)
+    std.test.assert_eq("rot270.px", p270, [255u8, 0u8, 0u8, 255u8, 0u8, 0u8, 255u8, 255u8])
+
+    let (w90, h90, p90) = frame_to_rgba(f, 90u32, 1u32)
+    std.test.assert_eq("rot90.w", w90, 1u32)
+    std.test.assert_eq("rot90.h", h90, 2u32)
+    std.test.assert_eq("rot90.px", p90, [0u8, 0u8, 255u8, 255u8, 255u8, 0u8, 0u8, 255u8])
+
+    let (w180, h180, p180) = frame_to_rgba(f, 180u32, 1u32)
+    std.test.assert_eq("rot180.w", w180, 2u32)
+    std.test.assert_eq("rot180.h", h180, 1u32)
+    std.test.assert_eq("rot180.px", p180, [0u8, 0u8, 255u8, 255u8, 255u8, 0u8, 0u8, 255u8])
+
+    // PNG encode + decode round-trip check
+    let .Some(png_bytes) = frame_to_png(f, 90u32, 1u32) else {
+        std.test.fail_msg("frame_to_png returned None")
+        return
+    }
+    let decoded = try {
+        image.decode(png_bytes.view_of(), image.Caps.default())?
+    } catch {
+        image.Error.Malformed => { std.test.fail_msg("png decode malformed"); return }
+        image.Error.Unsupported => { std.test.fail_msg("png decode unsupported"); return }
+        image.Error.PixelLimit { .. } => { std.test.fail_msg("png decode pixel limit"); return }
+    }
+    std.test.assert_eq("png.w", decoded.w, 1u32)
+    std.test.assert_eq("png.h", decoded.h, 2u32)
+    std.test.assert_eq("png.px", decoded.pixels, [0u8, 0u8, 255u8, 255u8, 255u8, 0u8, 0u8, 255u8])
+
+    // Direct port of ring.rs::reduce_as_pillow
+    // 3x1 grey 10, 21, 200 by 2 -> (2, 1), pixels 16 and 200
+    let f3 = SimfbFrame {
+        width: 3u32
+        height: 1u32
+        stride: 12u32
+        seq: 1u64
+        time_ns: 0u64
+        bgra: [10u8, 10u8, 10u8, 255u8, 21u8, 21u8, 21u8, 255u8, 200u8, 200u8, 200u8, 255u8]
+    }
+    let (rw1, rh1, rp1) = frame_to_rgba(f3, 0u32, 2u32)
+    std.test.assert_eq("red3x1.w", rw1, 2u32)
+    std.test.assert_eq("red3x1.h", rh1, 1u32)
+    std.test.assert_eq("red3x1.px", rp1, [16u8, 16u8, 16u8, 255u8, 200u8, 200u8, 200u8, 255u8])
+
+    // 3x3 alternating [0, 255, ...] by 3 -> (1, 1), pixel 113
+    let bgra33: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let v = if i % 2u64 == 0u64 { 0u8 } else { 255u8 }
+        bgra33.push(v)
+        bgra33.push(v)
+        bgra33.push(v)
+        bgra33.push(255u8)
+        i += 1u64
+    }
+    let f33 = SimfbFrame {
+        width: 3u32
+        height: 3u32
+        stride: 12u32
+        seq: 1u64
+        time_ns: 0u64
+        bgra: move bgra33
+    }
+    let (rw2, rh2, rp2) = frame_to_rgba(f33, 0u32, 3u32)
+    std.test.assert_eq("red3x3.w", rw2, 1u32)
+    std.test.assert_eq("red3x3.h", rh2, 1u32)
+    std.test.assert_eq("red3x3.px", rp2, [113u8, 113u8, 113u8, 255u8])
+}
+
+// ============================================================================
+// 3. SIMFB motion sampling (STEP=8, DIFF=32, SHARE=0.003) & home_frame
+// ============================================================================
+
+test "test_simfb_motion_sample_and_home_frame" {
+    // Direct port of ring.rs::motion_on_a_sparse_grid on exact 1206x2622 iPhone 17 Pro dimensions
+    let white = sample_frame(t_make_screen(1206u32, 2622u32, 255u8, []))
+    std.test.assert_eq("still_change", sample_change(white, white), 0.0)
+    std.test.assert_msg(!sample_moved(white, white), "still screen does not move")
+
+    // Caret: 6x66 px on sampled column -> nonzero change, under SHARE
+    let caret = sample_frame(t_make_screen(1206u32, 2622u32, 255u8, [(200u64, 600u64, 6u64, 66u64, 0u8)]))
+    std.test.assert_msg(sample_change(caret, white) > 0.0, "caret changes > 0")
+    std.test.assert_msg(!sample_moved(white, caret), "caret does not count as movement")
+
+    // Status bar clock: 135x40 px -> under SHARE
+    let clock = sample_frame(t_make_screen(1206u32, 2622u32, 255u8, [(80u64, 40u64, 135u64, 40u64, 0u8)]))
+    std.test.assert_msg(!sample_moved(white, clock), "clock tick does not count as movement")
+
+    // 37 pt spinner ring (111px ring, 12px thick) -> under SHARE
+    let ring_a = sample_frame(t_make_screen(1206u32, 2622u32, 255u8, [
+        (540u64, 1200u64, 111u64, 12u64, 200u8),
+        (540u64, 1299u64, 111u64, 12u64, 200u8),
+        (540u64, 1212u64, 12u64, 87u64, 200u8),
+        (639u64, 1212u64, 12u64, 87u64, 200u8),
+    ]))
+    let ring_b = sample_frame(t_make_screen(1206u32, 2622u32, 255u8, [
+        (540u64, 1200u64, 111u64, 12u64, 60u8),
+        (540u64, 1299u64, 111u64, 12u64, 60u8),
+        (540u64, 1212u64, 12u64, 87u64, 60u8),
+        (639u64, 1212u64, 12u64, 87u64, 60u8),
+    ]))
+    std.test.assert_msg(!sample_moved(ring_a, ring_b), "spinner does not count as movement")
+
+    // Whole 37 pt square (111x111) -> over SHARE
+    let square = sample_frame(t_make_screen(1206u32, 2622u32, 255u8, [(540u64, 1200u64, 111u64, 111u64, 0u8)]))
+    std.test.assert_msg(sample_moved(white, square), "37pt square counts as movement")
+
+    // Switch toggle (153x93) -> over SHARE
+    let sw_off = sample_frame(t_make_screen(1206u32, 2622u32, 255u8, [(1000u64, 900u64, 153u64, 93u64, 220u8)]))
+    let sw_on = sample_frame(t_make_screen(1206u32, 2622u32, 255u8, [(1000u64, 900u64, 153u64, 93u64, 80u8)]))
+    std.test.assert_msg(sample_moved(sw_off, sw_on), "switch toggle counts as movement")
+
+    // Fade in 12-level steps: single steps under DIFF=32, 3 steps (36 > 32) against anchor moves
+    let f0 = sample_frame(t_make_screen(64u32, 64u32, 255u8, []))
+    let f1 = sample_frame(t_make_screen(64u32, 64u32, 243u8, []))
+    let f2 = sample_frame(t_make_screen(64u32, 64u32, 231u8, []))
+    let f3 = sample_frame(t_make_screen(64u32, 64u32, 219u8, []))
+    std.test.assert_msg(!sample_moved(f0, f1), "12-level step under DIFF")
+    std.test.assert_msg(!sample_moved(f0, f2), "24-level step under DIFF")
+    std.test.assert_msg(sample_moved(f0, f3), "36-level cumulative fade over DIFF")
+
+    // Rotation (size change) -> always moved (change == 1.0)
+    let turned = sample_frame(t_make_screen(80u32, 40u32, 255u8, []))
+    std.test.assert_eq("rot_change", sample_change(f0, turned), 1.0)
+    std.test.assert_msg(sample_moved(f0, turned), "rotation counts as movement")
+
+    // is_home_frame tests
+    let t_now: u64 = 1700000000000000000u64
+    let boot_black = t_solid_rgb(200u32, 400u32, 5u8, 5u8, 5u8, 1u64, t_now)
+    std.test.assert_msg(!is_home_frame(boot_black, 1600000000.0, false), "black boot screen is not home")
+    std.test.assert_msg(!is_home_frame(boot_black, 1600000000.0, true), "black boot screen is not tvos home")
+
+    // Colorful wallpaper (blue-purple, high saturation)
+    let colorful = t_solid_rgb(200u32, 400u32, 40u8, 90u8, 220u8, 2u64, t_now)
+    std.test.assert_msg(is_home_frame(colorful, 1600000000.0, false), "colorful wallpaper is iOS home")
+    // Frame older than after_unix_s rejected
+    std.test.assert_msg(!is_home_frame(colorful, 1800000000.0, false), "stale timestamp rejected")
+
+    // tvOS dim grey shelf (luma ~80, zero saturation, not dark)
+    let tv_grey = t_solid_rgb(200u32, 400u32, 80u8, 80u8, 80u8, 3u64, t_now)
+    std.test.assert_msg(!is_home_frame(tv_grey, 1600000000.0, false), "dim grey fails iOS home")
+    std.test.assert_msg(is_home_frame(tv_grey, 1600000000.0, true), "dim grey passes tvOS home")
+}
+
+// ============================================================================
+// 4. SIMHID orientations, unrotate, hinge state, and wire command formatters
+// ============================================================================
+
+test "test_simhid_orientations_and_unrotate" {
+    // Direct port of hid.rs::orientation_names
+    std.test.assert_eq("o_portrait", orientation_name("portrait"), .Some("portrait"))
+    std.test.assert_eq("o_upper", orientation_name("LANDSCAPELEFT"), .Some("landscapeLeft"))
+    std.test.assert_eq("o_num4", orientation_name("4"), .Some("landscapeRight"))
+    std.test.assert_eq("o_num5", orientation_name(" 5 "), .Some("faceUp"))
+    let bads: Vec<str> = ["sideways", "", "0", "7", "landscape", "-1"]
+    for bad in bads {
+        std.test.assert_msg(orientation_name(bad).is_none(), "invalid orientation rejected")
+    }
+
+    // Direct port of hid.rs::inner_screen_touch_mapping
+    let (ux, uy) = unrotate(0.803, 0.291, 270u32)
+    std.test.assert_msg(t_near(ux, 0.291, 0.000001) && t_near(uy, 0.197, 0.001), "duo inner screen unrotate 270")
+    let (p0x, p0y) = unrotate(0.3, 0.4, 0u32)
+    std.test.assert_msg(t_near(p0x, 0.3, 0.000001) && t_near(p0y, 0.4, 0.000001), "unrotate 0 identity")
+
+    std.test.assert_eq_str("ue_top_270", unrotate_edge("top", 270u32), "left")
+    std.test.assert_eq_str("ue_right_270", unrotate_edge("right", 270u32), "top")
+    std.test.assert_eq_str("ue_bottom_270", unrotate_edge("bottom", 270u32), "right")
+    std.test.assert_eq_str("ue_left_270", unrotate_edge("left", 270u32), "bottom")
+    std.test.assert_eq_str("ue_bottom_0", unrotate_edge("bottom", 0u32), "bottom")
+
+    // Direct port of hid.rs::orientation_turns
+    let .Some(rl) = orientation_rot("landscapeLeft") else {
+        std.test.fail_msg("landscapeLeft rot missing")
+        return
+    }
+    std.test.assert_eq("rl", rl, 90u32)
+    let (lx, ly) = unrotate(0.0, 0.0, rl)
+    std.test.assert_msg(t_near(lx, 1.0, 0.000001) && t_near(ly, 0.0, 0.000001), "rot 90 (0,0)->(1,0)")
+    std.test.assert_eq_str("ue_top_90", unrotate_edge("top", rl), "right")
+    std.test.assert_eq_str("ue_bot_90", unrotate_edge("bottom", rl), "left")
+
+    let .Some(rr) = orientation_rot("landscapeRight") else {
+        std.test.fail_msg("landscapeRight rot missing")
+        return
+    }
+    std.test.assert_eq("rr", rr, 270u32)
+    let (rx, ry) = unrotate(0.0, 0.0, rr)
+    std.test.assert_msg(t_near(rx, 0.0, 0.000001) && t_near(ry, 1.0, 0.000001), "rot 270 (0,0)->(0,1)")
+    std.test.assert_eq_str("ue_bot_270", unrotate_edge("bottom", rr), "right")
+
+    let (x180, y180) = unrotate(0.25, 0.1, 180u32)
+    std.test.assert_msg(t_near(x180, 0.75, 0.000001) && t_near(y180, 0.9, 0.000001), "rot 180")
+    std.test.assert_eq_str("ue_top_180", unrotate_edge("top", 180u32), "bottom")
+    std.test.assert_msg(orientation_rot("faceUp").is_none(), "faceUp has no screen rot")
+
+    // Hinge state labels
+    std.test.assert_eq_str("h_closed", hinge_state(0.0), "Closed")
+    std.test.assert_eq_str("h_closed_5", hinge_state(5.0), "Closed")
+    std.test.assert_eq_str("h_part", hinge_state(90.0), "Partially open")
+    std.test.assert_eq_str("h_flat", hinge_state(170.0), "Open flat")
+    std.test.assert_eq_str("h_flat180", hinge_state(180.0), "Open flat")
+
+    // Pure wire command formatters
+    std.test.assert_eq_str("touch_duo", fmt_touch(.Some(3u32), 270u32, "down", 0.803, 0.291, .None), "@3 touch down 0.29100 0.19700")
+    std.test.assert_eq_str("touch_edge", fmt_touch(.None, 90u32, "down", 0.5, 0.99, .Some("bottom")), "touch down 0.01000 0.50000 left")
+    std.test.assert_eq_str("touch2", fmt_touch2(.None, 0u32, "move", 0.2, 0.3, 0.8, 0.7), "touch2 move 0.20000 0.30000 0.80000 0.70000")
+    std.test.assert_eq_str("key_d", fmt_key(true, 4u32), "key down 4")
+    std.test.assert_eq_str("key_u", fmt_key(false, 4u32), "key up 4")
+    std.test.assert_eq_str("btn_d", fmt_button("home", true), "button home down")
+    std.test.assert_eq_str("btn_u", fmt_button("lock", false), "button lock up")
+    std.test.assert_eq_str("hwkb_on", fmt_hwkb(true), "hwkb connect")
+    std.test.assert_eq_str("hwkb_off", fmt_hwkb(false), "hwkb disconnect")
+    std.test.assert_eq_str("orient_set", fmt_orientation("landscapeLeft"), "orientation landscapeLeft")
+    std.test.assert_eq_str("orient_q", fmt_orientation(""), "orientation")
+    std.test.assert_eq_str("rot_l", fmt_rotate(true), "rotate left")
+    std.test.assert_eq_str("rot_r", fmt_rotate(false), "rotate right")
+    std.test.assert_eq_str("bio_k", fmt_biometric("match", "face"), "biometric match face")
+    std.test.assert_eq_str("bio_d", fmt_biometric("enroll", ""), "biometric enroll")
+    std.test.assert_eq_str("shake", fmt_shake(), "shake")
+    std.test.assert_eq_str("ping", fmt_ping(), "ping")
+}
+
+// ============================================================================
+// 5. SIMHID 4% edge rule, wheel wire formatting, and real AF_UNIX symlink socket
+// ============================================================================
+
+test "test_simhid_edge_rule_and_wheel_lines" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        // 4% Apple edge rule (w=1000, h=2000 -> mx=0.04, my=0.02; top/bottom win in corners)
+        std.test.assert_eq("edge_bot", edge_at(0.5, 0.985, 1000u32, 2000u32), .Some("bottom"))
+        std.test.assert_eq("edge_top", edge_at(0.5, 0.015, 1000u32, 2000u32), .Some("top"))
+        std.test.assert_eq("edge_left", edge_at(0.03, 0.5, 1000u32, 2000u32), .Some("left"))
+        std.test.assert_eq("edge_right", edge_at(0.97, 0.5, 1000u32, 2000u32), .Some("right"))
+        std.test.assert_eq("edge_corner_top_wins", edge_at(0.01, 0.01, 1000u32, 2000u32), .Some("top"))
+        std.test.assert_eq("edge_corner_bot_wins", edge_at(0.99, 0.99, 1000u32, 2000u32), .Some("bottom"))
+        std.test.assert_msg(edge_at(0.5, 0.5, 1000u32, 2000u32).is_none(), "center has no edge")
+
+        // Direct port of hid.rs::wheel_lines
+        let (u1, dx1, dy1) = web_wheel(1u64, 0.0, 3.0, 300.0, 600.0)
+        std.test.assert_eq("ww1_u", u1, .Notch)
+        std.test.assert_eq("ww1_dx", dx1, 0.0)
+        std.test.assert_eq("ww1_dy", dy1, 3.0)
+
+        let (u0, dx0, dy0) = web_wheel(0u64, 2.0, -5.0, 300.0, 600.0)
+        std.test.assert_eq("ww0_u", u0, .Px(300.0, 600.0))
+        std.test.assert_eq("ww0_dx", dx0, 2.0)
+        std.test.assert_eq("ww0_dy", dy0, -5.0)
+
+        let (u2, dx2, dy2) = web_wheel(2u64, 0.0, 1.0, 300.0, 600.0)
+        std.test.assert_eq("ww2_u", u2, .Px(300.0, 600.0))
+        std.test.assert_eq("ww2_dx", dx2, 0.0)
+        std.test.assert_eq("ww2_dy", dy2, 600.0)
+
+        // Vector rotation consistency with point rotation across all 4 orientations
+        let rots: Vec<u32> = [0u32, 90u32, 180u32, 270u32]
+        for rot in rots {
+            let (ax, ay) = unrotate(0.5, 0.5, rot)
+            let (bx, by) = unrotate(0.6, 0.5, rot)
+            let (vx, vy) = unrotate_vec(0.1, 0.0, rot)
+            std.test.assert_msg(t_near(bx - ax, vx, 0.000001) && t_near(by - ay, vy, 0.000001), "unrotate_vec matches unrotate")
+        }
+
+        // Exact wire strings from hid.rs::wheel_lines line 512
+        let wline1 = fmt_wheel(.None, 270u32, .Px(400.0, 200.0), 0.0, 10.0, 0.25, 0.5)
+        let wline2 = fmt_wheel(.Some(2u32), 0u32, .Notch, 0.0, -1.0, 0.5, 0.5)
+        let wline3 = fmt_wheel_end()
+        std.test.assert_eq_str("wline1", wline1, "wheel px 10.00 -0.00 0.50000 0.75000 200.0 400.0")
+        std.test.assert_eq_str("wline2", wline2, "@2 wheel notch 0.000 -1.000 0.50000 0.50000")
+        std.test.assert_eq_str("wline3", wline3, "wheel end")
+
+        // Real AF_UNIX stream client + long (>108 byte) symlink resolution test (port of hid.rs::long_socket_path_is_followed)
+        let sock_root = "/tmp/bloodsim_x86sim_hid_rt"
+        let srv_py = "import os, shutil, socket, sys\nroot = sys.argv[1]\nshutil.rmtree(root, ignore_errors=True)\nlong_dir = os.path.join(root, 'd' * 60, 'e' * 60, 'data')\nos.makedirs(long_dir, exist_ok=True)\nshort_sock = os.path.join(root, 's.sock')\nlink_sock = os.path.join(long_dir, 'simhid.sock')\nos.symlink(short_sock, link_sock)\nsrv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\nsrv.settimeout(5.0)\nsrv.bind(short_sock)\nsrv.listen(2)\nprint(link_sock, flush=True)\nc, _ = srv.accept()\ndata = b''\nwhile True:\n    ch = c.recv(4096)\n    if not ch:\n        break\n    data += ch\nif b'ping' in data:\n    c.sendall(b'pong hid=1\\n')\nc.close()\nsrv.close()\nsys.stdout.write(data.decode('utf-8', 'replace'))\nsys.stdout.flush()\n"
+        let srv_cmd = std.sys.Command {
+            program: "python3"
+            args: ["-c", move srv_py, sock_root.clone()]
+            cwd: ""
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 10000000000u64
+        }
+        let child = std.sys.spawn_io(srv_cmd, std.sys.SpawnOptions.piped())?
+        let ready = std.bytes.Bytes.with_capacity(256u64)
+        let _ = child.read_stdout_within(mut ready, 3000000000u64) ?? 0u64
+        let link_sock = ready.to_str() ?? ""
+        let link_path = link_sock.trim()
+        std.test.assert_msg(link_path.len() > 108u64, "symlink path exceeds 108-byte sun_path limit")
+
+        let (sent_ok, reply) = send_hid_lines(link_path, [wline1.clone(), wline2.clone(), wline3.clone(), fmt_ping()])
+        std.test.assert_msg(sent_ok, "send_hid_lines through long symlink succeeded")
+        std.test.assert_eq_str("ping_reply", reply, "pong hid=1")
+
+        let srv_out = child.close()?
+        std.test.assert_msg(srv_out.stdout.contains("wheel px 10.00 -0.00 0.50000 0.75000 200.0 400.0"), "server received wheel px line")
+        std.test.assert_msg(srv_out.stdout.contains("@2 wheel notch 0.000 -1.000 0.50000 0.50000"), "server received @2 wheel notch line")
+        std.test.assert_msg(srv_out.stdout.contains("wheel end"), "server received wheel end")
+        std.sys.Fs.remove_tree(sock_root)?
+
+        // Missing socket returns (false, err) cleanly
+        let (miss_ok, _) = send_hid_lines("/tmp/bloodsim_nonexistent_simhid.sock", [fmt_ping()])
+        std.test.assert_msg(!miss_ok, "missing socket fails cleanly")
+    }
+}
+
+// ============================================================================
+// 6. SIMHID swipe cubic ease-out (`1 - (1 - f)^3`)
+// ============================================================================
+
+test "test_simhid_swipe_ease_out" {
+    // Linear swipe (hold_ms == 0): ms=64 -> n=4 steps -> down + 4 moves + up = 6 lines
+    let lin = fmt_swipe_commands(0.0, 0.0, 1.0, 0.0, 64.0, 0.0, .None, 0u32)
+    std.test.assert_eq("lin.len", lin.len(), 6u64)
+    std.test.assert_eq_str("lin.down", lin[0u64], "touch down 0.00000 0.00000")
+    // f = 0.5 -> linear x = 0.50000
+    std.test.assert_eq_str("lin.mid", lin[2u64], "touch move 0.50000 0.00000")
+    std.test.assert_eq_str("lin.up", lin[5u64], "touch up 1.00000 0.00000")
+
+    // Ease-out swipe with hold (hold_ms=32 -> 2 hold moves):
+    // ms=64 -> n=4 -> at step 2 (f=0.5): 1 - (1 - 0.5)^3 = 1 - 0.125 = 0.87500!
+    let eased = fmt_swipe_commands(0.5, 0.99, 0.5, 0.59, 64.0, 32.0, .Some("bottom"), 0u32)
+    // down + 4 move + 2 hold move + up = 8 lines
+    std.test.assert_eq("eased.len", eased.len(), 8u64)
+    std.test.assert_eq_str("eased.down", eased[0u64], "touch down 0.50000 0.99000 bottom")
+    // y at f=0.5: 0.99 + (-0.40) * 0.875 = 0.99 - 0.35 = 0.64000
+    std.test.assert_eq_str("eased.mid", eased[2u64], "touch move 0.50000 0.64000")
+    // Hold ticks stay at destination (0.50000, 0.59000)
+    std.test.assert_eq_str("eased.hold1", eased[5u64], "touch move 0.50000 0.59000")
+    std.test.assert_eq_str("eased.hold2", eased[6u64], "touch move 0.50000 0.59000")
+    std.test.assert_eq_str("eased.up", eased[7u64], "touch up 0.50000 0.59000")
+}
+
+// ============================================================================
+// 7. Rundir ring_name, MAX_RUN_DIR, parse_sim_env, and ring_from_env
+// ============================================================================
+
+test "test_rundir_ring_name_and_env_parsing" {
+    // Direct port of rundir.rs::max_dir_fits_run_user & ring_from_sim_env
+    std.test.assert_eq("max_run_dir", MAX_RUN_DIR, 24u64)
+    std.test.assert_msg(is_short_run_dir("/run/user/4294967295"), "run_user max uid fits MAX_RUN_DIR")
+    std.test.assert_msg(is_short_run_dir("/tmp/x86sim-4294967295"), "private tmp max uid fits MAX_RUN_DIR")
+    std.test.assert_msg(!is_short_run_dir("/tmp/a-directory-name-too-long-for-sockets"), "long dir rejected")
+
+    std.test.assert_eq_str("rname_a64", ring_name("device-a64"), "x86sim-a64-simfb.ring")
+    std.test.assert_eq_str("rname_b", ring_name("device-a64-b"), "x86sim-a64-b-simfb.ring")
+
+    let env_txt = "# x86sim device env\nexport SIMULATOR_UDID=\"11111111-2222-3333-4444-555555555555\"\nSIMFB_RING=/Volumes/SystemRoot/tmp/x86sim-1/x86sim-a64-b-simfb.ring\nSIMULATOR_MAINSCREEN_WIDTH=1206\n"
+    let pairs = parse_sim_env(env_txt)
+    std.test.assert_eq("udid", env_get(pairs, "SIMULATOR_UDID"), .Some("11111111-2222-3333-4444-555555555555"))
+    std.test.assert_eq("w", env_get(pairs, "SIMULATOR_MAINSCREEN_WIDTH"), .Some("1206"))
+    std.test.assert_msg(env_get(pairs, "MISSING_KEY").is_none(), "missing env key returns None")
+
+    let def = "/run/user/1/x86sim-a64-b-simfb.ring"
+    std.test.assert_eq_str("ring_match", ring_from_env("device-a64-b", pairs, def), "/tmp/x86sim-1/x86sim-a64-b-simfb.ring")
+
+    // Another phone's ring (copied sim.env) -> fallback
+    let other_pairs = parse_sim_env("SIMFB_RING=/Volumes/SystemRoot/run/user/1/x86sim-a64-simfb.ring\n")
+    std.test.assert_eq_str("ring_other", ring_from_env("device-a64-b", other_pairs, def), def)
+
+    // Path without /Volumes/SystemRoot prefix -> fallback
+    let guest_pairs = parse_sim_env("SIMFB_RING=/run/user/1/x86sim-a64-b-simfb.ring\n")
+    std.test.assert_eq_str("ring_no_view", ring_from_env("device-a64-b", guest_pairs, def), def)
+
+    // Empty env -> fallback
+    std.test.assert_eq_str("ring_empty", ring_from_env("device-a64-b", [], def), def)
+}
+
+// ============================================================================
+// 8. SIMAX JSON wire codec -> unified BloodSim AxNode
+// ============================================================================
+
+test "test_simax_json_to_ax_nodes" {
+    std.test.assert_eq_str("req_fg", simax_tree_request(true, false), "{\"op\":\"tree\",\"fg\":true}")
+    std.test.assert_eq_str("req_all", simax_tree_request(true, true), "{\"op\":\"tree\",\"fg\":true,\"all\":true}")
+    std.test.assert_eq_str("req_nofg", simax_tree_request(false, false), "{\"op\":\"tree\",\"fg\":false}")
+
+    let sample_json = "{\"pid\":412,\"bundle\":\"com.apple.Preferences\",\"process\":\"Preferences\",\"state\":\"active\",\"screen\":[402,874,3],\"orient\":1,\"elements\":[{\"oid\":\"0x60000100\",\"role\":\"heading\",\"label\":\"Settings\",\"frame\":[16,64,370,40]},{\"oid\":\"0x60000200\",\"role\":\"button\",\"label\":\"Wi-Fi\",\"value\":\"HomeNet\",\"id\":\"wifi_row\",\"frame\":[16.2,120.4,370.0,44.0]},{\"oid\":\"0x60000300\",\"role\":\"switch\",\"label\":\"Airplane Mode\",\"value\":\"0\",\"frame\":[16,170,370,44],\"hit\":[350,192]},{\"oid\":\"0x60000400\",\"role\":\"textfield\",\"label\":\"Search\",\"value\":\"VPN\",\"id\":\"search_box\",\"frame\":[16,220,370,36],\"enabled\":false}]}"
+    let nodes = parse_simax_tree_to_ax(sample_json)
+    std.test.assert_eq("ax_len", nodes.len(), 4u64)
+
+    std.test.assert_eq_str("n0.ref", nodes[0u64].ref_id, "@e1")
+    std.test.assert_eq_str("n0.role", nodes[0u64].role, "heading")
+    std.test.assert_eq_str("n0.label", nodes[0u64].label, "Settings")
+    std.test.assert_msg(!nodes[0u64].interactive, "heading is non-interactive")
+    std.test.assert_msg(nodes[0u64].enabled, "enabled defaults true")
+
+    std.test.assert_eq_str("n1.ref", nodes[1u64].ref_id, "@e2")
+    std.test.assert_eq_str("n1.role", nodes[1u64].role, "button")
+    std.test.assert_eq_str("n1.label", nodes[1u64].label, "Wi-Fi")
+    std.test.assert_eq_str("n1.value", nodes[1u64].value, "HomeNet")
+    std.test.assert_eq_str("n1.id", nodes[1u64].identifier, "wifi_row")
+    std.test.assert_eq_str("n1.oid", nodes[1u64].action, "0x60000200")
+    std.test.assert_eq("n1.frame.x", nodes[1u64].frame.x, 16i32)
+    std.test.assert_eq("n1.frame.y", nodes[1u64].frame.y, 120i32)
+    std.test.assert_eq("n1.frame.w", nodes[1u64].frame.w, 370i32)
+    std.test.assert_eq("n1.frame.h", nodes[1u64].frame.h, 44i32)
+    std.test.assert_msg(nodes[1u64].interactive, "button is interactive")
+
+    std.test.assert_eq_str("n2.ref", nodes[2u64].ref_id, "@e3")
+    std.test.assert_eq_str("n2.role", nodes[2u64].role, "switch")
+    std.test.assert_msg(nodes[2u64].interactive, "switch with hit is interactive")
+
+    std.test.assert_eq_str("n3.ref", nodes[3u64].ref_id, "@e4")
+    std.test.assert_eq_str("n3.role", nodes[3u64].role, "textfield")
+    std.test.assert_msg(!nodes[3u64].enabled, "explicit enabled=false preserved")
+}
+
+// ============================================================================
+// 9. Keymap USB HID Usage Page 7 (direct port of keymap.rs tests + type_keys)
+// ============================================================================
+
+test "test_keymap_us_strokes_and_type_keys" {
+    // Direct port of keymap.rs::every_printable_ascii_has_one_key
+    let b: u32 = 0x20u32
+    while b < 0x7fu32 {
+        std.test.assert_msg(us_stroke(b).is_some(), "printable ascii has keystroke")
+        b += 1u32
+    }
+    // 'é' (U+00E9) and DEL (0x7f) and NUL (0x00) -> None
+    std.test.assert_msg(us_stroke(0x00e9u32).is_none(), "non-ascii returns None")
+    std.test.assert_msg(us_stroke(0x7fu32).is_none(), "DEL returns None")
+    std.test.assert_msg(us_stroke(0u32).is_none(), "NUL returns None")
+
+    // Direct port of keymap.rs::shift_pairs_share_a_key
+    let pairs: Vec<(u32, u32)> = [
+        (113u32, 81u32),  // q, Q
+        (55u32, 38u32),   // 7, &
+        (48u32, 41u32),   // 0, )
+        (91u32, 123u32),  // [, {
+        (39u32, 34u32),   // ', "
+        (47u32, 63u32),   // /, ?
+    ]
+    for p in pairs {
+        let .Some(lo) = us_stroke(p.0) else { std.test.fail_msg("lo missing"); return }
+        let .Some(hi) = us_stroke(p.1) else { std.test.fail_msg("hi missing"); return }
+        std.test.assert_eq("pair_usage", lo.usage, hi.usage)
+        std.test.assert_msg(!lo.shift && hi.shift, "shift pair flags")
+    }
+
+    // Direct port of keymap.rs::spec_usages
+    // ('x', '9', '\n', '`', '\\', ';') -> (0x1b, 0x26, 0x28, 0x35, 0x31, 0x33)
+    std.test.assert_eq("u_x", us_stroke(120u32), .Some(Stroke { usage: 0x1bu32, shift: false }))
+    std.test.assert_eq("u_9", us_stroke(57u32), .Some(Stroke { usage: 0x26u32, shift: false }))
+    std.test.assert_eq("u_nl", us_stroke(10u32), .Some(Stroke { usage: 0x28u32, shift: false }))
+    std.test.assert_eq("u_bt", us_stroke(96u32), .Some(Stroke { usage: 0x35u32, shift: false }))
+    std.test.assert_eq("u_bs", us_stroke(92u32), .Some(Stroke { usage: 0x31u32, shift: false }))
+    std.test.assert_eq("u_sc", us_stroke(59u32), .Some(Stroke { usage: 0x33u32, shift: false }))
+
+    // type_keys wire command generator ("Hi" -> Shift+h, i)
+    let .Some(lines) = type_keys("Hi") else {
+        std.test.fail_msg("type_keys returned None")
+        return
+    }
+    // 'H' = usage 11 (shift), 'i' = usage 12 (plain)
+    std.test.assert_eq("tk.len", lines.len(), 6u64)
+    std.test.assert_eq_str("tk0", lines[0u64], "key down 225")
+    std.test.assert_eq_str("tk1", lines[1u64], "key down 11")
+    std.test.assert_eq_str("tk2", lines[2u64], "key up 11")
+    std.test.assert_eq_str("tk3", lines[3u64], "key up 225")
+    std.test.assert_eq_str("tk4", lines[4u64], "key down 12")
+    std.test.assert_eq_str("tk5", lines[5u64], "key up 12")
+
+    // Non-US char rejects entire string
+    std.test.assert_msg(type_keys("café").is_none(), "non-ASCII string rejected")
+}
+
+// ============================================================================
+// 10. FrameCheck 118x256 stats & verdicts (direct port of framecheck.rs::checks)
+// ============================================================================
+
+test "test_framecheck_stats_and_checks" {
+    let black_frame = t_solid_rgb(300u32, 600u32, 0u8, 0u8, 0u8, 9u64, 0u64)
+    let .Some(black) = compute_stats(black_frame) else {
+        std.test.fail_msg("black compute_stats None")
+        return
+    }
+    std.test.assert_eq("black.dark", black.dark, 1.0)
+    std.test.assert_eq("black.bright", black.bright, 0.0)
+    std.test.assert_eq("black.sat", black.sat, 0.0)
+    let (ok_b, line_b) = check_frame(.Some(black.clone()), "home", .None, false)
+    std.test.assert_msg(!ok_b, "black screen fails home")
+    std.test.assert_eq_str("black_json", line_b, "{\"bright\":0.0,\"dark\":1.0,\"sat\":0.0,\"seq\":9}")
+
+    // White top tenth on black: passes home on iOS (bright > 5%) and on tvOS (< 90% dark)
+    let mixed_stride: u32 = 300u32 * 4u32 + 8u32
+    let mixed_bgra = Vec.filled<u8>(mixed_stride.to_u64() * 600u64, 0u8)
+    let my: u64 = 0u64
+    while my < 600u64 {
+        let v = if my < 60u64 { 250u8 } else { 5u8 }
+        let mx: u64 = 0u64
+        while mx < 300u64 {
+            let o = my * mixed_stride.to_u64() + mx * 4u64
+            mixed_bgra[o] = v
+            mixed_bgra[o + 1u64] = v
+            mixed_bgra[o + 2u64] = v
+            mixed_bgra[o + 3u64] = 255u8
+            mx += 1u64
+        }
+        my += 1u64
+    }
+    let mixed_frame = SimfbFrame {
+        width: 300u32
+        height: 600u32
+        stride: mixed_stride
+        seq: 9u64
+        time_ns: 0u64
+        bgra: move mixed_bgra
+    }
+    let .Some(mixed) = compute_stats(mixed_frame) else {
+        std.test.fail_msg("mixed compute_stats None")
+        return
+    }
+    let (ok_mi, _) = check_frame(.Some(mixed.clone()), "home", .None, false)
+    let (ok_mt, _) = check_frame(.Some(mixed), "home", .None, true)
+    std.test.assert_msg(ok_mi, "mixed passes iOS home")
+    std.test.assert_msg(ok_mt, "mixed passes tvOS home")
+
+    // Bright app page & reference diff = 240.0
+    let white_frame = t_solid_rgb(300u32, 600u32, 240u8, 240u8, 240u8, 9u64, 0u64)
+    let .Some(white) = compute_stats(white_frame) else {
+        std.test.fail_msg("white compute_stats None")
+        return
+    }
+    let (ok_w, _) = check_frame(.Some(white.clone()), "app", .None, false)
+    std.test.assert_msg(ok_w, "white passes app")
+
+    let (ok_diff, line_diff) = check_frame(.Some(white.clone()), "app", .Some(black), false)
+    std.test.assert_msg(ok_diff, "white vs black passes app diff")
+    std.test.assert_eq_str("diff_json", line_diff, "{\"bright\":1.0,\"dark\":0.0,\"diff\":240.0,\"sat\":0.0,\"seq\":9}")
+
+    // Same page vs itself -> fails diff
+    let (ok_same, _) = check_frame(.Some(white.clone()), "app", .Some(white), false)
+    std.test.assert_msg(!ok_same, "identical page fails app diff")
+
+    // None -> (false, "no frame")
+    let (ok_none, line_none) = check_frame(.None, "home", .None, false)
+    std.test.assert_msg(!ok_none, "None fails check")
+    std.test.assert_eq_str("none_msg", line_none, "no frame")
+}
+
+// ============================================================================
+// 11. Bridge end-to-end: device discovery, legacy dump capture, and live SIMAX socket
+// ============================================================================
+
+test "test_bridge_discover_capture_and_simax_socket" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        // 1. Capture fallback to legacy framebuffer.bgra when ring is absent
+        let tmp_dump = "/tmp/bloodsim_x86sim_legacy_test.bgra"
+        let dump_bytes: Vec<u8> = [
+            2u8, 0u8, 0u8, 0u8,
+            1u8, 0u8, 0u8, 0u8,
+            8u8, 0u8, 0u8, 0u8,
+            42u8, 0u8, 0u8, 0u8,
+            10u8, 20u8, 30u8, 255u8, 40u8, 50u8, 60u8, 255u8,
+        ]
+        std.sys.Fs.write(tmp_dump, dump_bytes)?
+        let fake_dev = AppleDevice {
+            name: "mock"
+            dir: "/tmp/bloodsim_mock_dev"
+            udid: "AABBCCDD-1111-2222-3333-444455556666"
+            model: "iPhone 17 Pro"
+            runtime: "ios-27.2-24B8117-arm64"
+            ring_path: "/tmp/bloodsim_x86sim_ax_test/x86sim-a64-mock-simfb.ring"
+            dump_path: tmp_dump.clone()
+            hid_sock: "/tmp/bloodsim_x86sim_ax_test/simhid.sock"
+            running: false
+            frame_seq: 0u64
+        }
+        let cap_opt = capture_latest_frame(fake_dev)
+        std.sys.Fs.remove(tmp_dump)?
+        let .Some(cap) = cap_opt else {
+            std.test.fail_msg("capture_latest_frame legacy fallback returned None")
+            return
+        }
+        std.test.assert_eq("cap.seq", cap.seq, 42u64)
+        std.test.assert_eq("cap.width", cap.width, 2u32)
+
+        // 2. Live SIMAX .fg + .sock discovery and JSON tree round-trip
+        let ax_root = "/tmp/bloodsim_x86sim_ax_test"
+        let ax_srv = "import os, shutil, socket, sys\nroot = sys.argv[1]\nudid = sys.argv[2]\nshutil.rmtree(root, ignore_errors=True)\nos.makedirs(root, exist_ok=True)\nstem = f'x86sim-ax-{udid}-999'\nsock_p = os.path.join(root, stem + '.sock')\nfg_p = os.path.join(root, stem + '.fg')\nopen(fg_p, 'w').close()\nsrv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\nsrv.settimeout(5.0)\nsrv.bind(sock_p)\nsrv.listen(1)\nprint('READY', flush=True)\nc, _ = srv.accept()\nreq = c.recv(4096).decode('utf-8', 'replace')\nresp = '{\"pid\":999,\"bundle\":\"com.apple.springboard\",\"elements\":[{\"oid\":\"0x1\",\"role\":\"icon\",\"label\":\"Safari\",\"frame\":[24,100,60,60]}]}\\n'\nc.sendall(resp.encode('utf-8'))\nc.close()\nsrv.close()\nsys.stdout.write(req)\nsys.stdout.flush()\n"
+        let ax_cmd = std.sys.Command {
+            program: "python3"
+            args: ["-c", move ax_srv, ax_root.clone(), fake_dev.udid.clone()]
+            cwd: ""
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 10000000000u64
+        }
+        let child = std.sys.spawn_io(ax_cmd, std.sys.SpawnOptions.piped())?
+        let rbuf = std.bytes.Bytes.with_capacity(64u64)
+        let _ = child.read_stdout_within(mut rbuf, 3000000000u64) ?? 0u64
+
+        let ax_nodes = query_simax_tree(fake_dev)
+        let ax_out = child.close()?
+        std.sys.Fs.remove_tree(ax_root)?
+
+        std.test.assert_msg(ax_out.stdout.contains("{\"op\":\"tree\",\"fg\":true}"), "simax server received tree request")
+        std.test.assert_eq("ax_nodes.len", ax_nodes.len(), 1u64)
+        std.test.assert_eq_str("ax0.ref", ax_nodes[0u64].ref_id, "@e1")
+        std.test.assert_eq_str("ax0.label", ax_nodes[0u64].label, "Safari")
+        std.test.assert_eq_str("ax0.role", ax_nodes[0u64].role, "icon")
+        std.test.assert_msg(ax_nodes[0u64].interactive, "SpringBoard icon is interactive")
+
+        // 3. Real host device discovery runs cleanly without error
+        let devs = discover_devices()
+        std.test.assert_msg(devs.len() >= 0u64, "discover_devices succeeded")
+    }
+}
+

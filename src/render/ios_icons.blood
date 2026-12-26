@@ -1,0 +1,2303 @@
+namespace bloodsim.render
+
+// Apple-grade photorealistic iOS 27 Visual Primitives:
+// - Silky multi-lobe mesh gradient wallpapers (Dark & Light) with 4x4 Bayer dithering
+// - Fast O(N) sliding-window separable backdrop blur & Liquid Glass panel compositor
+// - Exact continuous Apple squircle (|x|^4.6 + |y|^4.6 = 1) SDF & 18 photorealistic iOS app icons
+// - Photorealistic iPhone 17 Pro Natural Titanium hardware frame wrapper
+// Zero unsafe, pure safe Blood v0.0.23.
+
+@derive(Copy)
+priv struct IosRgba {
+    r: f32
+    g: f32
+    b: f32
+    a: f32
+}
+
+@derive(Copy, Eq)
+priv enum IosIconKind {
+    Calendar
+    Photos
+    Camera
+    Mail
+    Clock
+    Maps
+    Weather
+    Notes
+    Health
+    AppStore
+    Calculator
+    Settings
+    Files
+    Phone
+    Safari
+    Messages
+    Music
+    Arm64
+    SwiftPulse
+    Counter
+}
+
+// ============================================================================
+// Core Float Math, Color Blending, Dithering & Analytic SDF Primitives
+// ============================================================================
+
+priv fn ios_rgba(r: f32, g: f32, b: f32, a: f32) -> IosRgba {
+    IosRgba { r: r, g: g, b: b, a: a }
+}
+
+priv fn ios_rgb(r: f32, g: f32, b: f32) -> IosRgba {
+    IosRgba { r: r, g: g, b: b, a: 1.0f32 }
+}
+
+priv fn ios_clamp01(x: f32) -> f32 {
+    if x < 0.0f32 {
+        0.0f32
+    } else if x > 1.0f32 {
+        1.0f32
+    } else {
+        x
+    }
+}
+
+priv fn ios_clamp255(x: f32) -> u8 {
+    if x <= 0.0f32 {
+        0u8
+    } else if x >= 255.0f32 {
+        255u8
+    } else {
+        (x + 0.5f32).to_u8()
+    }
+}
+
+priv fn ios_lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+priv fn ios_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let denom = e1 - e0
+    if abs_f32(denom) < 0.000001f32 {
+        return if x >= e1 { 1.0f32 } else { 0.0f32 }
+    }
+    let t = ios_clamp01((x - e0) / denom)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+priv fn ios_mix_rgb(a: IosRgba, b: IosRgba, t: f32) -> IosRgba {
+    let k = ios_clamp01(t)
+    IosRgba {
+        r: ios_lerp(a.r, b.r, k)
+        g: ios_lerp(a.g, b.g, k)
+        b: ios_lerp(a.b, b.b, k)
+        a: ios_lerp(a.a, b.a, k)
+    }
+}
+
+priv fn ios_over(dst: IosRgba, src: IosRgba, cov: f32) -> IosRgba {
+    let sa = ios_clamp01(src.a * cov)
+    if sa <= 0.0001f32 {
+        return dst
+    }
+    let inv = 1.0f32 - sa
+    IosRgba {
+        r: dst.r * inv + src.r * sa
+        g: dst.g * inv + src.g * sa
+        b: dst.b * inv + src.b * sa
+        a: ios_clamp01(sa + dst.a * inv)
+    }
+}
+
+priv fn ios_aa(d: f32, width: f32) -> f32 {
+    ios_clamp01(0.5f32 - d / max_f32(width, 0.0001f32))
+}
+
+priv fn ios_smin(a: f32, b: f32, k: f32) -> f32 {
+    if k <= 0.00001f32 {
+        return min_f32(a, b)
+    }
+    let h = max_f32(k - abs_f32(a - b), 0.0f32) / k
+    min_f32(a, b) - h * h * k * 0.25f32
+}
+
+/// Fast C-infinity rational Gaussian approximation matching exp(-d2) without transcendental cost.
+priv fn ios_fast_gauss(d2: f32) -> f32 {
+    if d2 <= 0.0f32 {
+        return 1.0f32
+    }
+    let d4 = d2 * d2
+    let d6 = d4 * d2
+    1.0f32 / (1.0f32 + d2 + 0.5f32 * d4 + 0.1666667f32 * d6)
+}
+
+/// 4x4 ordered Bayer dithering offset in [-0.46875, +0.46875] LSB to eliminate 8-bit gradient banding.
+priv fn ios_bayer4_offset(x: i32, y: i32) -> f32 {
+    let bx = x & 3i32
+    let by = y & 3i32
+    let idx = (by << 2i32) | bx
+    let v = match idx {
+        0i32 => 0i32
+        1i32 => 8i32
+        2i32 => 2i32
+        3i32 => 10i32
+        4i32 => 12i32
+        5i32 => 4i32
+        6i32 => 14i32
+        7i32 => 6i32
+        8i32 => 3i32
+        9i32 => 11i32
+        10i32 => 1i32
+        11i32 => 9i32
+        12i32 => 15i32
+        13i32 => 7i32
+        14i32 => 13i32
+        _ => 5i32
+    }
+    (v.to_f32() + 0.5f32) / 16.0f32 - 0.5f32
+}
+
+/// Blend float RGBA directly into an RGBA8 buffer at (px, py) with coverage in [0, 1].
+priv fn ios_blend_fcolor_buf(
+    mut pixels: Vec<u8>,
+    buf_w: u32,
+    buf_h: u32,
+    px: i32,
+    py: i32,
+    col: IosRgba,
+    cov: f32,
+) {
+    let sa = ios_clamp01(col.a * cov)
+    if sa <= 0.0005f32 || px < 0i32 || py < 0i32 {
+        return
+    }
+    let ux = px.to_u32()
+    let uy = py.to_u32()
+    if ux >= buf_w || uy >= buf_h {
+        return
+    }
+    let idx = (uy.to_u64() * buf_w.to_u64() + ux.to_u64()) * 4u64
+    if idx + 3u64 >= pixels.len() {
+        return
+    }
+    let dither = ios_bayer4_offset(px, py) * 0.45f32
+    if sa >= 0.9995f32 {
+        pixels[idx] = ios_clamp255(col.r + dither)
+        pixels[idx + 1u64] = ios_clamp255(col.g + dither)
+        pixels[idx + 2u64] = ios_clamp255(col.b + dither)
+        pixels[idx + 3u64] = 255u8
+        return
+    }
+    let inv = 1.0f32 - sa
+    let dr = pixels[idx].to_f32()
+    let dg = pixels[idx + 1u64].to_f32()
+    let db = pixels[idx + 2u64].to_f32()
+    pixels[idx] = ios_clamp255(dr * inv + col.r * sa + dither)
+    pixels[idx + 1u64] = ios_clamp255(dg * inv + col.g * sa + dither)
+    pixels[idx + 2u64] = ios_clamp255(db * inv + col.b * sa + dither)
+    pixels[idx + 3u64] = 255u8
+}
+
+/// Exact analytical circular arc SDF centered at (cx, cy) with radius `rad`,
+/// symmetric around `ang_center` with half angular span `half_span` in (0, PI), and stroke half-width `thick`.
+priv fn ios_sdf_arc(
+    px: f32,
+    py: f32,
+    cx: f32,
+    cy: f32,
+    rad: f32,
+    ang_center: f32,
+    half_span: f32,
+    thick: f32,
+) -> f32 {
+    let dx = px - cx
+    let dy = py - cy
+    let ca = std.f32.cos(ang_center)
+    let sa = std.f32.sin(ang_center)
+    let rx = dx * ca + dy * sa
+    let ry = abs_f32(0.0f32 - dx * sa + dy * ca)
+    let sc_x = std.f32.cos(half_span)
+    let sc_y = std.f32.sin(half_span)
+    let dist = if ry * sc_x < rx * sc_y {
+        abs_f32(std.f32.sqrt(rx * rx + ry * ry) - rad)
+    } else {
+        let ex = rx - rad * sc_x
+        let ey = ry - rad * sc_y
+        std.f32.sqrt(ex * ex + ey * ey)
+    }
+    dist - thick
+}
+
+/// Smooth oriented ellipse SDF approximation (accurate near boundary).
+priv fn ios_sdf_ellipse(px: f32, py: f32, cx: f32, cy: f32, rx: f32, ry: f32, angle_rad: f32) -> f32 {
+    let dx = px - cx
+    let dy = py - cy
+    let ca = std.f32.cos(angle_rad)
+    let sa = std.f32.sin(angle_rad)
+    let lx = dx * ca + dy * sa
+    let ly = 0.0f32 - dx * sa + dy * ca
+    let nx = lx / max_f32(rx, 0.001f32)
+    let ny = ly / max_f32(ry, 0.001f32)
+    let k0 = std.f32.sqrt(nx * nx + ny * ny)
+    if k0 < 0.0001f32 {
+        return 0.0f32 - min_f32(rx, ry)
+    }
+    let gx = nx / max_f32(rx, 0.001f32)
+    let gy = ny / max_f32(ry, 0.001f32)
+    let k1 = std.f32.sqrt(gx * gx + gy * gy)
+    (k0 - 1.0f32) / max_f32(k1, 0.0001f32)
+}
+
+/// Exact Inigo Quilez analytical heart SDF centered around (cx, cy) with scale `sc`.
+priv fn ios_sdf_heart(u: f32, v: f32, cx: f32, cy: f32, sc: f32) -> f32 {
+    let inv = 1.0f32 / max_f32(sc, 0.001f32)
+    let hx = abs_f32(u - cx) * inv
+    let hy = 0.55f32 - (v - cy) * inv
+    if hy + hx > 1.0f32 {
+        let dx = hx - 0.25f32
+        let dy = hy - 0.75f32
+        return (std.f32.sqrt(dx * dx + dy * dy) - 0.35355339f32) * sc
+    }
+    let d1x = hx
+    let d1y = hy - 1.0f32
+    let d1 = d1x * d1x + d1y * d1y
+    let m = 0.5f32 * max_f32(hx + hy, 0.0f32)
+    let d2x = hx - m
+    let d2y = hy - m
+    let d2 = d2x * d2x + d2y * d2y
+    let dist = std.f32.sqrt(min_f32(d1, d2))
+    let sgn = if hx - hy >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+    dist * sgn * sc
+}
+
+/// Continuous Apple G2-curvature rounded rectangle SDF (smoothly adapts from pill n=2 to squircle corners n=3.2).
+priv fn ios_cont_rrect_sdf(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, radius_px: f32) -> f32 {
+    let r = clamp_f32(radius_px, 0.0f32, min_f32(hw, hh))
+    let qx = abs_f32(px - cx) - (hw - r)
+    let qy = abs_f32(py - cy) - (hh - r)
+    if qx > 0.0f32 && qy > 0.0f32 && r > 1.0f32 {
+        // Blend superellipse exponent smoothly: pill (r == min(hw, hh)) -> n=2.0; card/panel -> n=3.2
+        let ratio = r / max_f32(min_f32(hw, hh), 1.0f32)
+        let sq_blend = ios_clamp01((0.92f32 - ratio) / 0.35f32)
+        let n = 2.0f32 + 1.2f32 * sq_blend
+        let m = max_f32(qx, qy)
+        let ax = qx / m
+        let ay = qy / m
+        let nm1 = n - 1.0f32
+        let ax_nm1 = std.f32.pow(ax, nm1)
+        let ay_nm1 = std.f32.pow(ay, nm1)
+        let p = ax_nm1 * ax + ay_nm1 * ay
+        let p_inv = std.f32.pow(p, 1.0f32 / n)
+        let s = m * p_inv
+        let fac = p_inv / p
+        let gx = fac * ax_nm1
+        let gy = fac * ay_nm1
+        let grad = std.f32.sqrt(gx * gx + gy * gy)
+        return (s - r) / max_f32(grad, 0.0001f32)
+    }
+    let ox = max_f32(qx, 0.0f32)
+    let oy = max_f32(qy, 0.0f32)
+    std.f32.sqrt(ox * ox + oy * oy) + min_f32(max_f32(qx, qy), 0.0f32) - r
+}
+
+// ============================================================================
+// 1. Silky iOS 27 Multi-Lobe Mesh Gradient Wallpaper
+// ============================================================================
+
+/// Render a silky Apple iOS 27 multi-lobe mesh gradient wallpaper with flowing silk ribbon folds
+/// and 4x4 ordered Bayer dithering so there is zero color banding.
+pub fn draw_ios_wallpaper(mut pixels: Vec<u8>, w: u32, h: u32, dark: bool) {
+    if w == 0u32 || h == 0u32 {
+        return
+    }
+    let need = w.to_u64() * h.to_u64() * 4u64
+    if pixels.len() < need {
+        return
+    }
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    let inv_w = 1.0f32 / max_f32(w.to_f32(), 1.0f32)
+    let inv_h = 1.0f32 / max_f32(h.to_f32(), 1.0f32)
+
+    let py = 0i32
+    while py < hi {
+        let v = (py.to_f32() + 0.5f32) * inv_h
+        let row_base = py.to_u64() * w.to_u64()
+
+        // Precompute per-row ribbon curves and vertical base gradient outside inner x loop
+        let wave1 = 0.165f32 * std.f32.sin(v * 3.65f32 - 0.55f32)
+        let wave2 = 0.140f32 * std.f32.cos(v * 2.95f32 + 0.40f32)
+        let wave3 = 0.095f32 * std.f32.sin(v * 5.10f32 + 1.15f32)
+        let v_top_fade = 0.55f32 + 0.45f32 * ios_smoothstep(0.0f32, 0.16f32, v)
+        let v_bot_fade = 1.0f32 - 0.25f32 * ios_smoothstep(0.84f32, 1.0f32, v)
+
+        // Tighter localized vertical distances squared to mesh lobes
+        let dy_l1 = (v - 0.22f32) * 2.45f32
+        let dy_l1_2 = dy_l1 * dy_l1
+        let dy_l2 = (v - 0.30f32) * 2.55f32
+        let dy_l2_2 = dy_l2 * dy_l2
+        let dy_l3 = (v - 0.53f32) * 2.35f32
+        let dy_l3_2 = dy_l3 * dy_l3
+        let dy_l4 = (v - 0.72f32) * 2.65f32
+        let dy_l4_2 = dy_l4 * dy_l4
+        let dy_l5 = (v - 0.83f32) * 2.50f32
+        let dy_l5_2 = dy_l5 * dy_l5
+        let dy_l6 = (v - 0.45f32) * 2.20f32
+        let dy_l6_2 = dy_l6 * dy_l6
+
+        // Base vertical gradient
+        let base_r = 0.0f32
+        let base_g = 0.0f32
+        let base_b = 0.0f32
+        if dark {
+            if v < 0.52f32 {
+                let t = v / 0.52f32
+                base_r = ios_lerp(5.0f32, 10.0f32, t)
+                base_g = ios_lerp(8.0f32, 15.0f32, t)
+                base_b = ios_lerp(18.0f32, 34.0f32, t)
+            } else {
+                let t = (v - 0.52f32) / 0.48f32
+                base_r = ios_lerp(10.0f32, 6.0f32, t)
+                base_g = ios_lerp(15.0f32, 8.0f32, t)
+                base_b = ios_lerp(34.0f32, 18.0f32, t)
+            }
+        } else {
+            if v < 0.52f32 {
+                let t = v / 0.52f32
+                base_r = ios_lerp(228.0f32, 245.0f32, t)
+                base_g = ios_lerp(241.0f32, 240.0f32, t)
+                base_b = ios_lerp(255.0f32, 253.0f32, t)
+            } else {
+                let t = (v - 0.52f32) / 0.48f32
+                base_r = ios_lerp(245.0f32, 253.0f32, t)
+                base_g = ios_lerp(240.0f32, 234.0f32, t)
+                base_b = ios_lerp(253.0f32, 243.0f32, t)
+            }
+        }
+
+        let px = 0i32
+        while px < wi {
+            let u = (px.to_f32() + 0.5f32) * inv_w
+
+            // Diagonal S-curve silk fold coordinates
+            let s1 = (u - 0.48f32) * 1.25f32 + (v - 0.42f32) * 0.54f32 + wave1
+            let s2 = (u - 0.46f32) * 0.98f32 - (v - 0.62f32) * 0.62f32 + wave2
+            let s3 = (u - 0.60f32) * 1.35f32 + (v - 0.28f32) * 0.44f32 + wave3
+
+            // Sculpted silk fold ridges & asymmetric soft light spill
+            let rib1_crest = ios_fast_gauss(s1 * s1 * 28.0f32)
+            let rib1_glow = ios_fast_gauss((s1 - 0.14f32) * (s1 - 0.14f32) * 8.5f32)
+            let rib2_crest = ios_fast_gauss(s2 * s2 * 24.0f32)
+            let rib2_glow = ios_fast_gauss((s2 + 0.14f32) * (s2 + 0.14f32) * 8.0f32)
+            let rib3_sheen = ios_fast_gauss(s3 * s3 * 42.0f32)
+
+            // Localized elliptical Gaussian light lobes
+            let dx1 = (u - 0.22f32) * 2.25f32
+            let l_sapphire = ios_fast_gauss(dx1 * dx1 + dy_l1_2)
+
+            let dx2 = (u - 0.78f32) * 2.35f32
+            let l_cyan = ios_fast_gauss(dx2 * dx2 + dy_l2_2)
+
+            let dx3 = (u - 0.78f32) * 2.15f32
+            let l_violet = ios_fast_gauss(dx3 * dx3 + dy_l3_2)
+
+            let dx4 = (u - 0.50f32) * 2.35f32
+            let l_warm = ios_fast_gauss(dx4 * dx4 + dy_l4_2)
+
+            let dx5 = (u - 0.20f32) * 2.25f32
+            let l_teal = ios_fast_gauss(dx5 * dx5 + dy_l5_2)
+
+            let dx6 = (u - 0.48f32) * 2.20f32
+            let l_core = ios_fast_gauss(dx6 * dx6 + dy_l6_2)
+
+            let r = base_r
+            let g = base_g
+            let b = base_b
+
+            if dark {
+                // Deep-titanium obsidian midnight + jewel-toned iridescent sapphire-cobalt-violet-cyan silk ribbons
+                let atten = v_top_fade * v_bot_fade
+                // Sculpted shadow trough on dark underside of primary silk fold for dramatic 3D contrast
+                let trough = 1.0f32 - 0.52f32 * ios_fast_gauss((s1 + 0.20f32) * (s1 + 0.20f32) * 16.0f32)
+
+                // Deep sapphire-cobalt upper-left wash
+                let w_sap = l_sapphire * 0.44f32 * atten
+                r = r + 10.0f32 * w_sap
+                g = g + 56.0f32 * w_sap
+                b = b + 196.0f32 * w_sap
+
+                // Iridescent cyan-cerulean upper-right ribbon
+                let w_cy = (l_cyan * 0.36f32 + rib1_glow * 0.28f32 * (1.0f32 - v * 0.48f32)) * atten
+                r = r + 8.0f32 * w_cy
+                g = g + 122.0f32 * w_cy
+                b = b + 206.0f32 * w_cy
+
+                // Royal indigo-violet mid-right silk depth
+                let w_vio = (l_violet * 0.46f32 + rib2_glow * 0.24f32) * atten
+                r = r + 96.0f32 * w_vio
+                g = g + 26.0f32 * w_vio
+                b = b + 188.0f32 * w_vio
+
+                // Warm rose / sunset amber jewel glow near lower-center
+                let w_warm = l_warm * 0.36f32 * atten
+                let w_amber = l_warm * rib2_crest * 0.44f32 * atten
+                r = r + 184.0f32 * w_warm + 220.0f32 * w_amber
+                g = g + 38.0f32 * w_warm + 106.0f32 * w_amber
+                b = b + 88.0f32 * w_warm + 52.0f32 * w_amber
+
+                // Deep cerulean-teal lower-left balance
+                let w_teal = l_teal * 0.34f32 * atten
+                r = r + 10.0f32 * w_teal
+                g = g + 74.0f32 * w_teal
+                b = b + 156.0f32 * w_teal
+
+                // Apply silk shadow trough depth before specular fold crests
+                r = r * trough
+                g = g * trough
+                b = b * trough
+
+                // Crisp luminous diagonal silk fold specular crests (3D titanium-silk light ridges)
+                let crest1 = rib1_crest * (0.28f32 + 0.44f32 * l_core) * v_top_fade
+                let crest2 = rib2_crest * (0.24f32 + 0.36f32 * l_violet) * v_top_fade
+                let sheen3 = rib3_sheen * 0.22f32 * v_top_fade
+                r = r + 56.0f32 * crest1 + 104.0f32 * crest2 + 46.0f32 * sheen3
+                g = g + 122.0f32 * crest1 + 56.0f32 * crest2 + 140.0f32 * sheen3
+                b = b + 206.0f32 * crest1 + 168.0f32 * crest2 + 216.0f32 * sheen3
+
+                // Filmic saturation-preserving highlight compression (keeps darks deep, ribbons rich)
+                r = 255.0f32 * (r / (r + 175.0f32)) * 1.24f32
+                g = 255.0f32 * (g / (g + 175.0f32)) * 1.24f32
+                b = 255.0f32 * (b / (b + 165.0f32)) * 1.24f32
+            } else {
+                // Airy sunlit iOS 27 silk pearl-azure-lavender-peach pastel mesh wallpaper
+                let w_az = l_sapphire * 0.72f32
+                r = ios_lerp(r, 98.0f32, w_az)
+                g = ios_lerp(g, 182.0f32, w_az)
+                b = ios_lerp(b, 255.0f32, w_az)
+
+                let w_aq = ios_clamp01(l_cyan * 0.64f32 + rib1_glow * 0.34f32) * 0.76f32
+                r = ios_lerp(r, 108.0f32, w_aq)
+                g = ios_lerp(g, 218.0f32, w_aq)
+                b = ios_lerp(b, 246.0f32, w_aq)
+
+                let w_lav = ios_clamp01(l_violet * 0.68f32 + rib2_glow * 0.30f32) * 0.74f32
+                r = ios_lerp(r, 174.0f32, w_lav)
+                g = ios_lerp(g, 144.0f32, w_lav)
+                b = ios_lerp(b, 252.0f32, w_lav)
+
+                let w_peach = l_warm * 0.68f32
+                r = ios_lerp(r, 255.0f32, w_peach)
+                g = ios_lerp(g, 172.0f32, w_peach)
+                b = ios_lerp(b, 146.0f32, w_peach)
+
+                let w_sky = l_teal * 0.48f32
+                r = ios_lerp(r, 148.0f32, w_sky)
+                g = ios_lerp(g, 204.0f32, w_sky)
+                b = ios_lerp(b, 254.0f32, w_sky)
+
+                // Sunlit pearlescent silk fold highlights
+                let pearl = ios_clamp01(rib1_crest * 0.62f32 + rib2_crest * 0.48f32 + rib3_sheen * 0.34f32)
+                r = ios_lerp(r, 255.0f32, pearl)
+                g = ios_lerp(g, 253.0f32, pearl)
+                b = ios_lerp(b, 255.0f32, pearl)
+            }
+
+            let dither = ios_bayer4_offset(px, py)
+            let idx = (row_base + px.to_u64()) * 4u64
+            pixels[idx] = ios_clamp255(r + dither)
+            pixels[idx + 1u64] = ios_clamp255(g + dither)
+            pixels[idx + 2u64] = ios_clamp255(b + dither)
+            pixels[idx + 3u64] = 255u8
+
+            px = px + 1i32
+        }
+        py = py + 1i32
+    }
+}
+
+// ============================================================================
+// 2. Fast O(N) Separable Backdrop Blur & Apple Liquid Glass Panel
+// ============================================================================
+
+/// Single separable O(N) sliding-window H + V box blur pass strictly inside [x0, x1) x [y0, y1).
+priv fn ios_box_blur_pass(
+    mut pixels: Vec<u8>,
+    w: u32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    rad: i32,
+    mut tmp: Vec<u8>,
+) {
+    let bw = x1 - x0
+    let bh = y1 - y0
+    if bw <= 0i32 || bh <= 0i32 || rad <= 0i32 {
+        return
+    }
+    let bw_u = bw.to_u64()
+    let w_u = w.to_u64()
+    let r = min_i32(rad, max_i32(bw, bh))
+    let win = (2i32 * r + 1i32).to_u32()
+    let half = win / 2u32
+
+    // Pass 1: Horizontal sliding window from `pixels` into `tmp`
+    let ly = 0i32
+    while ly < bh {
+        let py = y0 + ly
+        let src_row = py.to_u64() * w_u
+        let dst_row = ly.to_u64() * bw_u
+
+        let sr = 0u32
+        let sg = 0u32
+        let sb = 0u32
+        let sa = 0u32
+        let k = 0i32 - r
+        while k <= r {
+            let cx = min_i32(x1 - 1i32, max_i32(x0, x0 + k))
+            let sidx = (src_row + cx.to_u64()) * 4u64
+            sr = sr + pixels[sidx].to_u32()
+            sg = sg + pixels[sidx + 1u64].to_u32()
+            sb = sb + pixels[sidx + 2u64].to_u32()
+            sa = sa + pixels[sidx + 3u64].to_u32()
+            k = k + 1i32
+        }
+
+        let lx = 0i32
+        while lx < bw {
+            let didx = (dst_row + lx.to_u64()) * 4u64
+            tmp[didx] = ((sr + half) / win).to_u8()
+            tmp[didx + 1u64] = ((sg + half) / win).to_u8()
+            tmp[didx + 2u64] = ((sb + half) / win).to_u8()
+            tmp[didx + 3u64] = ((sa + half) / win).to_u8()
+
+            let old_x = min_i32(x1 - 1i32, max_i32(x0, x0 + lx - r))
+            let new_x = min_i32(x1 - 1i32, max_i32(x0, x0 + lx + r + 1i32))
+            let oidx = (src_row + old_x.to_u64()) * 4u64
+            let nidx = (src_row + new_x.to_u64()) * 4u64
+            sr = sr + pixels[nidx].to_u32() - pixels[oidx].to_u32()
+            sg = sg + pixels[nidx + 1u64].to_u32() - pixels[oidx + 1u64].to_u32()
+            sb = sb + pixels[nidx + 2u64].to_u32() - pixels[oidx + 2u64].to_u32()
+            sa = sa + pixels[nidx + 3u64].to_u32() - pixels[oidx + 3u64].to_u32()
+            lx = lx + 1i32
+        }
+        ly = ly + 1i32
+    }
+
+    // Pass 2: Vertical sliding window from `tmp` back into `pixels`
+    let lx = 0i32
+    while lx < bw {
+        let px = x0 + lx
+        let lx_u = lx.to_u64()
+        let px_u = px.to_u64()
+
+        let sr = 0u32
+        let sg = 0u32
+        let sb = 0u32
+        let sa = 0u32
+        let k = 0i32 - r
+        while k <= r {
+            let cy = min_i32(bh - 1i32, max_i32(0i32, k))
+            let sidx = (cy.to_u64() * bw_u + lx_u) * 4u64
+            sr = sr + tmp[sidx].to_u32()
+            sg = sg + tmp[sidx + 1u64].to_u32()
+            sb = sb + tmp[sidx + 2u64].to_u32()
+            sa = sa + tmp[sidx + 3u64].to_u32()
+            k = k + 1i32
+        }
+
+        let ly2 = 0i32
+        while ly2 < bh {
+            let didx = ((y0 + ly2).to_u64() * w_u + px_u) * 4u64
+            pixels[didx] = ((sr + half) / win).to_u8()
+            pixels[didx + 1u64] = ((sg + half) / win).to_u8()
+            pixels[didx + 2u64] = ((sb + half) / win).to_u8()
+            pixels[didx + 3u64] = ((sa + half) / win).to_u8()
+
+            let old_y = min_i32(bh - 1i32, max_i32(0i32, ly2 - r))
+            let new_y = min_i32(bh - 1i32, max_i32(0i32, ly2 + r + 1i32))
+            let oidx = (old_y.to_u64() * bw_u + lx_u) * 4u64
+            let nidx = (new_y.to_u64() * bw_u + lx_u) * 4u64
+            sr = sr + tmp[nidx].to_u32() - tmp[oidx].to_u32()
+            sg = sg + tmp[nidx + 1u64].to_u32() - tmp[oidx + 1u64].to_u32()
+            sb = sb + tmp[nidx + 2u64].to_u32() - tmp[oidx + 2u64].to_u32()
+            sa = sa + tmp[nidx + 3u64].to_u32() - tmp[oidx + 3u64].to_u32()
+            ly2 = ly2 + 1i32
+        }
+        lx = lx + 1i32
+    }
+}
+
+/// Fast O(N) sliding-window separable 2-pass horizontal + vertical box blur (iterated twice
+/// for Gaussian-smooth kernel) strictly clipped to `(rx, ry, rw, rh)` with zero out-of-bounds access.
+pub fn backdrop_blur_rect(
+    mut pixels: Vec<u8>,
+    w: u32,
+    h: u32,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+    radius: i32,
+) {
+    if w == 0u32 || h == 0u32 || rw <= 0i32 || rh <= 0i32 || radius <= 0i32 {
+        return
+    }
+    let need = w.to_u64() * h.to_u64() * 4u64
+    if pixels.len() < need {
+        return
+    }
+    let x0 = max_i32(0i32, rx)
+    let y0 = max_i32(0i32, ry)
+    let x1 = min_i32(w.to_i32(), rx + rw)
+    let y1 = min_i32(h.to_i32(), ry + rh)
+    if x0 >= x1 || y0 >= y1 {
+        return
+    }
+    let bw = (x1 - x0).to_u64()
+    let bh = (y1 - y0).to_u64()
+    let tmp = std.Vec.zeroed_u8(bw * bh * 4u64)
+
+    // Two iterated box passes approximate a true Gaussian blur cleanly with zero boxy ringing
+    let r1 = max_i32(1i32, (radius * 3i32 + 2i32) / 4i32)
+    ios_box_blur_pass(mut pixels, w, x0, y0, x1, y1, r1, mut tmp)
+    if radius >= 2i32 {
+        ios_box_blur_pass(mut pixels, w, x0, y0, x1, y1, r1, mut tmp)
+    }
+}
+
+/// Render an authentic Apple iOS 27 Liquid Glass panel:
+/// - Soft diffused ambient outer shadow
+/// - Real `backdrop_blur_rect` strictly masked inside the continuous rounded/squircle SDF
+/// - Vibrancy saturation lift + translucent frosted tint + vertical refraction sheen
+/// - Crisp 1px specular top/edge Liquid Glass rim
+pub fn draw_liquid_glass_panel(
+    mut pixels: Vec<u8>,
+    w: u32,
+    h: u32,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+    radius_px: f32,
+    blur_px: i32,
+    dark: bool,
+    is_dock: bool,
+) {
+    if w == 0u32 || h == 0u32 || rw <= 0i32 || rh <= 0i32 {
+        return
+    }
+    let need = w.to_u64() * h.to_u64() * 4u64
+    if pixels.len() < need {
+        return
+    }
+
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    let cx = rx.to_f32() + rw.to_f32() * 0.5f32
+    let cy = ry.to_f32() + rh.to_f32() * 0.5f32
+    let hw = rw.to_f32() * 0.5f32
+    let hh = rh.to_f32() * 0.5f32
+    let rad = clamp_f32(radius_px, 0.0f32, min_f32(hw, hh))
+
+    // 1. Copy padded backdrop region into scratch patch and blur it without touching exterior pixels
+    let pad_blur = max_i32(0i32, min_i32(blur_px, 40i32))
+    let px0 = max_i32(0i32, rx - pad_blur)
+    let py0 = max_i32(0i32, ry - pad_blur)
+    let px1 = min_i32(wi, rx + rw + pad_blur)
+    let py1 = min_i32(hi, ry + rh + pad_blur)
+    let pw = max_i32(0i32, px1 - px0)
+    let ph = max_i32(0i32, py1 - py0)
+    if pw <= 0i32 || ph <= 0i32 {
+        return
+    }
+    let patch = std.Vec.zeroed_u8(pw.to_u64() * ph.to_u64() * 4u64)
+    let w_u = w.to_u64()
+    let pw_u = pw.to_u64()
+    let cy_i = 0i32
+    while cy_i < ph {
+        let src_row = (py0 + cy_i).to_u64() * w_u
+        let dst_row = cy_i.to_u64() * pw_u
+        let cx_i = 0i32
+        while cx_i < pw {
+            let sidx = (src_row + (px0 + cx_i).to_u64()) * 4u64
+            let didx = (dst_row + cx_i.to_u64()) * 4u64
+            patch[didx] = pixels[sidx]
+            patch[didx + 1u64] = pixels[sidx + 1u64]
+            patch[didx + 2u64] = pixels[sidx + 2u64]
+            patch[didx + 3u64] = pixels[sidx + 3u64]
+            cx_i = cx_i + 1i32
+        }
+        cy_i = cy_i + 1i32
+    }
+    if blur_px > 0i32 {
+        backdrop_blur_rect(mut patch, pw.to_u32(), ph.to_u32(), 0i32, 0i32, pw, ph, blur_px)
+    }
+
+    // 2. Render soft diffused ambient outer shadow outside the panel
+    let sh_spread = if is_dock { 22.0f32 } else { 18.0f32 }
+    let sh_dy = if is_dock { 8.0f32 } else { 6.0f32 }
+    let sh_pad = sh_spread.to_i32() + 10i32
+    let sx0 = max_i32(0i32, rx - sh_pad)
+    let sy0 = max_i32(0i32, ry - sh_pad / 2i32)
+    let sx1 = min_i32(wi, rx + rw + sh_pad)
+    let sy1 = min_i32(hi, ry + rh + sh_pad + sh_dy.to_i32())
+    let sh_max_a = if dark {
+        if is_dock { 0.42f32 } else { 0.34f32 }
+    } else {
+        if is_dock { 0.16f32 } else { 0.13f32 }
+    }
+    let sh_inv = 1.0f32 / sh_spread
+
+    let sy = sy0
+    while sy < sy1 {
+        let pfy = sy.to_f32() + 0.5f32
+        let sx = sx0
+        while sx < sx1 {
+            let pfx = sx.to_f32() + 0.5f32
+            let d_panel = ios_cont_rrect_sdf(pfx, pfy, cx, cy, hw, hh, rad)
+            if d_panel > -1.0f32 {
+                let d_sh = ios_cont_rrect_sdf(pfx, pfy, cx, cy + sh_dy, hw * 0.985f32, hh * 0.975f32, rad)
+                if d_sh < sh_spread * 1.6f32 {
+                    let t = max_f32(d_sh, 0.0f32) * sh_inv
+                    let fall = ios_fast_gauss(t * t * 2.2f32)
+                    let out_mask = ios_clamp01((d_panel + 1.0f32) * 0.6f32)
+                    let a = sh_max_a * fall * out_mask
+                    if a > 0.004f32 {
+                        let col = if dark {
+                            ios_rgba(4.0f32, 6.0f32, 14.0f32, a)
+                        } else {
+                            ios_rgba(18.0f32, 24.0f32, 42.0f32, a)
+                        }
+                        ios_blend_fcolor_buf(mut pixels, w, h, sx, sy, col, 1.0f32)
+                    }
+                }
+            }
+            sx = sx + 1i32
+        }
+        sy = sy + 1i32
+    }
+
+    // 3. Composite blurred backdrop strictly inside continuous SDF + Liquid Glass tint, sheen & specular rim
+    let ix0 = max_i32(0i32, rx - 2i32)
+    let iy0 = max_i32(0i32, ry - 2i32)
+    let ix1 = min_i32(wi, rx + rw + 2i32)
+    let iy1 = min_i32(hi, ry + rh + 2i32)
+    let inv_rh = 1.0f32 / max_f32(rh.to_f32(), 1.0f32)
+    let inv_hw = 1.0f32 / max_f32(hw, 1.0f32)
+    let inv_hh = 1.0f32 / max_f32(hh, 1.0f32)
+
+    let py = iy0
+    while py < iy1 {
+        let pfy = py.to_f32() + 0.5f32
+        let ty = ios_clamp01((pfy - ry.to_f32()) * inv_rh)
+        let px = ix0
+        while px < ix1 {
+            let pfx = px.to_f32() + 0.5f32
+            let d = ios_cont_rrect_sdf(pfx, pfy, cx, cy, hw, hh, rad)
+            let cov = ios_aa(d, 1.2f32)
+            if cov > 0.001f32 {
+                // Subtle curved-glass edge lens refraction shift near perimeter
+                let refr_x = 0i32
+                let refr_y = 0i32
+                if d > -12.0f32 {
+                    let edge_k = ios_clamp01((d + 12.0f32) / 12.0f32)
+                    let nx_approx = (pfx - cx) * inv_hw
+                    let ny_approx = (pfy - cy) * inv_hh
+                    refr_x = (0.0f32 - nx_approx * edge_k * 2.5f32).to_i32()
+                    refr_y = (0.0f32 - ny_approx * edge_k * 2.5f32).to_i32()
+                }
+                let bx = min_i32(pw - 1i32, max_i32(0i32, px - px0 + refr_x))
+                let by = min_i32(ph - 1i32, max_i32(0i32, py - py0 + refr_y))
+                let bidx = (by.to_u64() * pw_u + bx.to_u64()) * 4u64
+                let br = patch[bidx].to_f32()
+                let bg = patch[bidx + 1u64].to_f32()
+                let bb = patch[bidx + 2u64].to_f32()
+
+                // Apple Liquid Glass vibrancy saturation boost so underlying colors glow cleanly
+                let luma = br * 0.299f32 + bg * 0.587f32 + bb * 0.114f32
+                let sat_boost = if dark { 1.28f32 } else { 1.18f32 }
+                let vr = clamp_f32(luma + (br - luma) * sat_boost, 0.0f32, 255.0f32)
+                let vg = clamp_f32(luma + (bg - luma) * sat_boost, 0.0f32, 255.0f32)
+                let vb = clamp_f32(luma + (bb - luma) * sat_boost, 0.0f32, 255.0f32)
+                let glass = ios_rgb(vr, vg, vb)
+
+                // Frosted luminous glass tint (top slightly lighter than bottom)
+                let tint = if dark {
+                    if is_dock {
+                        ios_rgba(
+                            ios_lerp(66.0f32, 34.0f32, ty),
+                            ios_lerp(74.0f32, 40.0f32, ty),
+                            ios_lerp(102.0f32, 58.0f32, ty),
+                            ios_lerp(0.32f32, 0.38f32, ty),
+                        )
+                    } else {
+                        ios_rgba(
+                            ios_lerp(70.0f32, 30.0f32, ty),
+                            ios_lerp(78.0f32, 36.0f32, ty),
+                            ios_lerp(106.0f32, 54.0f32, ty),
+                            ios_lerp(0.34f32, 0.42f32, ty),
+                        )
+                    }
+                } else {
+                    if is_dock {
+                        ios_rgba(
+                            ios_lerp(255.0f32, 242.0f32, ty),
+                            ios_lerp(255.0f32, 246.0f32, ty),
+                            ios_lerp(255.0f32, 254.0f32, ty),
+                            ios_lerp(0.50f32, 0.40f32, ty),
+                        )
+                    } else {
+                        ios_rgba(
+                            ios_lerp(255.0f32, 244.0f32, ty),
+                            ios_lerp(255.0f32, 248.0f32, ty),
+                            ios_lerp(255.0f32, 255.0f32, ty),
+                            ios_lerp(0.54f32, 0.44f32, ty),
+                        )
+                    }
+                }
+                glass = ios_over(glass, tint, 1.0f32)
+
+                // Subtle vertical refraction sheen (caustic highlight near upper edge + delicate bottom bounce)
+                let top_sheen = (1.0f32 - ios_smoothstep(0.0f32, 0.36f32, ty))
+                let bot_bounce = ios_smoothstep(0.84f32, 1.0f32, ty)
+                let sheen_a = if dark {
+                    top_sheen * 0.14f32 + bot_bounce * 0.05f32
+                } else {
+                    top_sheen * 0.24f32 + bot_bounce * 0.08f32
+                }
+                glass = ios_over(glass, ios_rgba(255.0f32, 255.0f32, 255.0f32, sheen_a), 1.0f32)
+
+                // Crisp 1px specular top/edge Liquid Glass rim using numerical SDF gradient normal
+                if d > -3.0f32 {
+                    let rim_band = ios_clamp01(1.0f32 - abs_f32(d + 0.85f32) / 1.10f32)
+                    if rim_band > 0.01f32 {
+                        let gx = ios_cont_rrect_sdf(pfx + 0.5f32, pfy, cx, cy, hw, hh, rad)
+                            - ios_cont_rrect_sdf(pfx - 0.5f32, pfy, cx, cy, hw, hh, rad)
+                        let gy = ios_cont_rrect_sdf(pfx, pfy + 0.5f32, cx, cy, hw, hh, rad)
+                            - ios_cont_rrect_sdf(pfx, pfy - 0.5f32, cx, cy, hw, hh, rad)
+                        let gl = max_f32(std.f32.sqrt(gx * gx + gy * gy), 0.0001f32)
+                        let nx = gx / gl
+                        let ny = gy / gl
+                        // Top-left primary studio catch-light + opposite bottom-right glass caustic
+                        let top_lit = ios_clamp01(0.0f32 - ny * 0.85f32 - nx * 0.35f32)
+                        let bot_lit = ios_clamp01(ny * 0.55f32 + nx * 0.45f32)
+                        if dark {
+                            let ra = rim_band * (0.20f32 + 0.48f32 * top_lit + 0.18f32 * bot_lit)
+                            glass = ios_over(glass, ios_rgba(255.0f32, 255.0f32, 255.0f32, ra), 1.0f32)
+                        } else {
+                            let ra = rim_band * (0.34f32 + 0.56f32 * top_lit)
+                            glass = ios_over(glass, ios_rgba(255.0f32, 255.0f32, 255.0f32, ra), 1.0f32)
+                            let ba = rim_band * 0.24f32 * bot_lit
+                            glass = ios_over(glass, ios_rgba(165.0f32, 178.0f32, 202.0f32, ba), 1.0f32)
+                        }
+                    }
+                }
+
+                ios_blend_fcolor_buf(mut pixels, w, h, px, py, glass, cov)
+            }
+            px = px + 1i32
+        }
+        py = py + 1i32
+    }
+}
+
+// ============================================================================
+// 3. Exact Apple Continuous Squircle SDF & 18 Photorealistic iOS App Icons
+// ============================================================================
+
+/// Exact Apple continuous squircle SDF (`|x|^4.6 + |y|^4.6 = 1`), returning Euclidean-normalized
+/// pixel signed distance (negative inside, 0 on boundary, positive outside).
+pub fn squircle_sdf(px: f32, py: f32, cx: f32, cy: f32, half_w: f32, half_h: f32) -> f32 {
+    let hw = max_f32(half_w, 0.001f32)
+    let hh = max_f32(half_h, 0.001f32)
+    let nx = abs_f32(px - cx) / hw
+    let ny = abs_f32(py - cy) / hh
+    let m = max_f32(nx, ny)
+    if m < 0.00001f32 {
+        return 0.0f32 - min_f32(hw, hh)
+    }
+    let ax = nx / m
+    let ay = ny / m
+    // n = 4.6 matches Apple's continuous icon superellipse curvature
+    let nm1 = 3.6f32
+    let inv_n = 1.0f32 / 4.6f32
+    let ax_nm1 = std.f32.pow(ax, nm1)
+    let ay_nm1 = std.f32.pow(ay, nm1)
+    let p = ax_nm1 * ax + ay_nm1 * ay
+    let p_inv_n = std.f32.pow(p, inv_n)
+    let s = m * p_inv_n
+    let fac = p_inv_n / p
+    let gx = (fac * ax_nm1) / hw
+    let gy = (fac * ay_nm1) / hh
+    let grad = std.f32.sqrt(gx * gx + gy * gy)
+    (s - 1.0f32) / max_f32(grad, 0.00001f32)
+}
+
+priv fn ios_parse_icon_kind(icon_id: str) -> IosIconKind {
+    if icon_id == "calendar" || icon_id == "Calendar" {
+        return .Calendar
+    }
+    if icon_id == "photos" || icon_id == "Photos" {
+        return .Photos
+    }
+    if icon_id == "camera" || icon_id == "Camera" {
+        return .Camera
+    }
+    if icon_id == "mail" || icon_id == "Mail" {
+        return .Mail
+    }
+    if icon_id == "clock" || icon_id == "Clock" {
+        return .Clock
+    }
+    if icon_id == "maps" || icon_id == "Maps" {
+        return .Maps
+    }
+    if icon_id == "weather" || icon_id == "Weather" {
+        return .Weather
+    }
+    if icon_id == "notes" || icon_id == "Notes" {
+        return .Notes
+    }
+    if icon_id == "health" || icon_id == "Health" {
+        return .Health
+    }
+    if icon_id == "appstore" || icon_id == "app_store" || icon_id == "AppStore" {
+        return .AppStore
+    }
+    if icon_id == "calculator" || icon_id == "Calculator" {
+        return .Calculator
+    }
+    if icon_id == "settings" || icon_id == "Settings" {
+        return .Settings
+    }
+    if icon_id == "files" || icon_id == "Files" {
+        return .Files
+    }
+    if icon_id == "phone" || icon_id == "Phone" {
+        return .Phone
+    }
+    if icon_id == "safari" || icon_id == "Safari" {
+        return .Safari
+    }
+    if icon_id == "messages" || icon_id == "Messages" {
+        return .Messages
+    }
+    if icon_id == "music" || icon_id == "Music" {
+        return .Music
+    }
+    if icon_id == "arm64" || icon_id == "ARM64" || icon_id == "cpu" {
+        return .Arm64
+    }
+    if icon_id == "counter" || icon_id == "Counter" {
+        return .Counter
+    }
+    .SwiftPulse
+}
+
+// --- Icon 1: Calendar ("SAT" red header + crisp bold "26") ---
+priv fn eval_icon_calendar(u: f32, v: f32, aa: f32) -> IosRgba {
+    let ty = ios_clamp01((v + 1.0f32) * 0.5f32)
+    let col = ios_mix_rgb(ios_rgb(255.0f32, 255.0f32, 255.0f32), ios_rgb(244.0f32, 245.0f32, 250.0f32), ty)
+
+    // Subtle soft shadow just under the red header
+    let sh_d = v - (-0.43f32)
+    if sh_d > 0.0f32 && sh_d < 0.08f32 {
+        let sa = (1.0f32 - sh_d / 0.08f32) * 0.14f32
+        col = ios_over(col, ios_rgba(0.0f32, 0.0f32, 0.0f32, sa), 1.0f32)
+    }
+
+    // Vibrant iOS red header band (#FF3B30 -> #E52A20)
+    let hdr_cov = ios_aa(v - (-0.43f32), aa)
+    if hdr_cov > 0.001f32 {
+        let ht = ios_clamp01((v + 1.0f32) / 0.57f32)
+        let red = ios_mix_rgb(ios_rgb(255.0f32, 68.0f32, 58.0f32), ios_rgb(240.0f32, 46.0f32, 36.0f32), ht)
+        col = ios_over(col, red, hdr_cov)
+
+        // Crisp mini white "SAT" header glyphs centered in red band
+        let sw = 0.022f32
+        let d_s1 = ios_sdf_arc(u, v, -0.24f32, -0.73f32, 0.044f32, -2.2f32, 1.85f32, sw)
+        let d_s2 = ios_sdf_arc(u, v, -0.24f32, -0.645f32, 0.044f32, 0.95f32, 1.85f32, sw)
+        let d_s = min_f32(d_s1, d_s2)
+
+        let d_a1 = sdf_segment(u, v, -0.075f32, -0.595f32, 0.0f32, -0.775f32, sw)
+        let d_a2 = sdf_segment(u, v, 0.0f32, -0.775f32, 0.075f32, -0.595f32, sw)
+        let d_a3 = sdf_segment(u, v, -0.048f32, -0.652f32, 0.048f32, -0.652f32, sw * 0.85f32)
+        let d_a = min_f32(d_a1, min_f32(d_a2, d_a3))
+
+        let d_t1 = sdf_segment(u, v, 0.165f32, -0.772f32, 0.315f32, -0.772f32, sw)
+        let d_t2 = sdf_segment(u, v, 0.24f32, -0.772f32, 0.24f32, -0.595f32, sw)
+        let d_t = min_f32(d_t1, d_t2)
+
+        let d_sat = min_f32(d_s, min_f32(d_a, d_t))
+        col = ios_over(col, ios_rgba(255.0f32, 255.0f32, 255.0f32, 0.94f32), ios_aa(d_sat, aa))
+    }
+
+    // Crisp bold geometric "26" in charcoal black (#1C1C1E)
+    let st = 0.070f32
+    // Digit "2" on left: smooth semicircular top arch + diagonal stroke + crisp base
+    let d2_arch = ios_sdf_arc(u, v, -0.34f32, -0.01f32, 0.205f32, -1.28f32, 1.72f32, st)
+    let d2_diag = sdf_segment(u, v, -0.156f32, 0.082f32, -0.545f32, 0.585f32, st)
+    let d2_base = sdf_segment(u, v, -0.545f32, 0.585f32, -0.125f32, 0.585f32, st)
+    let d2 = min_f32(d2_arch, min_f32(d2_diag, d2_base))
+
+    // Digit "6" on right: lower circular bowl + C1-tangent sweeping upper stem & top hook
+    let dx6 = u - 0.34f32
+    let dy6 = v - 0.365f32
+    let d6_bowl = abs_f32(std.f32.sqrt(dx6 * dx6 + dy6 * dy6) - 0.22f32) - st
+    let d6_stem = ios_sdf_arc(u, v, 0.72f32, 0.365f32, 0.60f32, -2.47f32, 0.675f32, st)
+    let d6 = min_f32(d6_bowl, d6_stem)
+
+    let d_num = min_f32(d2, d6)
+    col = ios_over(col, ios_rgb(28.0f32, 28.0f32, 30.0f32), ios_aa(d_num, aa))
+    col
+}
+
+// --- Icon 2: Photos (8-petal overlapping translucent rainbow flower) ---
+priv fn eval_icon_photos(u: f32, v: f32, aa: f32) -> IosRgba {
+    let ty = ios_clamp01((v + 1.0f32) * 0.5f32)
+    let bg_r = ios_lerp(255.0f32, 248.0f32, ty)
+    let bg_g = ios_lerp(255.0f32, 249.0f32, ty)
+    let bg_b = ios_lerp(255.0f32, 252.0f32, ty)
+
+    // Accumulate translucent stained-glass petals via Apple-authentic multiply + soft pigment mix
+    let ar = bg_r / 255.0f32
+    let ag = bg_g / 255.0f32
+    let ab = bg_b / 255.0f32
+
+    let r0 = 0.25f32
+    let r1 = 0.56f32
+    let cap_r = 0.195f32
+    let diag = 0.70710678f32
+
+    // Petal 0: Top (-90 deg) - Orange #FF9500
+    let c0 = ios_aa(sdf_segment(u, v, 0.0f32, 0.0f32 - r0, 0.0f32, 0.0f32 - r1, cap_r), aa) * 0.88f32
+    ar = ar * ios_lerp(1.0f32, 1.00f32, c0)
+    ag = ag * ios_lerp(1.0f32, 0.58f32, c0)
+    ab = ab * ios_lerp(1.0f32, 0.04f32, c0)
+
+    // Petal 1: Top-Right (-45 deg) - Warm Yellow #FFCC00
+    let c1 = ios_aa(sdf_segment(u, v, r0 * diag, 0.0f32 - r0 * diag, r1 * diag, 0.0f32 - r1 * diag, cap_r), aa) * 0.86f32
+    ar = ar * ios_lerp(1.0f32, 1.00f32, c1)
+    ag = ag * ios_lerp(1.0f32, 0.85f32, c1)
+    ab = ab * ios_lerp(1.0f32, 0.05f32, c1)
+
+    // Petal 2: Right (0 deg) - Lime Green #A4DE02
+    let c2 = ios_aa(sdf_segment(u, v, r0, 0.0f32, r1, 0.0f32, cap_r), aa) * 0.86f32
+    ar = ar * ios_lerp(1.0f32, 0.62f32, c2)
+    ag = ag * ios_lerp(1.0f32, 0.88f32, c2)
+    ab = ab * ios_lerp(1.0f32, 0.14f32, c2)
+
+    // Petal 3: Bottom-Right (45 deg) - Emerald Green #34C759
+    let c3 = ios_aa(sdf_segment(u, v, r0 * diag, r0 * diag, r1 * diag, r1 * diag, cap_r), aa) * 0.86f32
+    ar = ar * ios_lerp(1.0f32, 0.18f32, c3)
+    ag = ag * ios_lerp(1.0f32, 0.80f32, c3)
+    ab = ab * ios_lerp(1.0f32, 0.42f32, c3)
+
+    // Petal 4: Bottom (90 deg) - Cyan #32ADE6
+    let c4 = ios_aa(sdf_segment(u, v, 0.0f32, r0, 0.0f32, r1, cap_r), aa) * 0.88f32
+    ar = ar * ios_lerp(1.0f32, 0.16f32, c4)
+    ag = ag * ios_lerp(1.0f32, 0.72f32, c4)
+    ab = ab * ios_lerp(1.0f32, 0.96f32, c4)
+
+    // Petal 5: Bottom-Left (135 deg) - Cobalt Blue #007AFF
+    let c5 = ios_aa(sdf_segment(u, v, 0.0f32 - r0 * diag, r0 * diag, 0.0f32 - r1 * diag, r1 * diag, cap_r), aa) * 0.86f32
+    ar = ar * ios_lerp(1.0f32, 0.22f32, c5)
+    ag = ag * ios_lerp(1.0f32, 0.44f32, c5)
+    ab = ab * ios_lerp(1.0f32, 0.98f32, c5)
+
+    // Petal 6: Left (180 deg) - Purple #AF52DE
+    let c6 = ios_aa(sdf_segment(u, v, 0.0f32 - r0, 0.0f32, 0.0f32 - r1, 0.0f32, cap_r), aa) * 0.86f32
+    ar = ar * ios_lerp(1.0f32, 0.72f32, c6)
+    ag = ag * ios_lerp(1.0f32, 0.30f32, c6)
+    ab = ab * ios_lerp(1.0f32, 0.92f32, c6)
+
+    // Petal 7: Top-Left (225 deg) - Vibrant Rose-Pink #FF2D55
+    let c7 = ios_aa(sdf_segment(u, v, 0.0f32 - r0 * diag, 0.0f32 - r0 * diag, 0.0f32 - r1 * diag, 0.0f32 - r1 * diag, cap_r), aa) * 0.86f32
+    ar = ar * ios_lerp(1.0f32, 0.98f32, c7)
+    ag = ag * ios_lerp(1.0f32, 0.22f32, c7)
+    ab = ab * ios_lerp(1.0f32, 0.48f32, c7)
+
+    // Slight luminous lift in center white aperture so flower breathes cleanly
+    let col = ios_rgb(ar * 255.0f32, ag * 255.0f32, ab * 255.0f32)
+    let center_d = sdf_circle(u, v, 0.0f32, 0.0f32, 0.055f32)
+    col = ios_over(col, ios_rgba(255.0f32, 255.0f32, 255.0f32, 0.60f32), ios_aa(center_d, aa * 1.6f32))
+    col
+}
+
+// --- Icon 3: Camera (Brushed silver aluminum + DSLR silhouette + sapphire lens + amber dot) ---
+priv fn eval_icon_camera(u: f32, v: f32, aa: f32) -> IosRgba {
+    let ty = ios_clamp01((v + 1.0f32) * 0.5f32)
+    // Smooth anodized brushed-silver aluminum gradient (#E4E6EB -> #9A9FA8) with subtle satin highlight
+    let satin = 5.0f32 * ios_fast_gauss((ty - 0.28f32) * (ty - 0.28f32) * 18.0f32)
+    let bg = ios_mix_rgb(
+        ios_rgb(228.0f32 + satin, 230.0f32 + satin, 235.0f32 + satin),
+        ios_rgb(154.0f32 + satin * 0.5f32, 159.0f32 + satin * 0.5f32, 168.0f32 + satin * 0.5f32),
+        ty,
+    )
+    let col = bg
+
+    // DSLR camera silhouette: main body + sloped top viewfinder prism + shutter nub
+    let d_body = sdf_round_box(u, v, 0.0f32, 0.09f32, 0.68f32, 0.43f32, 0.12f32)
+    let d_prism_top = sdf_round_box(u, v, 0.0f32, -0.36f32, 0.25f32, 0.17f32, 0.08f32)
+    let d_prism_l = sdf_triangle(u, v, -0.36f32, -0.28f32, -0.18f32, -0.52f32, -0.14f32, -0.28f32)
+    let d_prism_r = sdf_triangle(u, v, 0.36f32, -0.28f32, 0.14f32, -0.28f32, 0.18f32, -0.52f32)
+    let d_shutter = sdf_round_box(u, v, -0.45f32, -0.35f32, 0.09f32, 0.05f32, 0.03f32)
+    let d_cam = min_f32(d_body, min_f32(d_prism_top, min_f32(min_f32(d_prism_l, d_prism_r), d_shutter)))
+
+    // Soft drop shadow behind camera body
+    let d_cam_sh = sdf_round_box(u, v, 0.0f32, 0.13f32, 0.69f32, 0.44f32, 0.13f32)
+    col = ios_over(col, ios_rgba(12.0f32, 14.0f32, 20.0f32, 0.26f32), ios_aa(d_cam_sh, aa * 3.5f32))
+
+    // Charcoal metallic camera body (#34373D -> #1C1E22)
+    let cam_t = ios_clamp01((v + 0.55f32) / 1.1f32)
+    let cam_col = ios_mix_rgb(ios_rgb(56.0f32, 60.0f32, 66.0f32), ios_rgb(28.0f32, 30.0f32, 35.0f32), cam_t)
+    col = ios_over(col, cam_col, ios_aa(d_cam, aa))
+
+    // Subtle top metallic grip line across upper camera body
+    let d_grip = sdf_segment(u, v, -0.62f32, -0.25f32, 0.62f32, -0.25f32, 0.012f32)
+    col = ios_over(col, ios_rgba(210.0f32, 215.0f32, 224.0f32, 0.20f32), ios_aa(d_grip, aa) * ios_aa(d_body, aa))
+
+    // Recessed multi-ring glossy sapphire glass lens at (0.0, 0.10)
+    let lcx = 0.0f32
+    let lcy = 0.10f32
+    let ldx = u - lcx
+    let ldy = v - lcy
+    let lr = std.f32.sqrt(ldx * ldx + ldy * ldy)
+
+    // Outer chrome ring (r = 0.355)
+    let d_outer = lr - 0.355f32
+    let ring_t = ios_clamp01((ldy + 0.355f32) / 0.71f32)
+    let chrome = ios_mix_rgb(ios_rgb(218.0f32, 222.0f32, 230.0f32), ios_rgb(122.0f32, 128.0f32, 138.0f32), ring_t)
+    col = ios_over(col, chrome, ios_aa(d_outer, aa))
+
+    // Dark recessed barrel (r = 0.295)
+    col = ios_over(col, ios_rgb(18.0f32, 20.0f32, 26.0f32), ios_aa(lr - 0.295f32, aa))
+
+    // Mid precision lens collar (r = 0.245)
+    let collar = ios_mix_rgb(ios_rgb(76.0f32, 82.0f32, 94.0f32), ios_rgb(38.0f32, 42.0f32, 50.0f32), ring_t)
+    col = ios_over(col, collar, ios_aa(lr - 0.245f32, aa))
+
+    // Deep glossy sapphire optical glass (r = 0.205)
+    let glass_cov = ios_aa(lr - 0.205f32, aa)
+    if glass_cov > 0.001f32 {
+        let g_core = ios_fast_gauss(((ldx + 0.04f32) * (ldx + 0.04f32) + (ldy + 0.05f32) * (ldy + 0.05f32)) * 28.0f32)
+        let g_cyan = ios_fast_gauss(((ldx - 0.07f32) * (ldx - 0.07f32) + (ldy - 0.06f32) * (ldy - 0.06f32)) * 42.0f32)
+        let lens = ios_rgb(
+            10.0f32 + 26.0f32 * g_core + 28.0f32 * g_cyan,
+            24.0f32 + 78.0f32 * g_core + 132.0f32 * g_cyan,
+            56.0f32 + 138.0f32 * g_core + 168.0f32 * g_cyan,
+        )
+        // Inner dark aperture pupil
+        lens = ios_over(lens, ios_rgba(6.0f32, 10.0f32, 22.0f32, 0.78f32), ios_aa(lr - 0.095f32, aa))
+        // Crisp cyan-white specular glass reflection arc + pinpoint glint
+        let d_glint1 = sdf_circle(u, v, -0.075f32, 0.025f32, 0.052f32)
+        lens = ios_over(lens, ios_rgba(170.0f32, 240.0f32, 255.0f32, 0.85f32), ios_aa(d_glint1, aa * 1.4f32))
+        let d_glint2 = sdf_circle(u, v, 0.078f32, 0.175f32, 0.024f32)
+        lens = ios_over(lens, ios_rgba(120.0f32, 224.0f32, 255.0f32, 0.70f32), ios_aa(d_glint2, aa * 1.4f32))
+        col = ios_over(col, lens, glass_cov)
+    }
+
+    // Amber flash dot at upper-right of camera body
+    let d_flash_ring = sdf_circle(u, v, 0.45f32, -0.15f32, 0.066f32)
+    col = ios_over(col, ios_rgb(16.0f32, 18.0f32, 22.0f32), ios_aa(d_flash_ring, aa))
+    let d_flash = sdf_circle(u, v, 0.45f32, -0.15f32, 0.050f32)
+    col = ios_over(col, ios_rgb(255.0f32, 196.0f32, 26.0f32), ios_aa(d_flash, aa))
+    col
+}
+
+// --- Icon 4: Mail (Vivid sky-blue gradient + crisp white rounded envelope + V-flap) ---
+priv fn eval_icon_mail(u: f32, v: f32, aa: f32) -> IosRgba {
+    let ty = ios_clamp01((v + 1.0f32) * 0.5f32)
+    let bg = ios_mix_rgb(ios_rgb(24.0f32, 112.0f32, 245.0f32), ios_rgb(86.0f32, 199.0f32, 255.0f32), ty)
+    let col = bg
+
+    // Soft shadow beneath envelope
+    let d_sh = sdf_round_box(u, v, 0.0f32, 0.055f32, 0.67f32, 0.46f32, 0.095f32)
+    col = ios_over(col, ios_rgba(8.0f32, 52.0f32, 145.0f32, 0.28f32), ios_aa(d_sh, aa * 3.2f32))
+
+    // Clean white rounded envelope body
+    let d_env = sdf_round_box(u, v, 0.0f32, 0.01f32, 0.67f32, 0.46f32, 0.095f32)
+    let env_cov = ios_aa(d_env, aa)
+    if env_cov > 0.001f32 {
+        let et = ios_clamp01((v + 0.45f32) / 0.92f32)
+        let env_col = ios_mix_rgb(ios_rgb(255.0f32, 255.0f32, 255.0f32), ios_rgb(242.0f32, 247.0f32, 255.0f32), et)
+
+        // Lower diagonal fold creases (underneath the top V-flap)
+        let d_bl = sdf_segment(u, v, -0.63f32, 0.43f32, -0.15f32, 0.02f32, 0.026f32)
+        let d_br = sdf_segment(u, v, 0.63f32, 0.43f32, 0.15f32, 0.02f32, 0.026f32)
+        let d_bot_fold = min_f32(d_bl, d_br)
+        let crease_col = ios_mix_rgb(ios_rgb(42.0f32, 142.0f32, 248.0f32), ios_rgb(76.0f32, 186.0f32, 255.0f32), et)
+        env_col = ios_over(env_col, crease_col, ios_aa(d_bot_fold, aa) * 0.85f32)
+
+        // Crisp V-flap fold from top corners to rounded center vertex (0.0, 0.10)
+        let d_vl = sdf_segment(u, v, -0.64f32, -0.41f32, 0.0f32, 0.11f32, 0.036f32)
+        let d_vr = sdf_segment(u, v, 0.64f32, -0.41f32, 0.0f32, 0.11f32, 0.036f32)
+        let d_v = min_f32(d_vl, d_vr)
+        env_col = ios_over(env_col, bg, ios_aa(d_v, aa))
+
+        col = ios_over(col, env_col, env_cov)
+    }
+    col
+}
+
+// --- Icon 5: Clock (Black squircle, white dial, 12 hour ticks, 10:09 hands, orange second hand) ---
+priv fn eval_icon_clock(u: f32, v: f32, aa: f32) -> IosRgba {
+    let ty = ios_clamp01((v + 1.0f32) * 0.5f32)
+    let col = ios_mix_rgb(ios_rgb(26.0f32, 26.0f32, 30.0f32), ios_rgb(14.0f32, 14.0f32, 16.0f32), ty)
+
+    let r = std.f32.sqrt(u * u + v * v)
+    let dial_cov = ios_aa(r - 0.81f32, aa)
+    if dial_cov > 0.001f32 {
+        let dial = ios_mix_rgb(ios_rgb(255.0f32, 255.0f32, 255.0f32), ios_rgb(244.0f32, 245.0f32, 248.0f32), ty)
+
+        // 12 crisp radial hour tick marks folded modulo 30 deg (PI / 6)
+        if r > 0.52f32 && r < 0.78f32 {
+            let ang = std.f32.atan2(v, u)
+            let step = std.f32.PI / 6.0f32
+            let sector = std.f32.round(ang / step)
+            let local_a = ang - sector * step
+            let px_r = r * std.f32.cos(local_a)
+            let py_r = abs_f32(r * std.f32.sin(local_a))
+            let sec_i = sector.to_i32()
+            let is_cardinal = ((sec_i % 3i32) == 0i32)
+            let tick_in = if is_cardinal { 0.59f32 } else { 0.63f32 }
+            let tick_w = if is_cardinal { 0.028f32 } else { 0.019f32 }
+            let d_tick = sdf_segment(px_r, py_r, tick_in, 0.0f32, 0.73f32, 0.0f32, tick_w)
+            dial = ios_over(dial, ios_rgb(28.0f32, 28.0f32, 32.0f32), ios_aa(d_tick, aa))
+        }
+
+        // Hour hand pointing to ~10 o'clock (-150 deg: cos=-0.866, sin=-0.500)
+        let d_hr = sdf_segment(u, v, 0.0f32, 0.0f32, -0.355f32, -0.205f32, 0.040f32)
+        dial = ios_over(dial, ios_rgb(20.0f32, 20.0f32, 24.0f32), ios_aa(d_hr, aa))
+
+        // Minute hand pointing to ~10:09 (-36 deg: cos=0.809, sin=-0.588)
+        let d_min = sdf_segment(u, v, 0.0f32, 0.0f32, 0.485f32, -0.352f32, 0.031f32)
+        dial = ios_over(dial, ios_rgb(20.0f32, 20.0f32, 24.0f32), ios_aa(d_min, aa))
+
+        // Dark center cap under second hand
+        dial = ios_over(dial, ios_rgb(20.0f32, 20.0f32, 24.0f32), ios_aa(r - 0.060f32, aa))
+
+        // Iconic iOS Orange (#FF9500) thin second hand + counterweight tail + center hub
+        let d_sec = sdf_segment(u, v, 0.075f32, -0.145f32, -0.315f32, 0.610f32, 0.016f32)
+        let d_hub = r - 0.044f32
+        dial = ios_over(dial, ios_rgb(255.0f32, 149.0f32, 0.0f32), ios_aa(min_f32(d_sec, d_hub), aa))
+
+        // Tiny dark center jewel pin
+        dial = ios_over(dial, ios_rgb(255.0f32, 255.0f32, 255.0f32), ios_aa(r - 0.018f32, aa))
+
+        col = ios_over(col, dial, dial_cov)
+    }
+    col
+}
+
+// --- Icon 6: Maps (Mint park, city streets, blue highway, interstate shield, turn circle) ---
+priv fn eval_icon_maps(u: f32, v: f32, aa: f32) -> IosRgba {
+    // Base warm cream Apple Maps land canvas
+    let col = ios_rgb(244.0f32, 240.0f32, 230.0f32)
+
+    // Soft city blocks
+    let d_blk1 = sdf_round_box(u, v, 0.42f32, -0.58f32, 0.42f32, 0.22f32, 0.05f32)
+    let d_blk2 = sdf_round_box(u, v, -0.55f32, 0.66f32, 0.34f32, 0.24f32, 0.05f32)
+    col = ios_over(col, ios_rgb(232.0f32, 227.0f32, 215.0f32), ios_aa(min_f32(d_blk1, d_blk2), aa))
+
+    // Mint green park quadrant (#7CE08A) upper-left + smaller lower-right park
+    let d_park1 = sdf_round_box(u, v, -0.56f32, -0.44f32, 0.56f32, 0.62f32, 0.08f32)
+    let d_park2 = sdf_round_box(u, v, 0.72f32, 0.76f32, 0.34f32, 0.30f32, 0.08f32)
+    col = ios_over(col, ios_rgb(124.0f32, 224.0f32, 138.0f32), ios_aa(min_f32(d_park1, d_park2), aa))
+
+    // Crisp white city road grid
+    let d_rd1 = sdf_segment(u, v, -1.05f32, -0.26f32, 1.05f32, -0.26f32, 0.070f32)
+    let d_rd2 = sdf_segment(u, v, -0.02f32, -1.05f32, -0.02f32, 1.05f32, 0.062f32)
+    let d_rd3 = sdf_segment(u, v, -1.05f32, 0.46f32, 1.05f32, 0.46f32, 0.048f32)
+    col = ios_over(col, ios_rgb(255.0f32, 255.0f32, 255.0f32), ios_aa(min_f32(d_rd1, min_f32(d_rd2, d_rd3)), aa))
+
+    // Warm yellow arterial highway along horizontal road
+    let d_yel = sdf_segment(u, v, -1.05f32, -0.26f32, 1.05f32, -0.26f32, 0.044f32)
+    col = ios_over(col, ios_rgb(255.0f32, 212.0f32, 82.0f32), ios_aa(d_yel, aa))
+
+    // Bold diagonal iOS Blue highway route with crisp white outer casing
+    let d_hw = sdf_segment(u, v, -0.98f32, 0.96f32, 0.96f32, -0.74f32, 0.105f32)
+    col = ios_over(col, ios_rgb(255.0f32, 255.0f32, 255.0f32), ios_aa(d_hw - 0.036f32, aa))
+    col = ios_over(col, ios_rgb(24.0f32, 136.0f32, 255.0f32), ios_aa(d_hw, aa))
+
+    // Classic US Interstate red/blue shield badge on left (-0.42, 0.20)
+    let scx = -0.42f32
+    let scy = 0.22f32
+    let d_sh_box = sdf_round_box(u, v, scx, scy, 0.18f32, 0.18f32, 0.08f32)
+    col = ios_over(col, ios_rgb(255.0f32, 255.0f32, 255.0f32), ios_aa(d_sh_box - 0.030f32, aa))
+    let sh_cov = ios_aa(d_sh_box, aa)
+    if sh_cov > 0.001f32 {
+        let shield_col = if v < scy - 0.055f32 {
+            ios_rgb(255.0f32, 59.0f32, 48.0f32)
+        } else {
+            ios_rgb(0.0f32, 114.0f32, 245.0f32)
+        }
+        // Subtle white numeral bar inside shield
+        let d_sh_txt = sdf_segment(u, v, scx - 0.075f32, scy + 0.055f32, scx + 0.075f32, scy + 0.055f32, 0.028f32)
+        shield_col = ios_over(shield_col, ios_rgb(255.0f32, 255.0f32, 255.0f32), ios_aa(d_sh_txt, aa))
+        col = ios_over(col, shield_col, sh_cov)
+    }
+
+    // Vibrant blue navigation turn circle with white arrow at (+0.34, +0.20)
+    let ncx = 0.34f32
+    let ncy = 0.20f32
+    let d_nav = sdf_circle(u, v, ncx, ncy, 0.34f32)
+    col = ios_over(col, ios_rgba(0.0f32, 40.0f32, 120.0f32, 0.22f32), ios_aa(sdf_circle(u, v, ncx, ncy + 0.04f32, 0.37f32), aa * 2.8f32))
+    col = ios_over(col, ios_rgb(255.0f32, 255.0f32, 255.0f32), ios_aa(d_nav - 0.042f32, aa))
+    let nav_cov = ios_aa(d_nav, aa)
+    if nav_cov > 0.001f32 {
+        let nt = ios_clamp01((v - (ncy - 0.34f32)) / 0.68f32)
+        let nav_bg = ios_mix_rgb(ios_rgb(20.0f32, 146.0f32, 255.0f32), ios_rgb(0.0f32, 102.0f32, 245.0f32), nt)
+        // Bold crisp white navigation arrow pointing upward/forward inside circle
+        let d_arr_tri = sdf_triangle(u, v, ncx, ncy - 0.20f32, ncx + 0.16f32, ncy + 0.14f32, ncx - 0.16f32, ncy + 0.14f32)
+        let d_arr_cut = sdf_triangle(u, v, ncx, ncy + 0.045f32, ncx + 0.17f32, ncy + 0.18f32, ncx - 0.17f32, ncy + 0.18f32)
+        let d_arrow = max_f32(d_arr_tri, 0.0f32 - d_arr_cut)
+        nav_bg = ios_over(nav_bg, ios_rgb(255.0f32, 255.0f32, 255.0f32), ios_aa(d_arrow, aa))
+        col = ios_over(col, nav_bg, nav_cov)
+    }
+    col
+}
+
+// --- Icon 7: Weather (Vivid sky-blue gradient + glowing golden sun + translucent white cloud) ---
+priv fn eval_icon_weather(u: f32, v: f32, aa: f32) -> IosRgba {
+    let ty = ios_clamp01((v + 1.0f32) * 0.5f32)
+    let col = ios_mix_rgb(ios_rgb(22.0f32, 104.0f32, 232.0f32), ios_rgb(94.0f32, 200.0f32, 255.0f32), ty)
+
+    // Warm golden sun halo at (0.24, -0.22)
+    let sdx = u - 0.24f32
+    let sdy = v - (-0.22f32)
+    let sd2 = sdx * sdx + sdy * sdy
+    let halo = ios_fast_gauss(sd2 * 4.8f32) * 0.45f32
+    col = ios_over(col, ios_rgba(255.0f32, 224.0f32, 72.0f32, halo), 1.0f32)
+
+    // Golden sun disc (#FFE44D -> #FFB800)
+    let d_sun = std.f32.sqrt(sd2) - 0.30f32
+    let sun_cov = ios_aa(d_sun, aa)
+    if sun_cov > 0.001f32 {
+        let st = ios_clamp01((sdy + 0.30f32) / 0.60f32)
+        let sun_col = ios_mix_rgb(ios_rgb(255.0f32, 236.0f32, 92.0f32), ios_rgb(255.0f32, 192.0f32, 10.0f32), st)
+        col = ios_over(col, sun_col, sun_cov)
+    }
+
+    // Crisp multi-circle translucent white cloud tucked in front of sun
+    let d_c1 = sdf_circle(u, v, -0.34f32, 0.22f32, 0.22f32)
+    let d_c2 = sdf_circle(u, v, -0.05f32, 0.09f32, 0.31f32)
+    let d_c3 = sdf_circle(u, v, 0.28f32, 0.23f32, 0.21f32)
+    let d_cbase = sdf_round_box(u, v, -0.03f32, 0.30f32, 0.34f32, 0.14f32, 0.08f32)
+    let d_cloud = min_f32(min_f32(d_c1, d_c2), min_f32(d_c3, d_cbase))
+
+    // Soft shadow under cloud
+    let d_csh = sdf_round_box(u, v, -0.03f32, 0.36f32, 0.48f32, 0.12f32, 0.10f32)
+    col = ios_over(col, ios_rgba(16.0f32, 76.0f32, 168.0f32, 0.24f32), ios_aa(d_csh, aa * 3.5f32))
+
+    let cloud_cov = ios_aa(d_cloud, aa)
+    if cloud_cov > 0.001f32 {
+        let ct = ios_clamp01((v + 0.22f32) / 0.68f32)
+        let cloud_col = ios_rgba(
+            ios_lerp(255.0f32, 224.0f32, ct),
+            ios_lerp(255.0f32, 239.0f32, ct),
+            ios_lerp(255.0f32, 255.0f32, ct),
+            ios_lerp(0.95f32, 0.88f32, ct),
+        )
+        col = ios_over(col, cloud_col, cloud_cov)
+    }
+    col
+}
+
+// --- Icon 8: Notes (White squircle, warm glossy yellow top band, dotted perforation, ruled lines) ---
+priv fn eval_icon_notes(u: f32, v: f32, aa: f32) -> IosRgba {
+    let ty = ios_clamp01((v + 1.0f32) * 0.5f32)
+    let col = ios_mix_rgb(ios_rgb(255.0f32, 255.0f32, 254.0f32), ios_rgb(245.0f32, 245.0f32, 243.0f32), ty)
+
+    // Glossy iOS warm yellow top band (#FFCC00 -> #F5B800) for v < -0.37
+    let hdr_cov = ios_aa(v - (-0.37f32), aa)
+    if hdr_cov > 0.001f32 {
+        let ht = ios_clamp01((v + 1.0f32) / 0.63f32)
+        let yel = ios_mix_rgb(ios_rgb(255.0f32, 214.0f32, 10.0f32), ios_rgb(244.0f32, 180.0f32, 0.0f32), ht)
+        col = ios_over(col, yel, hdr_cov)
+    }
+
+    // Crisp amber divider edge right at v = -0.37
+    let d_div = abs_f32(v - (-0.37f32)) - 0.012f32
+    col = ios_over(col, ios_rgba(202.0f32, 146.0f32, 0.0f32, 0.72f32), ios_aa(d_div, aa))
+
+    // Dotted tear-off perforation line at v = -0.27
+    if abs_f32(v - (-0.27f32)) < 0.06f32 && abs_f32(u) < 0.88f32 {
+        let period = 0.13f32
+        let u_cell = u - std.f32.round(u / period) * period
+        let d_dot = sdf_circle(u_cell, v, 0.0f32, -0.27f32, 0.022f32)
+        col = ios_over(col, ios_rgba(182.0f32, 184.0f32, 192.0f32, 0.85f32), ios_aa(d_dot, aa))
+    }
+
+    // Clean light-gray horizontal ruled lines
+    let d_r1 = abs_f32(v - 0.00f32) - 0.015f32
+    let d_r2 = abs_f32(v - 0.30f32) - 0.015f32
+    let d_r3 = abs_f32(v - 0.60f32) - 0.015f32
+    let d_rules = min_f32(d_r1, min_f32(d_r2, d_r3))
+    col = ios_over(col, ios_rgb(214.0f32, 216.0f32, 222.0f32), ios_aa(d_rules, aa))
+    col
+}
+
+// --- Icon 9: Health (Crisp white squircle + glossy coral-pink anatomical heart in upper-right) ---
+priv fn eval_icon_health(u: f32, v: f32, aa: f32) -> IosRgba {
+    let ty = ios_clamp01((v + 1.0f32) * 0.5f32)
+    let col = ios_mix_rgb(ios_rgb(255.0f32, 255.0f32, 255.0f32), ios_rgb(245.0f32, 246.0f32, 251.0f32), ty)
+
+    let hcx = 0.24f32
+    let hcy = -0.18f32
+    let hsc = 0.68f32
+
+    // Delicate pink ambient shadow beneath heart
+    let d_hsh = ios_sdf_heart(u, v, hcx, hcy + 0.045f32, hsc)
+    col = ios_over(col, ios_rgba(255.0f32, 45.0f32, 85.0f32, 0.18f32), ios_aa(d_hsh, aa * 4.0f32))
+
+    // Smooth glossy coral-pink/red heart (#FF5E7E -> #FF2D55)
+    let d_h = ios_sdf_heart(u, v, hcx, hcy, hsc)
+    let h_cov = ios_aa(d_h, aa)
+    if h_cov > 0.001f32 {
+        let ht = ios_clamp01((v - (hcy - 0.36f32)) / 0.72f32)
+        let h_col = ios_mix_rgb(ios_rgb(255.0f32, 98.0f32, 128.0f32), ios_rgb(248.0f32, 34.0f32, 74.0f32), ht)
+        // Soft specular sheen on upper-left lobe
+        let gdx = u - (hcx - 0.14f32)
+        let gdy = v - (hcy - 0.16f32)
+        let gloss = ios_fast_gauss((gdx * gdx + gdy * gdy) * 38.0f32) * 0.32f32
+        h_col = ios_over(h_col, ios_rgba(255.0f32, 232.0f32, 238.0f32, gloss), 1.0f32)
+        col = ios_over(col, h_col, h_cov)
+    }
+    col
+}
+
+// --- Icon 10: App Store (Cerulean-to-cobalt gradient + white overlapping rounded-capsule "A") ---
+priv fn eval_icon_appstore(u: f32, v: f32, aa: f32) -> IosRgba {
+    let ty = ios_clamp01((v + 1.0f32) * 0.5f32)
+    let col = ios_mix_rgb(ios_rgb(26.0f32, 192.0f32, 255.0f32), ios_rgb(24.0f32, 107.0f32, 242.0f32), ty)
+
+    let r_bar = 0.082f32
+    let gap = 0.044f32
+
+    // Three rounded-capsule strokes forming the Apple App Store "A"
+    let d_left = sdf_segment(u, v, -0.44f32, 0.48f32, 0.07f32, -0.50f32, r_bar)
+    let d_right = sdf_segment(u, v, -0.07f32, -0.50f32, 0.44f32, 0.48f32, r_bar)
+    let d_horiz = sdf_segment(u, v, -0.56f32, 0.21f32, 0.56f32, 0.21f32, r_bar)
+
+    // Signature Apple weave cuts:
+    // - Horizontal bar breaks cleanly before crossing under right leg
+    // - Left leg breaks cleanly before crossing under horizontal bar (lower portion)
+    let d_horiz_cut = max_f32(d_horiz, 0.0f32 - (d_right - gap))
+    let d_left_cut = if v > 0.12f32 {
+        max_f32(d_left, 0.0f32 - (d_horiz - gap))
+    } else {
+        d_left
+    }
+    let d_a = min_f32(d_right, min_f32(d_horiz_cut, d_left_cut))
+
+    // Soft elevation shadow
+    let d_sh = min_f32(
+        sdf_segment(u, v, -0.44f32, 0.52f32, 0.07f32, -0.46f32, r_bar),
+        min_f32(
+            sdf_segment(u, v, -0.07f32, -0.46f32, 0.44f32, 0.52f32, r_bar),
+            sdf_segment(u, v, -0.56f32, 0.25f32, 0.56f32, 0.25f32, r_bar),
+        ),
+    )
+    col = ios_over(col, ios_rgba(10.0f32, 54.0f32, 148.0f32, 0.22f32), ios_aa(d_sh, aa * 2.8f32))
+    col = ios_over(col, ios_rgb(255.0f32, 255.0f32, 255.0f32), ios_aa(d_a, aa))
+    col
+}
+
+// --- Icon 11: Calculator (Dark graphite + top LCD strip + 3x3 circular keypad w/ orange column) ---
+priv fn eval_icon_calculator(u: f32, v: f32, aa: f32) -> IosRgba {
+    let ty = ios_clamp01((v + 1.0f32) * 0.5f32)
+    let col = ios_mix_rgb(ios_rgb(38.0f32, 38.0f32, 42.0f32), ios_rgb(22.0f32, 22.0f32, 25.0f32), ty)
+
+    // Mini dark recessed LCD display strip at top
+    let d_lcd = sdf_round_box(u, v, 0.0f32, -0.58f32, 0.66f32, 0.14f32, 0.07f32)
+    col = ios_over(col, ios_rgb(12.0f32, 12.0f32, 15.0f32), ios_aa(d_lcd, aa))
+    // Crisp right-aligned bright digit accent bar inside LCD
+    let d_dig = sdf_segment(u, v, 0.26f32, -0.58f32, 0.54f32, -0.58f32, 0.030f32)
+    col = ios_over(col, ios_rgba(235.0f32, 238.0f32, 245.0f32, 0.85f32), ios_aa(d_dig, aa))
+
+    // Crisp 3x3 circular keypad grid:
+    // Columns: -0.44, 0.0, +0.44; Rows: -0.14, +0.23, +0.60; radius = 0.155
+    let br = 0.155f32
+    let light_gray = ios_rgb(166.0f32, 166.0f32, 172.0f32)
+    let dark_gray = ios_rgb(66.0f32, 66.0f32, 72.0f32)
+    let orange = ios_rgb(255.0f32, 159.0f32, 10.0f32)
+
+    // Top row: light gray, light gray, orange
+    col = ios_over(col, light_gray, ios_aa(sdf_circle(u, v, -0.44f32, -0.14f32, br), aa))
+    col = ios_over(col, light_gray, ios_aa(sdf_circle(u, v, 0.0f32, -0.14f32, br), aa))
+    col = ios_over(col, orange, ios_aa(sdf_circle(u, v, 0.44f32, -0.14f32, br), aa))
+
+    // Middle row: dark gray, dark gray, orange
+    col = ios_over(col, dark_gray, ios_aa(sdf_circle(u, v, -0.44f32, 0.23f32, br), aa))
+    col = ios_over(col, dark_gray, ios_aa(sdf_circle(u, v, 0.0f32, 0.23f32, br), aa))
+    col = ios_over(col, orange, ios_aa(sdf_circle(u, v, 0.44f32, 0.23f32, br), aa))
+
+    // Bottom row: dark gray, dark gray, orange
+    col = ios_over(col, dark_gray, ios_aa(sdf_circle(u, v, -0.44f32, 0.60f32, br), aa))
+    col = ios_over(col, dark_gray, ios_aa(sdf_circle(u, v, 0.0f32, 0.60f32, br), aa))
+    col = ios_over(col, orange, ios_aa(sdf_circle(u, v, 0.44f32, 0.60f32, br), aa))
+
+    // Crisp miniature operator glyphs on the right orange column (+, -, =)
+    let d_plus = min_f32(
+        sdf_segment(u, v, 0.37f32, -0.14f32, 0.51f32, -0.14f32, 0.018f32),
+        sdf_segment(u, v, 0.44f32, -0.21f32, 0.44f32, -0.07f32, 0.018f32),
+    )
+    let d_minus = sdf_segment(u, v, 0.37f32, 0.23f32, 0.51f32, 0.23f32, 0.018f32)
+    let d_eq = min_f32(
+        sdf_segment(u, v, 0.37f32, 0.56f32, 0.51f32, 0.56f32, 0.017f32),
+        sdf_segment(u, v, 0.37f32, 0.64f32, 0.51f32, 0.64f32, 0.017f32),
+    )
+    let d_ops = min_f32(d_plus, min_f32(d_minus, d_eq))
+    col = ios_over(col, ios_rgb(255.0f32, 255.0f32, 255.0f32), ios_aa(d_ops, aa))
+    col
+}
+
+// --- Icon 12: Settings (Brushed titanium metallic + recessed ring + 12-tooth silver gear) ---
+priv fn eval_icon_settings(u: f32, v: f32, aa: f32) -> IosRgba {
+    let ty = ios_clamp01((v + 1.0f32) * 0.5f32)
+    let col = ios_mix_rgb(ios_rgb(220.0f32, 224.0f32, 230.0f32), ios_rgb(138.0f32, 143.0f32, 152.0f32), ty)
+
+    let r = std.f32.sqrt(u * u + v * v)
+    let ang = std.f32.atan2(v, u)
+
+    // Recessed dark circular housing ring (r = 0.80)
+    let d_well = r - 0.80f32
+    let well_col = ios_mix_rgb(ios_rgb(44.0f32, 47.0f32, 54.0f32), ios_rgb(70.0f32, 74.0f32, 82.0f32), ty)
+    col = ios_over(col, well_col, ios_aa(d_well, aa))
+
+    // 12-tooth precision machined silver gear folded around 12 sectors (30 deg each)
+    let step12 = std.f32.PI / 6.0f32
+    let sec12 = std.f32.round(ang / step12)
+    let a12 = ang - sec12 * step12
+    let gx12 = r * std.f32.cos(a12)
+    let gy12 = abs_f32(r * std.f32.sin(a12))
+    let d_tooth = sdf_round_box(gx12, gy12, 0.65f32, 0.0f32, 0.11f32, 0.052f32, 0.018f32)
+    let d_outer_ring = max_f32(min_f32(r - 0.60f32, d_tooth), 0.43f32 - r)
+
+    // 3 precision radial spokes (at -90, 30, 150 deg)
+    let step3 = std.f32.TAU / 3.0f32
+    let ang3 = ang + std.f32.HALF_PI
+    let sec3 = std.f32.round(ang3 / step3)
+    let a3 = ang3 - sec3 * step3
+    let spx = r * std.f32.cos(a3)
+    let spy = abs_f32(r * std.f32.sin(a3))
+    let d_spokes = sdf_segment(spx, spy, 0.20f32, 0.0f32, 0.48f32, 0.0f32, 0.050f32)
+
+    // Central brushed hub ring
+    let d_hub = max_f32(r - 0.26f32, 0.125f32 - r)
+    let d_gear = min_f32(d_outer_ring, min_f32(d_spokes, d_hub))
+
+    let gear_col = ios_mix_rgb(ios_rgb(236.0f32, 239.0f32, 245.0f32), ios_rgb(176.0f32, 182.0f32, 192.0f32), ty)
+    col = ios_over(col, gear_col, ios_aa(d_gear, aa))
+
+    // Precision inner machined circle bevel accent
+    let d_bevel = abs_f32(r - 0.515f32) - 0.014f32
+    col = ios_over(col, ios_rgba(92.0f32, 98.0f32, 110.0f32, 0.65f32), ios_aa(d_bevel, aa))
+    col
+}
+
+// --- Icon 13: Files (Crisp white squircle + layered two-tone iOS blue folder tab & body) ---
+priv fn eval_icon_files(u: f32, v: f32, aa: f32) -> IosRgba {
+    let ty = ios_clamp01((v + 1.0f32) * 0.5f32)
+    let col = ios_mix_rgb(ios_rgb(255.0f32, 255.0f32, 255.0f32), ios_rgb(244.0f32, 246.0f32, 252.0f32), ty)
+
+    // Back folder silhouette with upper-left tab
+    let d_back_main = sdf_round_box(u, v, 0.0f32, 0.08f32, 0.66f32, 0.42f32, 0.11f32)
+    let d_tab = sdf_round_box(u, v, -0.37f32, -0.34f32, 0.29f32, 0.18f32, 0.09f32)
+    let d_slope = sdf_triangle(u, v, -0.14f32, -0.50f32, 0.02f32, -0.32f32, -0.14f32, -0.32f32)
+    let d_back = min_f32(d_back_main, min_f32(d_tab, d_slope))
+
+    // Ambient shadow under folder
+    let d_fsh = sdf_round_box(u, v, 0.0f32, 0.16f32, 0.66f32, 0.38f32, 0.12f32)
+    col = ios_over(col, ios_rgba(0.0f32, 64.0f32, 168.0f32, 0.18f32), ios_aa(d_fsh, aa * 3.5f32))
+
+    // Deep vibrant iOS Blue back plate (#007AFF -> #005FD4)
+    let bt = ios_clamp01((v + 0.52f32) / 0.96f32)
+    let back_col = ios_mix_rgb(ios_rgb(16.0f32, 134.0f32, 255.0f32), ios_rgb(0.0f32, 98.0f32, 224.0f32), bt)
+    col = ios_over(col, back_col, ios_aa(d_back, aa))
+
+    // Crisp subtle white sheet peeking between back plate and front flap
+    let d_sheet = sdf_round_box(u, v, 0.0f32, -0.18f32, 0.59f32, 0.06f32, 0.03f32)
+    col = ios_over(col, ios_rgba(255.0f32, 255.0f32, 255.0f32, 0.92f32), ios_aa(d_sheet, aa))
+
+    // Luminous two-tone front folder body (#5AC8FA -> #007AFF)
+    let d_front = sdf_round_box(u, v, 0.0f32, 0.17f32, 0.66f32, 0.35f32, 0.11f32)
+    let front_cov = ios_aa(d_front, aa)
+    if front_cov > 0.001f32 {
+        let ft = ios_clamp01((v + 0.18f32) / 0.70f32)
+        let front_col = ios_mix_rgb(ios_rgb(90.0f32, 200.0f32, 250.0f32), ios_rgb(0.0f32, 122.0f32, 255.0f32), ft)
+        // Delicate top edge highlight on front pocket
+        let top_hl = ios_clamp01(1.0f32 - abs_f32(v - (-0.165f32)) / 0.035f32) * 0.35f32
+        front_col = ios_over(front_col, ios_rgba(255.0f32, 255.0f32, 255.0f32, top_hl), 1.0f32)
+        col = ios_over(col, front_col, front_cov)
+    }
+    col
+}
+
+// --- Icon 14: Phone (Emerald-lime gradient + unmistakable white curved telephone handset) ---
+priv fn eval_icon_phone(u: f32, v: f32, aa: f32) -> IosRgba {
+    let ty = ios_clamp01((v + 1.0f32) * 0.5f32)
+    let col = ios_mix_rgb(ios_rgb(101.0f32, 245.0f32, 119.0f32), ios_rgb(10.0f32, 199.0f32, 66.0f32), ty)
+
+    // Rotate into handset local frame:
+    // lx along top-left (-0.5) to bottom-right (+0.5); ly positive toward bottom-left (outer bow)
+    let inv_s2 = 0.70710678f32
+    let lx = (u + v) * inv_s2
+    let ly = (v - u) * inv_s2
+
+    // Curved handle bridge arc bulging cleanly toward +ly
+    let d_arc = ios_sdf_arc(lx, ly, 0.0f32, -0.34f32, 0.56f32, std.f32.HALF_PI, 0.94f32, 0.108f32)
+    // Rounded upper-left earpiece & lower-right mouthpiece blocks
+    let d_ear = sdf_round_box(lx, ly, -0.45f32, -0.05f32, 0.145f32, 0.175f32, 0.088f32)
+    let d_mouth = sdf_round_box(lx, ly, 0.45f32, -0.05f32, 0.145f32, 0.175f32, 0.088f32)
+    let d_handset = ios_smin(d_arc, min_f32(d_ear, d_mouth), 0.10f32)
+
+    // Subtle soft emerald shadow
+    let lx_s = (u + (v - 0.045f32)) * inv_s2
+    let ly_s = ((v - 0.045f32) - u) * inv_s2
+    let d_sh = ios_smin(
+        ios_sdf_arc(lx_s, ly_s, 0.0f32, -0.34f32, 0.56f32, std.f32.HALF_PI, 0.94f32, 0.108f32),
+        min_f32(
+            sdf_round_box(lx_s, ly_s, -0.45f32, -0.05f32, 0.145f32, 0.175f32, 0.088f32),
+            sdf_round_box(lx_s, ly_s, 0.45f32, -0.05f32, 0.145f32, 0.175f32, 0.088f32),
+        ),
+        0.10f32,
+    )
+    col = ios_over(col, ios_rgba(4.0f32, 118.0f32, 34.0f32, 0.22f32), ios_aa(d_sh, aa * 2.8f32))
+    col = ios_over(col, ios_rgb(255.0f32, 255.0f32, 255.0f32), ios_aa(d_handset, aa))
+    col
+}
+
+// --- Icon 15: Safari (White squircle, blue compass dial, tick ring, diagonal red & white needle) ---
+priv fn eval_icon_safari(u: f32, v: f32, aa: f32) -> IosRgba {
+    let ty = ios_clamp01((v + 1.0f32) * 0.5f32)
+    let col = ios_mix_rgb(ios_rgb(255.0f32, 255.0f32, 255.0f32), ios_rgb(244.0f32, 246.0f32, 252.0f32), ty)
+
+    let r = std.f32.sqrt(u * u + v * v)
+    let dial_cov = ios_aa(r - 0.81f32, aa)
+    if dial_cov > 0.001f32 {
+        let dt = ios_clamp01((v + 0.81f32) / 1.62f32)
+        let dial = ios_mix_rgb(ios_rgb(28.0f32, 200.0f32, 255.0f32), ios_rgb(27.0f32, 110.0f32, 243.0f32), dt)
+
+        // Radial compass degree tick ring (36 ticks alternating long/short)
+        if r > 0.55f32 && r < 0.77f32 {
+            let ang = std.f32.atan2(v, u)
+            let step = std.f32.TAU / 36.0f32
+            let sec = std.f32.round(ang / step)
+            let la = ang - sec * step
+            let tx = r * std.f32.cos(la)
+            let ty_r = abs_f32(r * std.f32.sin(la))
+            let is_long = ((sec.to_i32() % 2i32) == 0i32)
+            let t_in = if is_long { 0.61f32 } else { 0.665f32 }
+            let d_tk = sdf_segment(tx, ty_r, t_in, 0.0f32, 0.745f32, 0.0f32, 0.011f32)
+            dial = ios_over(dial, ios_rgba(255.0f32, 255.0f32, 255.0f32, 0.82f32), ios_aa(d_tk, aa))
+        }
+
+        // Diagonal compass needle rotated +45 deg (nx points NE top-right, ny perpendicular)
+        let inv_s2 = 0.70710678f32
+        let nx = (u - v) * inv_s2
+        let ny = (u + v) * inv_s2
+
+        // Needle drop shadow
+        let sx = (u - (v - 0.045f32)) * inv_s2
+        let sy = (u + (v - 0.045f32)) * inv_s2
+        let d_nsh = min_f32(
+            sdf_triangle(sx, sy, 0.68f32, 0.0f32, 0.0f32, 0.135f32, 0.0f32, -0.135f32),
+            sdf_triangle(sx, sy, -0.68f32, 0.0f32, 0.0f32, -0.135f32, 0.0f32, 0.135f32),
+        )
+        dial = ios_over(dial, ios_rgba(8.0f32, 34.0f32, 92.0f32, 0.30f32), ios_aa(d_nsh, aa * 2.5f32))
+
+        // Red NE needle half (#FF3B30 with subtle 3D facet shading)
+        let d_red = sdf_triangle(nx, ny, 0.68f32, 0.0f32, 0.0f32, 0.135f32, 0.0f32, -0.135f32)
+        let red_col = if ny < 0.0f32 {
+            ios_rgb(255.0f32, 70.0f32, 58.0f32)
+        } else {
+            ios_rgb(228.0f32, 40.0f32, 32.0f32)
+        }
+        dial = ios_over(dial, red_col, ios_aa(d_red, aa))
+
+        // White SW needle half (#FFFFFF with subtle 3D facet shading)
+        let d_wht = sdf_triangle(nx, ny, -0.68f32, 0.0f32, 0.0f32, -0.135f32, 0.0f32, 0.135f32)
+        let wht_col = if ny < 0.0f32 {
+            ios_rgb(255.0f32, 255.0f32, 255.0f32)
+        } else {
+            ios_rgb(224.0f32, 230.0f32, 240.0f32)
+        }
+        dial = ios_over(dial, wht_col, ios_aa(d_wht, aa))
+
+        // Center silver compass pivot pin
+        dial = ios_over(dial, ios_rgb(212.0f32, 218.0f32, 228.0f32), ios_aa(r - 0.042f32, aa))
+        col = ios_over(col, dial, dial_cov)
+    }
+    col
+}
+
+// --- Icon 16: Messages (Emerald-lime gradient + white oval speech bubble + bottom-left tail) ---
+priv fn eval_icon_messages(u: f32, v: f32, aa: f32) -> IosRgba {
+    let ty = ios_clamp01((v + 1.0f32) * 0.5f32)
+    let col = ios_mix_rgb(ios_rgb(101.0f32, 245.0f32, 119.0f32), ios_rgb(10.0f32, 199.0f32, 66.0f32), ty)
+
+    let d_oval = ios_sdf_ellipse(u, v, 0.0f32, -0.05f32, 0.65f32, 0.51f32, 0.0f32)
+    // Sleek curved bottom-left speech tail
+    let d_tail_raw = sdf_triangle(u, v, -0.44f32, 0.28f32, -0.11f32, 0.42f32, -0.56f32, 0.58f32)
+    let d_tail_cut = sdf_circle(u, v, -0.57f32, 0.36f32, 0.175f32)
+    let d_tail = max_f32(d_tail_raw - 0.022f32, 0.0f32 - d_tail_cut)
+    let d_bubble = min_f32(d_oval, d_tail)
+
+    // Soft ambient shadow
+    let d_sh = ios_sdf_ellipse(u, v, 0.0f32, -0.005f32, 0.65f32, 0.51f32, 0.0f32)
+    col = ios_over(col, ios_rgba(4.0f32, 118.0f32, 34.0f32, 0.22f32), ios_aa(d_sh, aa * 3.0f32))
+    col = ios_over(col, ios_rgb(255.0f32, 255.0f32, 255.0f32), ios_aa(d_bubble, aa))
+    col
+}
+
+// --- Icon 17: Music (Rose-crimson gradient + crisp white double-eighth beamed musical note) ---
+priv fn eval_icon_music(u: f32, v: f32, aa: f32) -> IosRgba {
+    let ty = ios_clamp01((v + 1.0f32) * 0.5f32)
+    let col = ios_mix_rgb(ios_rgb(252.0f32, 92.0f32, 125.0f32), ios_rgb(250.0f32, 35.0f32, 59.0f32), ty)
+
+    // Two tilted oval noteheads
+    let d_n1 = ios_sdf_ellipse(u, v, -0.34f32, 0.41f32, 0.175f32, 0.128f32, -0.28f32)
+    let d_n2 = ios_sdf_ellipse(u, v, 0.27f32, 0.29f32, 0.175f32, 0.128f32, -0.28f32)
+
+    // Two crisp vertical stems rising from right side of each notehead
+    let d_s1 = sdf_segment(u, v, -0.195f32, 0.37f32, -0.195f32, -0.34f32, 0.048f32)
+    let d_s2 = sdf_segment(u, v, 0.415f32, 0.25f32, 0.415f32, -0.46f32, 0.048f32)
+
+    // Slanted top beam joining (-0.195, -0.35) to (+0.415, -0.47) as thick slanted parallelogram
+    let d_b1 = sdf_triangle(u, v, -0.243f32, -0.42f32, 0.463f32, -0.55f32, 0.463f32, -0.35f32)
+    let d_b2 = sdf_triangle(u, v, -0.243f32, -0.42f32, 0.463f32, -0.35f32, -0.243f32, -0.22f32)
+    let d_beam = min_f32(d_b1, d_b2) - 0.015f32
+
+    let d_note = min_f32(min_f32(d_n1, d_n2), min_f32(min_f32(d_s1, d_s2), d_beam))
+
+    // Subtle crimson elevation shadow
+    let d_sh = min_f32(
+        ios_sdf_ellipse(u, v, -0.34f32, 0.455f32, 0.175f32, 0.128f32, -0.28f32),
+        ios_sdf_ellipse(u, v, 0.27f32, 0.335f32, 0.175f32, 0.128f32, -0.28f32),
+    )
+    col = ios_over(col, ios_rgba(148.0f32, 8.0f32, 32.0f32, 0.24f32), ios_aa(d_sh, aa * 2.8f32))
+    col = ios_over(col, ios_rgb(255.0f32, 255.0f32, 255.0f32), ios_aa(d_note, aa))
+    col
+}
+
+// --- Icon 18a: ARM64 Silicon Chip (Indigo-violet-blue gradient + luminous CPU chip emblem) ---
+priv fn eval_icon_arm64(u: f32, v: f32, aa: f32) -> IosRgba {
+    let t = ios_clamp01((u + v + 2.0f32) * 0.25f32)
+    let col = ios_mix_rgb(ios_rgb(88.0f32, 86.0f32, 214.0f32), ios_rgb(10.0f32, 132.0f32, 255.0f32), t)
+    let glow = ios_fast_gauss((u * u + v * v) * 3.2f32) * 0.30f32
+    col = ios_over(col, ios_rgba(110.0f32, 224.0f32, 255.0f32, glow), 1.0f32)
+
+    // Symmetric pins on all 4 sides
+    let au = abs_f32(u)
+    let av = abs_f32(v)
+    let d_p1 = sdf_segment(au, av, 0.15f32, 0.46f32, 0.15f32, 0.66f32, 0.036f32)
+    let d_p2 = sdf_segment(au, av, 0.34f32, 0.46f32, 0.34f32, 0.66f32, 0.036f32)
+    let d_p3 = sdf_segment(au, av, 0.46f32, 0.15f32, 0.66f32, 0.15f32, 0.036f32)
+    let d_p4 = sdf_segment(au, av, 0.46f32, 0.34f32, 0.66f32, 0.34f32, 0.036f32)
+    let d_pins = min_f32(min_f32(d_p1, d_p2), min_f32(d_p3, d_p4))
+    col = ios_over(col, ios_rgba(220.0f32, 240.0f32, 255.0f32, 0.92f32), ios_aa(d_pins, aa))
+
+    // Main silicon die package
+    let d_die = sdf_round_box(u, v, 0.0f32, 0.0f32, 0.46f32, 0.46f32, 0.11f32)
+    col = ios_over(col, ios_rgb(245.0f32, 248.0f32, 255.0f32), ios_aa(d_die, aa))
+
+    // Inner dark metallic silicon core + glowing cyan micro-die
+    let d_core_bg = sdf_round_box(u, v, 0.0f32, 0.0f32, 0.33f32, 0.33f32, 0.065f32)
+    col = ios_over(col, ios_rgb(36.0f32, 52.0f32, 134.0f32), ios_aa(d_core_bg, aa))
+    let d_core_in = sdf_round_box(u, v, 0.0f32, 0.0f32, 0.16f32, 0.16f32, 0.04f32)
+    col = ios_over(col, ios_rgb(104.0f32, 224.0f32, 255.0f32), ios_aa(d_core_in, aa))
+    col
+}
+
+// --- Icon 18b: SwiftPulse / fallback (Indigo-violet-blue gradient + luminous lightning wing) ---
+priv fn eval_icon_swiftpulse(u: f32, v: f32, aa: f32) -> IosRgba {
+    let t = ios_clamp01((u * 0.45f32 + v * 0.85f32 + 1.3f32) / 2.6f32)
+    let col = ios_mix_rgb(ios_rgb(88.0f32, 86.0f32, 214.0f32), ios_rgb(10.0f32, 132.0f32, 255.0f32), t)
+
+    // Luminous cyan-violet radial pulse halo
+    let r = std.f32.sqrt(u * u + v * v)
+    let glow = ios_fast_gauss(r * r * 3.4f32) * 0.38f32
+    col = ios_over(col, ios_rgba(128.0f32, 226.0f32, 255.0f32, glow), 1.0f32)
+
+    // Subtle concentric pulse ring
+    let d_ring = abs_f32(r - 0.64f32) - 0.022f32
+    col = ios_over(col, ios_rgba(255.0f32, 255.0f32, 255.0f32, 0.24f32), ios_aa(d_ring, aa))
+
+    // Crisp luminous lightning / Swift wing bolt
+    let d_b1 = sdf_triangle(u, v, 0.14f32, -0.60f32, -0.34f32, 0.05f32, 0.04f32, 0.05f32)
+    let d_b2 = sdf_triangle(u, v, -0.14f32, 0.60f32, 0.34f32, -0.05f32, -0.04f32, -0.05f32)
+    let d_bolt = min_f32(d_b1, d_b2) - 0.018f32
+
+    // Soft shadow under bolt
+    let d_sh = min_f32(
+        sdf_triangle(u, v, 0.14f32, -0.55f32, -0.34f32, 0.10f32, 0.04f32, 0.10f32),
+        sdf_triangle(u, v, -0.14f32, 0.65f32, 0.34f32, 0.00f32, -0.04f32, 0.00f32),
+    )
+    col = ios_over(col, ios_rgba(18.0f32, 20.0f32, 92.0f32, 0.28f32), ios_aa(d_sh, aa * 2.8f32))
+
+    let bolt_cov = ios_aa(d_bolt, aa)
+    if bolt_cov > 0.001f32 {
+        let bt = ios_clamp01((v + 0.60f32) / 1.20f32)
+        let bcol = ios_mix_rgb(ios_rgb(255.0f32, 255.0f32, 255.0f32), ios_rgb(192.0f32, 240.0f32, 255.0f32), bt)
+        col = ios_over(col, bcol, bolt_cov)
+    }
+    col
+}
+
+// --- Icon 20: Counter (vibrant teal-emerald gradient + crisp white concentric ring + bold plus) ---
+priv fn eval_icon_counter(u: f32, v: f32, aa: f32) -> IosRgba {
+    let ty = ios_clamp01((v + 1.0f32) * 0.5f32)
+    let col = ios_mix_rgb(ios_rgb(32.0f32, 214.0f32, 186.0f32), ios_rgb(10.0f32, 138.0f32, 114.0f32), ty)
+    let r = std.f32.sqrt(u * u + v * v)
+    let glow = ios_fast_gauss(r * r * 2.2f32) * 0.22f32
+    col = ios_over(col, ios_rgba(180.0f32, 255.0f32, 240.0f32, glow), 1.0f32)
+
+    // Outer translucent white ring track + glowing active arc
+    let d_ring = abs_f32(r - 0.56f32) - 0.085f32
+    let ring_cov = ios_aa(d_ring, aa)
+    if ring_cov > 0.001f32 {
+        let is_active = !(u < -0.10f32 && v > 0.10f32)
+        let rcol = if is_active {
+            ios_rgba(255.0f32, 255.0f32, 255.0f32, 0.96f32)
+        } else {
+            ios_rgba(255.0f32, 255.0f32, 255.0f32, 0.28f32)
+        }
+        col = ios_over(col, rcol, ring_cov)
+    }
+
+    // Crisp white centered rounded plus (+) symbol
+    let d_h = ios_cont_rrect_sdf(u, v, 0.0f32, 0.0f32, 0.25f32, 0.068f32, 0.068f32)
+    let d_v = ios_cont_rrect_sdf(u, v, 0.0f32, 0.0f32, 0.068f32, 0.25f32, 0.068f32)
+    let plus_cov = ios_aa(min_f32(d_h, d_v), aa)
+    if plus_cov > 0.001f32 {
+        col = ios_over(col, ios_rgb(255.0f32, 255.0f32, 255.0f32), plus_cov)
+    }
+    col
+}
+
+priv fn eval_icon_pixel(kind: IosIconKind, u: f32, v: f32, aa: f32) -> IosRgba {
+    match kind {
+        .Calendar => eval_icon_calendar(u, v, aa)
+        .Photos => eval_icon_photos(u, v, aa)
+        .Camera => eval_icon_camera(u, v, aa)
+        .Mail => eval_icon_mail(u, v, aa)
+        .Clock => eval_icon_clock(u, v, aa)
+        .Maps => eval_icon_maps(u, v, aa)
+        .Weather => eval_icon_weather(u, v, aa)
+        .Notes => eval_icon_notes(u, v, aa)
+        .Health => eval_icon_health(u, v, aa)
+        .AppStore => eval_icon_appstore(u, v, aa)
+        .Calculator => eval_icon_calculator(u, v, aa)
+        .Settings => eval_icon_settings(u, v, aa)
+        .Files => eval_icon_files(u, v, aa)
+        .Phone => eval_icon_phone(u, v, aa)
+        .Safari => eval_icon_safari(u, v, aa)
+        .Messages => eval_icon_messages(u, v, aa)
+        .Music => eval_icon_music(u, v, aa)
+        .Arm64 => eval_icon_arm64(u, v, aa)
+        .SwiftPulse => eval_icon_swiftpulse(u, v, aa)
+        .Counter => eval_icon_counter(u, v, aa)
+    }
+}
+
+/// Render an Apple-grade iOS app icon clipped inside an exact continuous squircle (`|x|^4.6 + |y|^4.6 = 1`)
+/// with soft ambient contact shadow underneath and subtle top specular glass rim.
+pub fn draw_ios_app_icon(
+    mut pixels: Vec<u8>,
+    w: u32,
+    h: u32,
+    x: i32,
+    y: i32,
+    size: i32,
+    icon_id: str,
+) {
+    if w == 0u32 || h == 0u32 || size <= 0i32 {
+        return
+    }
+    let need = w.to_u64() * h.to_u64() * 4u64
+    if pixels.len() < need {
+        return
+    }
+
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    let kind = ios_parse_icon_kind(icon_id)
+    let sz_f = size.to_f32()
+    let half_s = sz_f * 0.5f32
+    let cx = x.to_f32() + half_s
+    let cy = y.to_f32() + half_s
+
+    // 1. Soft ambient contact + elevation drop shadow beneath squircle
+    let sh_spread = max_f32(5.0f32, sz_f * 0.14f32)
+    let sh_dy = max_f32(2.0f32, sz_f * 0.065f32)
+    let sh_pad = sh_spread.to_i32() + 4i32
+    let sx0 = max_i32(0i32, x - sh_pad)
+    let sy0 = max_i32(0i32, y - sh_pad / 2i32)
+    let sx1 = min_i32(wi, x + size + sh_pad)
+    let sy1 = min_i32(hi, y + size + sh_pad + sh_dy.to_i32())
+    let inv_sp = 1.0f32 / sh_spread
+
+    let sy = sy0
+    while sy < sy1 {
+        let pfy = sy.to_f32() + 0.5f32
+        let sx = sx0
+        while sx < sx1 {
+            let pfx = sx.to_f32() + 0.5f32
+            let d_main = squircle_sdf(pfx, pfy, cx, cy, half_s, half_s)
+            if d_main > -1.0f32 {
+                let d_sh = squircle_sdf(pfx, pfy, cx, cy + sh_dy, half_s * 0.94f32, half_s * 0.94f32)
+                if d_sh < sh_spread * 1.6f32 {
+                    let t = max_f32(d_sh, 0.0f32) * inv_sp
+                    let fall = ios_fast_gauss(t * t * 2.4f32)
+                    let out_mask = ios_clamp01((d_main + 1.0f32) * 0.65f32)
+                    let a = 0.28f32 * fall * out_mask
+                    if a > 0.004f32 {
+                        ios_blend_fcolor_buf(mut pixels, w, h, sx, sy, ios_rgba(4.0f32, 6.0f32, 14.0f32, a), 1.0f32)
+                    }
+                }
+            }
+            sx = sx + 1i32
+        }
+        sy = sy + 1i32
+    }
+
+    // 2. Render anti-aliased continuous squircle icon artwork + subtle top specular rim
+    let ix0 = max_i32(0i32, x - 2i32)
+    let iy0 = max_i32(0i32, y - 2i32)
+    let ix1 = min_i32(wi, x + size + 2i32)
+    let iy1 = min_i32(hi, y + size + 2i32)
+    let inv_half = 1.0f32 / max_f32(half_s, 1.0f32)
+    let aa_u = (2.0f32 / max_f32(sz_f, 1.0f32)) * 1.15f32
+
+    let py = iy0
+    while py < iy1 {
+        let pfy = py.to_f32() + 0.5f32
+        let v = (pfy - cy) * inv_half
+        let px = ix0
+        while px < ix1 {
+            let pfx = px.to_f32() + 0.5f32
+            let d_sq = squircle_sdf(pfx, pfy, cx, cy, half_s, half_s)
+            let sq_cov = ios_aa(d_sq, 1.15f32)
+            if sq_cov > 0.001f32 {
+                let u = (pfx - cx) * inv_half
+                let col = eval_icon_pixel(kind, u, v, aa_u)
+
+                // Subtle iOS 27 inner top specular highlight rim & hairline edge definition
+                if d_sq > -2.4f32 {
+                    let rim = ios_clamp01(1.0f32 - abs_f32(d_sq + 0.9f32) / 1.15f32)
+                    if rim > 0.01f32 {
+                        let top_k = ios_clamp01((0.0f32 - v) * 1.25f32)
+                        let bot_k = ios_clamp01(v * 1.15f32)
+                        col = ios_over(col, ios_rgba(255.0f32, 255.0f32, 255.0f32, rim * (0.06f32 + 0.16f32 * top_k)), 1.0f32)
+                        col = ios_over(col, ios_rgba(0.0f32, 0.0f32, 0.0f32, rim * 0.07f32 * bot_k), 1.0f32)
+                    }
+                }
+
+                ios_blend_fcolor_buf(mut pixels, w, h, px, py, col, sq_cov)
+            }
+            px = px + 1i32
+        }
+        py = py + 1i32
+    }
+}
+
+// ============================================================================
+// 4. Photorealistic iPhone 17 Pro Natural Titanium Hardware Frame
+// ============================================================================
+
+/// Evaluate a physical brushed-titanium button protruding along the left or right chassis edge.
+priv fn ios_eval_side_button(
+    pfx: f32,
+    pfy: f32,
+    bx_center: f32,
+    by_top: f32,
+    by_bot: f32,
+    half_w: f32,
+    is_left: bool,
+) -> (f32, IosRgba) {
+    let cy = (by_top + by_bot) * 0.5f32
+    let hh = max_f32((by_bot - by_top) * 0.5f32, 1.0f32)
+    let r = min_f32(half_w * 0.85f32, hh * 0.45f32)
+    let d = sdf_round_box(pfx, pfy, bx_center, cy, half_w, hh, r)
+    // Vertical metallic cylindrical shading (bright top chamfer -> warm natural titanium -> dark underside)
+    let tv = ios_clamp01((pfy - by_top) / max_f32(by_bot - by_top, 1.0f32))
+    let th = ios_clamp01((pfx - (bx_center - half_w)) / max_f32(2.0f32 * half_w, 1.0f32))
+    let edge_lit = if is_left { 1.0f32 - th } else { th }
+    let end_lit = ios_smoothstep(0.0f32, 0.12f32, tv) * (1.0f32 - ios_smoothstep(0.88f32, 1.0f32, tv))
+    let spec = (1.0f32 - ios_smoothstep(0.0f32, 0.16f32, tv)) * 36.0f32
+    let shade = 0.72f32 + 0.28f32 * end_lit + 0.14f32 * edge_lit
+    let col = ios_rgb(
+        clamp_f32(182.0f32 * shade + spec, 0.0f32, 255.0f32),
+        clamp_f32(177.0f32 * shade + spec, 0.0f32, 255.0f32),
+        clamp_f32(169.0f32 * shade + spec, 0.0f32, 255.0f32),
+    )
+    (d, col)
+}
+
+/// Wrap any rendered iPhone display (`screen_w x screen_h` RGBA8) inside a studio presentation
+/// iPhone 17 Pro Natural Titanium hardware frame with brushed metallic rail, antenna breaks,
+/// sculpted physical side buttons (Action, Vol+, Vol-, Side Power, Camera Control),
+/// glossy jet-black OLED bezel, and soft diffused studio drop shadow.
+pub fn wrap_in_iphone_frame(
+    screen_pixels: [u8],
+    screen_w: u32,
+    screen_h: u32,
+    corner_radius_px: f32,
+) -> (u32, u32, Vec<u8>) {
+    if screen_w == 0u32 || screen_h == 0u32 {
+        return (0u32, 0u32, std.Vec.zeroed_u8(0u64))
+    }
+    let scr_need = screen_w.to_u64() * screen_h.to_u64() * 4u64
+    let has_valid_src = screen_pixels.len() >= scr_need
+
+    // Proportional Apple iPhone 17 Pro hardware geometry (calibrated at 804x1748)
+    let sc = max_f32(screen_w.to_f32() / 804.0f32, 0.22f32)
+    let bezel_px = max_i32(4i32, (18.0f32 * sc + 0.5f32).to_i32())
+    let rail_px = max_i32(3i32, (14.0f32 * sc + 0.5f32).to_i32())
+    let margin_x = max_i32(18i32, (72.0f32 * sc + 0.5f32).to_i32())
+    let margin_y = max_i32(18i32, (64.0f32 * sc + 0.5f32).to_i32())
+
+    let pad_x = margin_x + rail_px + bezel_px
+    let pad_y = margin_y + rail_px + bezel_px
+    let out_w = screen_w + (pad_x * 2i32).to_u32()
+    let out_h = screen_h + (pad_y * 2i32).to_u32()
+    let out = std.Vec.zeroed_u8(out_w.to_u64() * out_h.to_u64() * 4u64)
+
+    let sw_i = screen_w.to_i32()
+    let sh_i = screen_h.to_i32()
+    let ow_i = out_w.to_i32()
+    let oh_i = out_h.to_i32()
+    let ow_u = out_w.to_u64()
+    let sw_u = screen_w.to_u64()
+
+    let cx = out_w.to_f32() * 0.5f32
+    let cy = out_h.to_f32() * 0.5f32
+    let scr_hw = screen_w.to_f32() * 0.5f32
+    let scr_hh = screen_h.to_f32() * 0.5f32
+    let bez_hw = scr_hw + bezel_px.to_f32()
+    let bez_hh = scr_hh + bezel_px.to_f32()
+    let chs_hw = bez_hw + rail_px.to_f32()
+    let chs_hh = bez_hh + rail_px.to_f32()
+
+    let scr_r = clamp_f32(corner_radius_px, 0.0f32, min_f32(scr_hw, scr_hh))
+    let bez_r = scr_r + bezel_px.to_f32()
+    let chs_r = bez_r + rail_px.to_f32()
+
+    // Interior rectangular fast-copy bounds (pixels strictly inside active screen away from rounded corners)
+    let cr_ceil = std.f32.ceil(scr_r).to_i32() + 3i32
+    let fast_x0 = pad_x + 2i32
+    let fast_x1 = pad_x + sw_i - 2i32
+    let fast_y0 = pad_y + cr_ceil
+    let fast_y1 = pad_y + sh_i - cr_ceil
+
+    // Physical button vertical spans relative to outer chassis height
+    let chs_top = cy - chs_hh
+    let chs_h = chs_hh * 2.0f32
+    let btn_ext = max_f32(2.5f32, 6.0f32 * sc)
+    let btn_hw = btn_ext * 0.65f32
+    let left_btn_x = cx - chs_hw - btn_ext * 0.38f32
+    let right_btn_x = cx + chs_hw + btn_ext * 0.38f32
+
+    let act_y0 = chs_top + chs_h * 0.175f32
+    let act_y1 = chs_top + chs_h * 0.215f32
+    let vup_y0 = chs_top + chs_h * 0.248f32
+    let vup_y1 = chs_top + chs_h * 0.324f32
+    let vdn_y0 = chs_top + chs_h * 0.342f32
+    let vdn_y1 = chs_top + chs_h * 0.418f32
+    let pwr_y0 = chs_top + chs_h * 0.265f32
+    let pwr_y1 = chs_top + chs_h * 0.378f32
+    let cam_y0 = chs_top + chs_h * 0.660f32
+    let cam_y1 = chs_top + chs_h * 0.742f32
+
+    // Antenna break centers on left/right rails
+    let ant_top_y = pad_y.to_f32() + max_f32(scr_r * 0.68f32, 14.0f32 * sc)
+    let ant_bot_y = (pad_y + sh_i).to_f32() - max_f32(scr_r * 0.68f32, 14.0f32 * sc)
+    let ant_half = max_f32(2.0f32, 4.5f32 * sc)
+    let ant_top_x = cx + chs_hw * 0.42f32
+
+    // Subtle earpiece speaker slit centered in top bezel above active screen
+    let ear_y = pad_y.to_f32() - bezel_px.to_f32() * 0.52f32
+    let ear_hw = max_f32(8.0f32, 34.0f32 * sc)
+    let ear_hh = max_f32(1.2f32, 2.2f32 * sc)
+
+    let sh_spread = max_f32(14.0f32, 48.0f32 * sc)
+    let sh_dy = max_f32(4.0f32, 18.0f32 * sc)
+    let inv_sh = 1.0f32 / sh_spread
+    let inv_ow = 1.0f32 / max_f32(out_w.to_f32(), 1.0f32)
+    let inv_oh = 1.0f32 / max_f32(out_h.to_f32(), 1.0f32)
+    let rail_f = max_f32(rail_px.to_f32(), 1.0f32)
+
+    let py = 0i32
+    while py < oh_i {
+        let pfy = py.to_f32() + 0.5f32
+        let dst_row = py.to_u64() * ow_u
+        let in_fast_y = (py >= fast_y0 && py < fast_y1)
+        let vn = (pfy * inv_oh - 0.5f32) * 2.0f32
+        let vn2 = vn * vn
+
+        let px = 0i32
+        while px < ow_i {
+            // Fast path: interior rectangular core of OLED screen copies directly
+            if in_fast_y && px >= fast_x0 && px < fast_x1 {
+                let didx = (dst_row + px.to_u64()) * 4u64
+                if has_valid_src {
+                    let sidx = ((py - pad_y).to_u64() * sw_u + (px - pad_x).to_u64()) * 4u64
+                    out[didx] = screen_pixels[sidx]
+                    out[didx + 1u64] = screen_pixels[sidx + 1u64]
+                    out[didx + 2u64] = screen_pixels[sidx + 2u64]
+                    out[didx + 3u64] = 255u8
+                } else {
+                    out[didx] = 8u8
+                    out[didx + 1u64] = 8u8
+                    out[didx + 2u64] = 10u8
+                    out[didx + 3u64] = 255u8
+                }
+                px = px + 1i32
+            } else {
+                let pfx = px.to_f32() + 0.5f32
+
+                // 1. Dark studio canvas backdrop with soft radial spotlight
+                let un = (pfx * inv_ow - 0.5f32) * 2.0f32
+                let vig = ios_fast_gauss((un * un * 0.72f32 + vn2 * 0.58f32) * 1.15f32)
+                let col = ios_rgb(
+                    8.0f32 + 16.0f32 * vig,
+                    10.0f32 + 19.0f32 * vig,
+                    15.0f32 + 26.0f32 * vig,
+                )
+
+                let d_chs = ios_cont_rrect_sdf(pfx, pfy, cx, cy, chs_hw, chs_hh, chs_r)
+
+                // 2. Soft diffused studio drop shadow behind chassis
+                if d_chs > -1.0f32 {
+                    let d_sh1 = ios_cont_rrect_sdf(pfx, pfy, cx, cy + sh_dy, chs_hw * 0.99f32, chs_hh * 0.99f32, chs_r)
+                    if d_sh1 < sh_spread * 2.0f32 {
+                        let t1 = max_f32(d_sh1, 0.0f32) * inv_sh
+                        let a1 = 0.58f32 * ios_fast_gauss(t1 * t1 * 2.1f32)
+                        let t2 = max_f32(d_chs, 0.0f32) / max_f32(sh_spread * 0.32f32, 3.0f32)
+                        let a2 = 0.48f32 * ios_fast_gauss(t2 * t2 * 2.8f32)
+                        let sh_a = ios_clamp01(a1 + a2 * (1.0f32 - a1))
+                        col = ios_over(col, ios_rgba(0.0f32, 0.0f32, 2.0f32, sh_a), 1.0f32)
+                    }
+
+                    // 3. Protruding sculpted physical buttons on left & right rails
+                    if pfx < cx - chs_hw + 3.0f32 {
+                        if pfy >= act_y0 - 4.0f32 && pfy <= act_y1 + 4.0f32 {
+                            let (db, bc) = ios_eval_side_button(pfx, pfy, left_btn_x, act_y0, act_y1, btn_hw, true)
+                            col = ios_over(col, bc, ios_aa(db, 1.15f32))
+                        } else if pfy >= vup_y0 - 4.0f32 && pfy <= vup_y1 + 4.0f32 {
+                            let (db, bc) = ios_eval_side_button(pfx, pfy, left_btn_x, vup_y0, vup_y1, btn_hw, true)
+                            col = ios_over(col, bc, ios_aa(db, 1.15f32))
+                        } else if pfy >= vdn_y0 - 4.0f32 && pfy <= vdn_y1 + 4.0f32 {
+                            let (db, bc) = ios_eval_side_button(pfx, pfy, left_btn_x, vdn_y0, vdn_y1, btn_hw, true)
+                            col = ios_over(col, bc, ios_aa(db, 1.15f32))
+                        }
+                    } else if pfx > cx + chs_hw - 3.0f32 {
+                        if pfy >= pwr_y0 - 4.0f32 && pfy <= pwr_y1 + 4.0f32 {
+                            let (db, bc) = ios_eval_side_button(pfx, pfy, right_btn_x, pwr_y0, pwr_y1, btn_hw, false)
+                            col = ios_over(col, bc, ios_aa(db, 1.15f32))
+                        }
+                    }
+                }
+
+                // 4. Brushed Natural Titanium outer rail
+                let chs_cov = ios_aa(d_chs, 1.15f32)
+                if chs_cov > 0.001f32 {
+                    let d_bez = ios_cont_rrect_sdf(pfx, pfy, cx, cy, bez_hw, bez_hh, bez_r)
+                    let bez_cov = ios_aa(d_bez, 1.15f32)
+
+                    if bez_cov < 0.999f32 {
+                        // Rail depth coordinate u_rail: 0 at outer titanium edge -> 1 at inner bezel seam
+                        let u_rail = ios_clamp01((0.0f32 - d_chs) / rail_f)
+
+                        // Directional CNC satin metallic studio reflections around perimeter
+                        let ang = std.f32.atan2(pfy - cy, pfx - cx)
+                        let studio_refl = 0.5f32 + 0.5f32 * std.f32.cos(ang * 2.0f32 + 0.85f32)
+                        let corner_spec = 0.5f32 + 0.5f32 * std.f32.cos(ang * 4.0f32 - 0.65f32)
+
+                        // Cross-section bevel profile across the titanium rail:
+                        // crisp outer specular chamfer -> warm satin titanium mid -> dark recessed glass seam
+                        let outer_spec = ios_fast_gauss((u_rail - 0.17f32) * (u_rail - 0.17f32) * 32.0f32)
+                        let inner_seam = ios_smoothstep(0.74f32, 1.0f32, u_rail)
+                        let lum_k = 0.78f32 + 0.19f32 * studio_refl + 0.11f32 * corner_spec + 0.25f32 * outer_spec - 0.38f32 * inner_seam
+
+                        // Warm Natural Titanium RGB base (#BDB7AE)
+                        let ti = ios_rgb(
+                            clamp_f32(191.0f32 * lum_k, 20.0f32, 248.0f32),
+                            clamp_f32(186.0f32 * lum_k, 20.0f32, 244.0f32),
+                            clamp_f32(178.0f32 * lum_k, 20.0f32, 238.0f32),
+                        )
+
+                        // Subtle antenna breaks (left/right top & bottom + top-right edge)
+                        let on_side = (abs_f32(pfx - cx) > bez_hw - 2.0f32)
+                        let is_side_ant = on_side && (abs_f32(pfy - ant_top_y) < ant_half || abs_f32(pfy - ant_bot_y) < ant_half)
+                        let is_top_ant = (pfy < cy - bez_hh + 2.0f32) && (abs_f32(pfx - ant_top_x) < ant_half)
+                        if is_side_ant || is_top_ant {
+                            ti = ios_mix_rgb(ti, ios_rgb(104.0f32, 100.0f32, 95.0f32), 0.72f32)
+                        }
+
+                        // iPhone 17 Pro Camera Control flush sapphire recess on right rail
+                        if pfx > cx + bez_hw - 1.0f32 && pfy >= cam_y0 && pfy <= cam_y1 && u_rail < 0.62f32 {
+                            let cam_cov = ios_smoothstep(0.0f32, 3.0f32, pfy - cam_y0) * ios_smoothstep(0.0f32, 3.0f32, cam_y1 - pfy)
+                            let cam_col = ios_rgb(56.0f32, 58.0f32, 64.0f32)
+                            ti = ios_mix_rgb(ti, cam_col, cam_cov * 0.85f32)
+                        }
+
+                        col = ios_over(col, ti, chs_cov)
+                    }
+
+                    // 5. Ultra-thin glossy jet-black OLED display bezel
+                    if bez_cov > 0.001f32 {
+                        let d_scr = ios_cont_rrect_sdf(pfx, pfy, cx, cy, scr_hw, scr_hh, scr_r)
+                        let scr_cov = ios_aa(d_scr, 1.15f32)
+
+                        if scr_cov < 0.999f32 {
+                            // Deep jet-black glass bezel with subtle top-left glass reflection
+                            let bezel_sheen = ios_clamp01(1.0f32 - ((pfx - (cx - bez_hw)) / (bez_hw * 1.4f32) + (pfy - (cy - bez_hh)) / (bez_hh * 0.7f32)))
+                            let bez_col = ios_rgb(
+                                5.0f32 + 12.0f32 * bezel_sheen * bezel_sheen,
+                                5.0f32 + 13.0f32 * bezel_sheen * bezel_sheen,
+                                7.0f32 + 16.0f32 * bezel_sheen * bezel_sheen,
+                            )
+                            // Razor-thin top earpiece speaker grille inset in top bezel
+                            if pfy < pad_y.to_f32() && abs_f32(pfx - cx) < ear_hw + 4.0f32 {
+                                let d_ear = sdf_round_box(pfx, pfy, cx, ear_y, ear_hw, ear_hh, ear_hh)
+                                bez_col = ios_over(bez_col, ios_rgb(32.0f32, 34.0f32, 40.0f32), ios_aa(d_ear, 1.0f32))
+                            }
+                            col = ios_over(col, bez_col, bez_cov)
+                        }
+
+                        // 6. Active OLED screen pixel composited cleanly inside continuous-corner mask
+                        if scr_cov > 0.001f32 {
+                            let sx = min_i32(sw_i - 1i32, max_i32(0i32, px - pad_x))
+                            let sy = min_i32(sh_i - 1i32, max_i32(0i32, py - pad_y))
+                            let scr_col = if has_valid_src {
+                                let sidx = (sy.to_u64() * sw_u + sx.to_u64()) * 4u64
+                                ios_rgb(
+                                    screen_pixels[sidx].to_f32(),
+                                    screen_pixels[sidx + 1u64].to_f32(),
+                                    screen_pixels[sidx + 2u64].to_f32(),
+                                )
+                            } else {
+                                ios_rgb(8.0f32, 8.0f32, 10.0f32)
+                            }
+                            col = ios_over(col, scr_col, scr_cov)
+                        }
+                    }
+                }
+
+                let dither = ios_bayer4_offset(px, py) * 0.65f32
+                let didx = (dst_row + px.to_u64()) * 4u64
+                out[didx] = ios_clamp255(col.r + dither)
+                out[didx + 1u64] = ios_clamp255(col.g + dither)
+                out[didx + 2u64] = ios_clamp255(col.b + dither)
+                out[didx + 3u64] = 255u8
+                px = px + 1i32
+            }
+        }
+        py = py + 1i32
+    }
+
+    (out_w, out_h, move out)
+}

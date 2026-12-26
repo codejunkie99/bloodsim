@@ -1006,7 +1006,7 @@ pub fn run_demo_arm64_uikit_app() -> RunResult {
     let vm = DarwinVm.new()
     let cur: u64 = vm.mem.base_addr + 0x8000u64
 
-    let s_title = stage_cstr(mut vm.mem, mut cur, "BloodSim ARM64 Native")
+    let s_title = stage_cstr(mut vm.mem, mut cur, "BloodSim ARM64")
     let s_bundle = stage_cstr(mut vm.mem, mut cur, "com.bloodsim.arm64.demo")
     let s_sym_cpu = stage_cstr(mut vm.mem, mut cur, "cpu")
     let s_badge = stage_cstr(mut vm.mem, mut cur, "AArch64")

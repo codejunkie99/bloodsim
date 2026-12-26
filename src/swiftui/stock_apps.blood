@@ -505,142 +505,179 @@ struct ContentView: View {
     @State private var fresh = true
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 12) {
-                VStack(alignment: .trailing, spacing: 4) {
-                    Text("\(op == "" ? "Ready" : "\(stored) \(op)")")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("calc_expr")
-                    Text("\(display)")
-                        .font(.system(size: 44, weight: .bold))
-                        .foregroundStyle(.primary)
-                        .accessibilityIdentifier("calc_display")
-                }
-                .padding(18)
-                .frame(maxWidth: .infinity)
-                .glassEffect()
+        VStack(spacing: 14) {
+            Spacer()
 
-                HStack(spacing: 10) {
-                    Button("AC") { display = "0"; stored = 0; op = ""; fresh = true }
-                        .background(.gray)
-                        .cornerRadius(22)
-                        .frame(maxWidth: .infinity, height: 54)
-                        .accessibilityIdentifier("calc_ac")
-                    Button("+/-") { display = String(0 - Int(display)) }
-                        .background(.gray)
-                        .cornerRadius(22)
-                        .frame(maxWidth: .infinity, height: 54)
-                        .accessibilityIdentifier("calc_sign")
-                    Button("%") { display = String(Int(display) / 100); fresh = true }
-                        .background(.gray)
-                        .cornerRadius(22)
-                        .frame(maxWidth: .infinity, height: 54)
-                        .accessibilityIdentifier("calc_pct")
-                    Button("/") { stored = Int(display); op = "/"; fresh = true }
-                        .background(.orange)
-                        .cornerRadius(22)
-                        .frame(maxWidth: .infinity, height: 54)
-                        .accessibilityIdentifier("calc_div")
-                }
-
-                HStack(spacing: 10) {
-                    Button("7") { if fresh { display = "7"; fresh = false } else { display += "7" } }
-                        .background(.indigo)
-                        .cornerRadius(22)
-                        .frame(maxWidth: .infinity, height: 54)
-                        .accessibilityIdentifier("calc_7")
-                    Button("8") { if fresh { display = "8"; fresh = false } else { display += "8" } }
-                        .background(.indigo)
-                        .cornerRadius(22)
-                        .frame(maxWidth: .infinity, height: 54)
-                        .accessibilityIdentifier("calc_8")
-                    Button("9") { if fresh { display = "9"; fresh = false } else { display += "9" } }
-                        .background(.indigo)
-                        .cornerRadius(22)
-                        .frame(maxWidth: .infinity, height: 54)
-                        .accessibilityIdentifier("calc_9")
-                    Button("*") { stored = Int(display); op = "*"; fresh = true }
-                        .background(.orange)
-                        .cornerRadius(22)
-                        .frame(maxWidth: .infinity, height: 54)
-                        .accessibilityIdentifier("calc_mul")
-                }
-
-                HStack(spacing: 10) {
-                    Button("4") { if fresh { display = "4"; fresh = false } else { display += "4" } }
-                        .background(.indigo)
-                        .cornerRadius(22)
-                        .frame(maxWidth: .infinity, height: 54)
-                        .accessibilityIdentifier("calc_4")
-                    Button("5") { if fresh { display = "5"; fresh = false } else { display += "5" } }
-                        .background(.indigo)
-                        .cornerRadius(22)
-                        .frame(maxWidth: .infinity, height: 54)
-                        .accessibilityIdentifier("calc_5")
-                    Button("6") { if fresh { display = "6"; fresh = false } else { display += "6" } }
-                        .background(.indigo)
-                        .cornerRadius(22)
-                        .frame(maxWidth: .infinity, height: 54)
-                        .accessibilityIdentifier("calc_6")
-                    Button("-") { stored = Int(display); op = "-"; fresh = true }
-                        .background(.orange)
-                        .cornerRadius(22)
-                        .frame(maxWidth: .infinity, height: 54)
-                        .accessibilityIdentifier("calc_sub")
-                }
-
-                HStack(spacing: 10) {
-                    Button("1") { if fresh { display = "1"; fresh = false } else { display += "1" } }
-                        .background(.indigo)
-                        .cornerRadius(22)
-                        .frame(maxWidth: .infinity, height: 54)
-                        .accessibilityIdentifier("calc_1")
-                    Button("2") { if fresh { display = "2"; fresh = false } else { display += "2" } }
-                        .background(.indigo)
-                        .cornerRadius(22)
-                        .frame(maxWidth: .infinity, height: 54)
-                        .accessibilityIdentifier("calc_2")
-                    Button("3") { if fresh { display = "3"; fresh = false } else { display += "3" } }
-                        .background(.indigo)
-                        .cornerRadius(22)
-                        .frame(maxWidth: .infinity, height: 54)
-                        .accessibilityIdentifier("calc_3")
-                    Button("+") { stored = Int(display); op = "+"; fresh = true }
-                        .background(.orange)
-                        .cornerRadius(22)
-                        .frame(maxWidth: .infinity, height: 54)
-                        .accessibilityIdentifier("calc_add")
-                }
-
-                HStack(spacing: 10) {
-                    Button("0") { if fresh { display = "0"; fresh = false } else { if display != "0" { display += "0" } } }
-                        .background(.indigo)
-                        .cornerRadius(22)
-                        .frame(maxWidth: .infinity, height: 54)
-                        .accessibilityIdentifier("calc_0")
-                    Button("C") { display = "0"; fresh = true }
-                        .background(.gray)
-                        .cornerRadius(22)
-                        .frame(maxWidth: .infinity, height: 54)
-                        .accessibilityIdentifier("calc_c")
-                    Button("=") {
-                        if op == "+" { display = String(stored + Int(display)) }
-                        else if op == "-" { display = String(stored - Int(display)) }
-                        else if op == "*" { display = String(stored * Int(display)) }
-                        else if op == "/" { display = String(stored / Int(display)) }
-                        op = ""
-                        fresh = true
-                    }
-                    .background(.orange)
-                    .cornerRadius(22)
-                    .frame(maxWidth: .infinity, height: 54)
-                    .accessibilityIdentifier("calc_eq")
-                }
+            VStack(alignment: .trailing, spacing: 6) {
+                Text("\(op == "" ? " " : "\(stored) \(op)")")
+                    .font(.system(size: 22, weight: .regular))
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("calc_expr")
+                Text("\(display)")
+                    .font(.system(size: 64, weight: .regular))
+                    .foregroundStyle(.white)
+                    .accessibilityIdentifier("calc_display")
             }
-            .padding(12)
-            .navigationTitle("Calculator")
+            .padding(16)
+            .frame(maxWidth: .infinity)
+
+            HStack(spacing: 14) {
+                Button("AC") { display = "0"; stored = 0; op = ""; fresh = true }
+                    .font(.system(size: 26, weight: .medium))
+                    .foregroundStyle(.black)
+                    .background(.silver)
+                    .cornerRadius(38)
+                    .frame(maxWidth: .infinity, height: 76)
+                    .accessibilityIdentifier("calc_ac")
+                Button("±") { display = String(0 - Int(display)) }
+                    .font(.system(size: 28, weight: .medium))
+                    .foregroundStyle(.black)
+                    .background(.silver)
+                    .cornerRadius(38)
+                    .frame(maxWidth: .infinity, height: 76)
+                    .accessibilityIdentifier("calc_sign")
+                Button("%") { display = String(Int(display) / 100); fresh = true }
+                    .font(.system(size: 26, weight: .medium))
+                    .foregroundStyle(.black)
+                    .background(.silver)
+                    .cornerRadius(38)
+                    .frame(maxWidth: .infinity, height: 76)
+                    .accessibilityIdentifier("calc_pct")
+                Button("÷") { stored = Int(display); op = "/"; fresh = true }
+                    .font(.system(size: 32, weight: .medium))
+                    .foregroundStyle(.white)
+                    .background(.orange)
+                    .cornerRadius(38)
+                    .frame(maxWidth: .infinity, height: 76)
+                    .accessibilityIdentifier("calc_div")
+            }
+
+            HStack(spacing: 14) {
+                Button("7") { if fresh { display = "7"; fresh = false } else { display += "7" } }
+                    .font(.system(size: 30, weight: .medium))
+                    .foregroundStyle(.white)
+                    .background(.charcoal)
+                    .cornerRadius(38)
+                    .frame(maxWidth: .infinity, height: 76)
+                    .accessibilityIdentifier("calc_7")
+                Button("8") { if fresh { display = "8"; fresh = false } else { display += "8" } }
+                    .font(.system(size: 30, weight: .medium))
+                    .foregroundStyle(.white)
+                    .background(.charcoal)
+                    .cornerRadius(38)
+                    .frame(maxWidth: .infinity, height: 76)
+                    .accessibilityIdentifier("calc_8")
+                Button("9") { if fresh { display = "9"; fresh = false } else { display += "9" } }
+                    .font(.system(size: 30, weight: .medium))
+                    .foregroundStyle(.white)
+                    .background(.charcoal)
+                    .cornerRadius(38)
+                    .frame(maxWidth: .infinity, height: 76)
+                    .accessibilityIdentifier("calc_9")
+                Button("×") { stored = Int(display); op = "*"; fresh = true }
+                    .font(.system(size: 32, weight: .medium))
+                    .foregroundStyle(.white)
+                    .background(.orange)
+                    .cornerRadius(38)
+                    .frame(maxWidth: .infinity, height: 76)
+                    .accessibilityIdentifier("calc_mul")
+            }
+
+            HStack(spacing: 14) {
+                Button("4") { if fresh { display = "4"; fresh = false } else { display += "4" } }
+                    .font(.system(size: 30, weight: .medium))
+                    .foregroundStyle(.white)
+                    .background(.charcoal)
+                    .cornerRadius(38)
+                    .frame(maxWidth: .infinity, height: 76)
+                    .accessibilityIdentifier("calc_4")
+                Button("5") { if fresh { display = "5"; fresh = false } else { display += "5" } }
+                    .font(.system(size: 30, weight: .medium))
+                    .foregroundStyle(.white)
+                    .background(.charcoal)
+                    .cornerRadius(38)
+                    .frame(maxWidth: .infinity, height: 76)
+                    .accessibilityIdentifier("calc_5")
+                Button("6") { if fresh { display = "6"; fresh = false } else { display += "6" } }
+                    .font(.system(size: 30, weight: .medium))
+                    .foregroundStyle(.white)
+                    .background(.charcoal)
+                    .cornerRadius(38)
+                    .frame(maxWidth: .infinity, height: 76)
+                    .accessibilityIdentifier("calc_6")
+                Button("−") { stored = Int(display); op = "-"; fresh = true }
+                    .font(.system(size: 32, weight: .medium))
+                    .foregroundStyle(.white)
+                    .background(.orange)
+                    .cornerRadius(38)
+                    .frame(maxWidth: .infinity, height: 76)
+                    .accessibilityIdentifier("calc_sub")
+            }
+
+            HStack(spacing: 14) {
+                Button("1") { if fresh { display = "1"; fresh = false } else { display += "1" } }
+                    .font(.system(size: 30, weight: .medium))
+                    .foregroundStyle(.white)
+                    .background(.charcoal)
+                    .cornerRadius(38)
+                    .frame(maxWidth: .infinity, height: 76)
+                    .accessibilityIdentifier("calc_1")
+                Button("2") { if fresh { display = "2"; fresh = false } else { display += "2" } }
+                    .font(.system(size: 30, weight: .medium))
+                    .foregroundStyle(.white)
+                    .background(.charcoal)
+                    .cornerRadius(38)
+                    .frame(maxWidth: .infinity, height: 76)
+                    .accessibilityIdentifier("calc_2")
+                Button("3") { if fresh { display = "3"; fresh = false } else { display += "3" } }
+                    .font(.system(size: 30, weight: .medium))
+                    .foregroundStyle(.white)
+                    .background(.charcoal)
+                    .cornerRadius(38)
+                    .frame(maxWidth: .infinity, height: 76)
+                    .accessibilityIdentifier("calc_3")
+                Button("+") { stored = Int(display); op = "+"; fresh = true }
+                    .font(.system(size: 32, weight: .medium))
+                    .foregroundStyle(.white)
+                    .background(.orange)
+                    .cornerRadius(38)
+                    .frame(maxWidth: .infinity, height: 76)
+                    .accessibilityIdentifier("calc_add")
+            }
+
+            HStack(spacing: 14) {
+                Button("0") { if fresh { display = "0"; fresh = false } else { if display != "0" { display += "0" } } }
+                    .font(.system(size: 30, weight: .medium))
+                    .foregroundStyle(.white)
+                    .background(.charcoal)
+                    .cornerRadius(38)
+                    .frame(maxWidth: .infinity, height: 76)
+                    .accessibilityIdentifier("calc_0")
+                Button("C") { display = "0"; fresh = true }
+                    .font(.system(size: 28, weight: .medium))
+                    .foregroundStyle(.white)
+                    .background(.charcoal)
+                    .cornerRadius(38)
+                    .frame(maxWidth: .infinity, height: 76)
+                    .accessibilityIdentifier("calc_c")
+                Button("=") {
+                    if op == "+" { display = String(stored + Int(display)) }
+                    else if op == "-" { display = String(stored - Int(display)) }
+                    else if op == "*" { display = String(stored * Int(display)) }
+                    else if op == "/" { display = String(stored / Int(display)) }
+                    op = ""
+                    fresh = true
+                }
+                .font(.system(size: 32, weight: .medium))
+                .foregroundStyle(.white)
+                .background(.orange)
+                .cornerRadius(38)
+                .frame(maxWidth: .infinity, height: 76)
+                .accessibilityIdentifier("calc_eq")
+            }
         }
+        .padding(16)
+        .navigationTitle("Calculator")
     }
 }
 "#

@@ -1,0 +1,606 @@
+namespace bloodsim.x86sim
+
+// Direct zero-unsafe Blood port of x86Sim's rundir resolver (tools/launcher/core/src/rundir.rs),
+// SIMAX accessibility wire codec (docs/protocols/SIMAX.md), and Apple iOS 27.2 runtime bridge.
+
+/// Linux root `/` as seen inside Darling (`rundir.rs::DARLING_VIEW`).
+pub const DARLING_VIEW: str = "/Volumes/SystemRoot"
+
+/// Maximum length of a runtime directory path so Darwin's 103-byte `sun_path` fits
+/// `/Volumes/SystemRoot/<rundir>/x86sim-ax-<36B-UDID>-<7B-pid>.sock` (`rundir.rs::MAX_DIR`).
+pub const MAX_RUN_DIR: u64 = 24u64
+
+/// Discovered x86Sim Apple simulator device instance.
+@derive(Eq, Show, std.Json)
+pub struct AppleDevice {
+    pub name: str = ""
+    pub dir: str = ""
+    pub udid: str = ""
+    pub model: str = ""
+    pub runtime: str = ""
+    pub ring_path: str = ""
+    pub dump_path: str = ""
+    pub hid_sock: str = ""
+    pub running: bool = false
+    pub frame_seq: u64 = 0u64
+}
+
+priv fn br_basename(path: str) -> str {
+    let n = path.len()
+    let last_slash: u64 = 0u64
+    let has_slash = false
+    let i: u64 = 0u64
+    while i < n {
+        if path.byte(i) == 47u8 {
+            last_slash = i + 1u64
+            has_slash = true
+        }
+        i += 1u64
+    }
+    if !has_slash {
+        return path.clone()
+    }
+    path[last_slash..n].clone()
+}
+
+priv fn br_dirname(path: str) -> str {
+    let n = path.len()
+    let last_slash: u64 = 0u64
+    let has_slash = false
+    let i: u64 = 0u64
+    while i < n {
+        if path.byte(i) == 47u8 {
+            last_slash = i
+            has_slash = true
+        }
+        i += 1u64
+    }
+    if !has_slash {
+        return "."
+    }
+    if last_slash == 0u64 {
+        return "/"
+    }
+    path[0u64..last_slash].clone()
+}
+
+priv fn br_strip_darling_view(path: str) -> str {
+    let prefix_len = DARLING_VIEW.len()
+    if path.starts_with(DARLING_VIEW) && path.len() > prefix_len && path.byte(prefix_len) == 47u8 {
+        return path[prefix_len..path.len()].clone()
+    }
+    path.clone()
+}
+
+priv fn br_strip_quotes(val: str) -> str {
+    let n = val.len()
+    if n >= 2u64 {
+        let first = val.byte(0u64)
+        let last = val.byte(n - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            return val[1u64..(n - 1u64)].clone()
+        }
+    }
+    val.clone()
+}
+
+priv fn br_read_trimmed(path: str) -> str needs { std.sys.Fs } {
+    let txt = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return ""
+        std.Malformed { .. } => return ""
+    }
+    txt.trim()
+}
+
+priv fn br_fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn br_current_uid() -> str needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "id"
+        args: ["-u"]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 2000000000u64
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        let t = out.stdout.trim()
+        if t.len() > 0u64 { t } else { "1000" }
+    } catch {
+        std.sys.Nonzero { .. } => "1000"
+        std.sys.IoError { .. } => "1000"
+    }
+}
+
+/// Whether `dir` is an absolute path within Darwin's `MAX_RUN_DIR` (24-byte) socket budget.
+pub fn is_short_run_dir(dir: str) -> bool {
+    dir.starts_with("/") && dir.len() <= MAX_RUN_DIR
+}
+
+/// Ring filename for a device directory ID (`rundir.rs::ring_name`):
+/// `device-a64` -> `x86sim-a64-simfb.ring`, `device-a64-b` -> `x86sim-a64-b-simfb.ring`.
+pub fn ring_name(id: str) -> str {
+    let suffix = if id.starts_with("device-") {
+        id[7u64..id.len()].clone()
+    } else {
+        id.clone()
+    }
+    "x86sim-${suffix}-simfb.ring"
+}
+
+/// Parse a `sim.env` file (`KEY=VALUE` lines, ignoring blank lines and `#` comments,
+/// handling optional `export ` prefixes and matching surrounding quotes).
+pub fn parse_sim_env(text: str) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    let lines = text.lines()
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line.len() == 0u64 || line.starts_with("#") {
+            continue
+        }
+        let body = if line.starts_with("export ") {
+            line[7u64..line.len()].trim()
+        } else {
+            line.clone()
+        }
+        // Find first '='
+        let eq_pos: u64 = 0u64
+        let found_eq = false
+        let i: u64 = 0u64
+        let bn = body.len()
+        while i < bn {
+            if body.byte(i) == 61u8 {
+                eq_pos = i
+                found_eq = true
+                break
+            }
+            i += 1u64
+        }
+        if !found_eq || eq_pos == 0u64 {
+            continue
+        }
+        let key = body[0u64..eq_pos].trim()
+        let val_raw = body[(eq_pos + 1u64)..bn].trim()
+        let val = br_strip_quotes(val_raw)
+        if key.len() > 0u64 {
+            pairs.push((move key, move val))
+        }
+    }
+    pairs
+}
+
+/// Look up `key` in parsed `sim.env` key-value pairs (last assignment wins).
+pub fn env_get(pairs: Vec<(str, str)>, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for pair in pairs {
+        if pair.0 == key {
+            found = .Some(pair.1.clone())
+        }
+    }
+    found
+}
+
+/// Resolve a device's Linux ring path from its `sim.env` `SIMFB_RING` entry (`rundir.rs::ring_from_env`).
+/// Accepts only a `/Volumes/SystemRoot/...` path whose basename matches `ring_name(id)`;
+/// otherwise returns `fallback` (prevents a copied `sim.env` from pointing at another phone's ring).
+pub fn ring_from_env(id: str, pairs: Vec<(str, str)>, fallback: str) -> str {
+    let want = ring_name(id)
+    let .Some(raw) = env_get(pairs, "SIMFB_RING") else {
+        return fallback.clone()
+    }
+    let plen = DARLING_VIEW.len()
+    if !raw.starts_with(DARLING_VIEW) || raw.len() <= plen {
+        return fallback.clone()
+    }
+    let stripped = raw[plen..raw.len()].clone()
+    if !stripped.starts_with("/") {
+        return fallback.clone()
+    }
+    if br_basename(stripped) == want {
+        stripped
+    } else {
+        fallback.clone()
+    }
+}
+
+priv fn br_pick_default_run_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(xdg) {
+        let t = xdg.trim()
+        if is_short_run_dir(t) && br_fs_exists(t) {
+            return t
+        }
+    }
+    let uid = br_current_uid()
+    let run_user = "/run/user/${uid}"
+    if is_short_run_dir(run_user) && br_fs_exists(run_user) {
+        return run_user
+    }
+    "/tmp/x86sim-${uid}"
+}
+
+/// Discover Apple iOS devices configured under `~/.local/share/x86sim/var/device-a64*`.
+/// Reads `sim.env` and metadata files, resolves `ring_path` & `hid_sock`, and probes frame `seq`.
+pub fn discover_devices() -> Vec<AppleDevice> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let home = std.sys.Env.var("HOME") ?? "/home/antigravity"
+    let xdg_data = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    let data_home = if xdg_data.trim().len() > 0u64 {
+        xdg_data.trim()
+    } else {
+        "${home}/.local/share"
+    }
+    let var_dir = "${data_home}/x86sim/var"
+    let entries = try {
+        std.sys.Fs.list(var_dir)?
+    } catch {
+        std.sys.IoError { .. } => return []
+    }
+
+    let default_rdir = br_pick_default_run_dir()
+    let devices: Vec<AppleDevice> = []
+    for entry in entries {
+        if !entry.name.starts_with("device-a64") {
+            continue
+        }
+        let dev_id = entry.name.clone()
+        let dev_dir = "${var_dir}/${dev_id}"
+        let sim_env_text = std.sys.Fs.read_text("${dev_dir}/sim.env") ?? ""
+        let pairs = parse_sim_env(sim_env_text)
+
+        let name_file = br_read_trimmed("${dev_dir}/name")
+        let dev_name = if name_file.len() > 0u64 {
+            name_file
+        } else if dev_id.starts_with("device-a64-") {
+            dev_id[11u64..dev_id.len()].clone()
+        } else if dev_id == "device-a64" {
+            "default"
+        } else {
+            dev_id.clone()
+        }
+
+        let model_file = br_read_trimmed("${dev_dir}/model")
+        let model = if model_file.len() > 0u64 {
+            model_file
+        } else {
+            env_get(pairs, "SIMULATOR_MODEL_IDENTIFIER") ?? ""
+        }
+
+        let runtime_file = br_read_trimmed("${dev_dir}/runtime")
+        let runtime = if runtime_file.len() > 0u64 {
+            runtime_file
+        } else {
+            env_get(pairs, "SIMULATOR_RUNTIME_VERSION") ?? ""
+        }
+
+        let udid = env_get(pairs, "SIMULATOR_UDID") ?? ""
+
+        let rname = ring_name(dev_id)
+        let fallback_ring = "${default_rdir}/${rname}"
+        let ring_path = ring_from_env(dev_id, pairs, fallback_ring)
+        if !br_fs_exists(ring_path) {
+            let shm_ring = "/dev/shm/${rname}"
+            if br_fs_exists(shm_ring) {
+                ring_path = shm_ring
+            }
+        }
+
+        let dump_path = match env_get(pairs, "SIMFB_OUT") {
+            .Some(v) => br_strip_darling_view(v)
+            .None => "${dev_dir}/data/framebuffer.bgra"
+        }
+
+        let hid_sock = match env_get(pairs, "SIMHID_SOCKET") {
+            .Some(v) => br_strip_darling_view(v)
+            .None => "${dev_dir}/data/simhid.sock"
+        }
+
+        let frame_seq: u64 = 0u64
+        if br_fs_exists(ring_path) {
+            if read_ring_header_file(ring_path) is .Some(hdr) {
+                frame_seq = hdr.seq
+            }
+        }
+
+        let running = frame_seq > 0u64
+        if !running && br_fs_exists(hid_sock) {
+            let (sock_ok, _) = send_hid_lines(hid_sock, [fmt_ping()])
+            running = sock_ok
+        }
+
+        devices.push(AppleDevice {
+            name: move dev_name
+            dir: move dev_dir
+            udid: move udid
+            model: move model
+            runtime: move runtime
+            ring_path: move ring_path
+            dump_path: move dump_path
+            hid_sock: move hid_sock
+            running: running
+            frame_seq: frame_seq
+        })
+    }
+    devices
+}
+
+/// Capture the latest framebuffer frame from an `AppleDevice`: tries the SFBR ring first,
+/// then falls back to the legacy `framebuffer.bgra` dump file.
+pub fn capture_latest_frame(dev: AppleDevice) -> Option<SimfbFrame> needs { std.sys.Fs } {
+    if read_ring_file(dev.ring_path) is .Some(f) {
+        return .Some(move f)
+    }
+    let dump_bytes = try {
+        std.sys.Fs.read(dev.dump_path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    parse_legacy_dump(dump_bytes)
+}
+
+/// Probe `simhid.sock` with `"ping"`. Returns `(socket_answered, hid_ready)` where
+/// `hid_ready` is true iff the reply reports `"pong hid=1"`.
+pub fn ping_hid(dev: AppleDevice) -> (bool, bool) needs { std.sys.Process } {
+    let (ok, reply) = send_hid_lines(dev.hid_sock, [fmt_ping()])
+    if !ok {
+        return (false, false)
+    }
+    let answered = reply.contains("pong")
+    let ready = reply.contains("pong hid=1")
+    (answered, ready)
+}
+
+/// Perform an Apple-Simulator-style tap at normalized `(nx, ny)` (`touch down`, 80ms, `touch up`).
+pub fn tap_normalized(dev: AppleDevice, nx: f64, ny: f64) -> bool needs { std.sys.Process } {
+    let down = fmt_touch(.None, 0u32, "down", nx, ny, .None)
+    let up = fmt_touch(.None, 0u32, "up", nx, ny, .None)
+    let (ok, _) = send_hid_lines_paced(dev.hid_sock, [move down, move up], 80u64)
+    ok
+}
+
+/// Press and release a hardware button (`home`, `lock`, `volup`, `voldown`, `side`, `action`, ...).
+pub fn press_button(dev: AppleDevice, name: str) -> bool needs { std.sys.Process } {
+    let down = fmt_button(name, true)
+    let up = fmt_button(name, false)
+    let (ok, _) = send_hid_lines_paced(dev.hid_sock, [move down, move up], 80u64)
+    ok
+}
+
+// ============================================================================
+// SIMAX Accessibility Wire Protocol (docs/protocols/SIMAX.md)
+// ============================================================================
+
+/// Encode a SIMAX `"tree"` JSON request line.
+pub fn simax_tree_request(fg: bool, all: bool) -> str {
+    let sfg = if fg { "true" } else { "false" }
+    if all {
+        "{\"op\":\"tree\",\"fg\":${sfg},\"all\":true}"
+    } else {
+        "{\"op\":\"tree\",\"fg\":${sfg}}"
+    }
+}
+
+priv fn simax_role_interactive(role: str) -> bool {
+    role == "button"
+        || role == "link"
+        || role == "textfield"
+        || role == "searchfield"
+        || role == "switch"
+        || role == "adjustable"
+        || role == "key"
+        || role == "tabbar"
+        || role == "icon"
+        || role == "cell"
+        || role == "slider"
+        || role == "stepper"
+        || role == "checkbox"
+        || role == "radio"
+        || role == "combobox"
+        || role == "menuitem"
+        || role == "tab"
+}
+
+priv fn simax_parse_frame_rect(c: std.json.Cursor) -> bloodsim.types.SimRect {
+    let fc_opt = try {
+        c.opt_field("frame")?
+    } catch {
+        std.json.Bad { .. } => return bloodsim.types.SimRect {}
+    }
+    let .Some(fc) = fc_opt else {
+        return bloodsim.types.SimRect {}
+    }
+    let vals: Vec<i32> = []
+    while vals.len() < 4u64 {
+        let elem_opt = try {
+            fc.next_elem()?
+        } catch {
+            std.json.Bad { .. } => break
+        }
+        let .Some(ec) = elem_opt else {
+            break
+        }
+        let num = try {
+            ec.as_f64()?
+        } catch {
+            std.json.Bad { .. } => 0.0
+        }
+        vals.push(std.f64.round(num).to_i32())
+    }
+    if vals.len() < 4u64 {
+        return bloodsim.types.SimRect {}
+    }
+    bloodsim.types.SimRect {
+        x: vals[0u64]
+        y: vals[1u64]
+        w: vals[2u64]
+        h: vals[3u64]
+    }
+}
+
+/// Parse a SIMAX `"tree"` JSON response line into BloodSim's unified `AxNode` model (`@e1`, `@e2`, ...),
+/// so `--backend apple` and `--backend blood` share the exact same accessibility tree representation.
+pub fn parse_simax_tree_to_ax(json_line: str) -> Vec<bloodsim.types.AxNode> {
+    let raw = std.bytes.of_str(json_line)
+    let root = std.json.Cursor.new(raw.view_of())
+    let elems_opt = try {
+        root.opt_field("elements")?
+    } catch {
+        std.json.Bad { .. } => return []
+    }
+    let .Some(elems) = elems_opt else {
+        return []
+    }
+
+    let out: Vec<bloodsim.types.AxNode> = []
+    let next_id: u32 = 1u32
+    while true {
+        let elem_opt = try {
+            elems.next_elem()?
+        } catch {
+            std.json.Bad { .. } => break
+        }
+        let .Some(el) = elem_opt else {
+            break
+        }
+        let role = el.str_or("role", "element") ?? "element"
+        let label = el.str_or("label", "") ?? ""
+        let value = el.str_or("value", "") ?? ""
+        let identifier = el.str_or("id", "") ?? ""
+        let oid = el.str_or("oid", "") ?? ""
+        let enabled = el.bool_or("enabled", true) ?? true
+        let has_hit = try { el.opt_field("hit")?.is_some() } catch { std.json.Bad { .. } => false }
+        let frame = simax_parse_frame_rect(el)
+        let interactive = simax_role_interactive(role) || has_hit
+
+        out.push(bloodsim.types.AxNode {
+            ref_id: "@e${next_id}"
+            node_id: next_id
+            role: move role
+            label: move label
+            value: move value
+            identifier: move identifier
+            action: move oid
+            frame: frame
+            interactive: interactive
+            enabled: enabled
+        })
+        next_id += 1u32
+    }
+    out
+}
+
+priv fn br_query_unix_json_line(
+    sock_path: str,
+    req_json: str,
+    timeout_ms: u64,
+) -> Option<str> needs { std.sys.Process } {
+    let script = "import os, socket, sys\np = os.path.realpath(sys.argv[1])\nreq = (sys.argv[2] + '\\n').encode('utf-8')\nto = max(0.1, int(sys.argv[3]) / 1000.0)\ns = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\ns.settimeout(to)\ntry:\n    s.connect(p)\n    s.sendall(req)\n    chunks = []\n    while True:\n        d = s.recv(65536)\n        if not d:\n            break\n        chunks.append(d)\n        if b'\\n' in d:\n            break\n    line = b''.join(chunks).decode('utf-8', 'replace').splitlines()\n    if line:\n        sys.stdout.write(line[0])\nfinally:\n    s.close()\n"
+    let cmd = std.sys.Command {
+        program: "python3"
+        args: ["-c", move script, sock_path.clone(), req_json.clone(), "${timeout_ms}"]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: (timeout_ms + 2000u64) * 1000000u64
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        let t = out.stdout.trim()
+        if t.len() > 0u64 { .Some(move t) } else { .None }
+    } catch {
+        std.sys.Nonzero { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Discover active `.fg` + `.sock` SIMAX endpoints (`x86sim-ax-<UDID>-<pid>.sock`) in the
+/// device's ring directory (or `$X86SIM_AX_DIR`), query `{"op":"tree","fg":true}`, and merge
+/// all elements into BloodSim's unified `AxNode` list (`@e1`, `@e2`, ...).
+pub fn query_simax_tree(dev: AppleDevice) -> Vec<bloodsim.types.AxNode> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let ax_env = std.sys.Env.var("X86SIM_AX_DIR") ?? ""
+    let ax_dir = if ax_env.trim().len() > 0u64 {
+        ax_env.trim()
+    } else if dev.ring_path.len() > 0u64 {
+        br_dirname(dev.ring_path)
+    } else {
+        br_pick_default_run_dir()
+    }
+    let entries = try {
+        std.sys.Fs.list(ax_dir)?
+    } catch {
+        std.sys.IoError { .. } => return []
+    }
+
+    let prefix = if dev.udid.len() > 0u64 {
+        "x86sim-ax-${dev.udid}-"
+    } else {
+        "x86sim-ax-"
+    }
+    let req = simax_tree_request(true, false)
+    let merged: Vec<bloodsim.types.AxNode> = []
+    let next_id: u32 = 1u32
+
+    for entry in entries {
+        if !entry.name.starts_with(prefix) || !entry.name.ends_with(".fg") {
+            continue
+        }
+        let stem = entry.name[0u64..(entry.name.len() - 3u64)].clone()
+        let sock_path = "${ax_dir}/${stem}.sock"
+        if !br_fs_exists(sock_path) {
+            continue
+        }
+        if br_query_unix_json_line(sock_path, req, 2000u64) is .Some(reply) {
+            let nodes = parse_simax_tree_to_ax(reply)
+            for n in nodes {
+                let renamed = bloodsim.types.AxNode {
+                    ref_id: "@e${next_id}"
+                    node_id: next_id
+                    role: n.role.clone()
+                    label: n.label.clone()
+                    value: n.value.clone()
+                    identifier: n.identifier.clone()
+                    action: n.action.clone()
+                    frame: n.frame
+                    interactive: n.interactive
+                    enabled: n.enabled
+                }
+                merged.push(move renamed)
+                next_id += 1u32
+            }
+        }
+    }
+    merged
+}
+
+/// Invoke `~/.local/bin/x86sim` (`start`, `stop`, `device create`, `install`, `launch`, ...)
+/// with an explicit timeout in milliseconds. Returns `(ok, stdout, stderr)`.
+pub fn x86sim_ctl(args: Vec<str>, timeout_ms: u64) -> (bool, str, str) needs { std.sys.Env, std.sys.Process } {
+    let home = std.sys.Env.var("HOME") ?? "/home/antigravity"
+    let bin = "${home}/.local/bin/x86sim"
+    let argv: Vec<str> = []
+    for a in args {
+        argv.push(a.clone())
+    }
+    let cmd = std.sys.Command {
+        program: move bin
+        args: move argv
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: timeout_ms * 1000000u64
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        (true, out.stdout, out.stderr)
+    } catch {
+        std.sys.Nonzero { output } => (false, output.stdout, output.stderr)
+        std.sys.IoError { .. } => (false, "", "failed to execute ~/.local/bin/x86sim")
+    }
+}

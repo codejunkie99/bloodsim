@@ -17,7 +17,7 @@ pub struct LayoutResult {
 
 /// Standard navigation bar height in points for the given device spec.
 priv fn nav_bar_height_pt(spec: bloodsim.types.DeviceSpec) -> i32 {
-    if spec.is_watch { 30i32 } else { 44i32 }
+    if spec.is_watch { 32i32 } else { 54i32 }
 }
 
 /// Look up the computed layout rectangle for `node_id`.
@@ -35,8 +35,8 @@ priv fn effective_pad_x(node: bloodsim.types.UiNode, is_watch: bool) -> i32 {
         return node.pad_x.to_i32()
     }
     match node.kind {
-        .Card => if is_watch { 8i32 } else { 14i32 }
-        .List => if is_watch { 6i32 } else { 12i32 }
+        .Card => if is_watch { 8i32 } else { 16i32 }
+        .List => if is_watch { 6i32 } else { 14i32 }
         .Button => {
             if node.children.len() > 0u64 {
                 if is_watch { 4i32 } else { 8i32 }
@@ -44,7 +44,7 @@ priv fn effective_pad_x(node: bloodsim.types.UiNode, is_watch: bool) -> i32 {
                 if is_watch { 10i32 } else { 16i32 }
             }
         }
-        .Badge => 8i32
+        .Badge => 10i32
         .TextField => if is_watch { 8i32 } else { 12i32 }
         .Toggle => 4i32
         _ => 0i32
@@ -56,8 +56,8 @@ priv fn effective_pad_y(node: bloodsim.types.UiNode, is_watch: bool) -> i32 {
         return node.pad_y.to_i32()
     }
     match node.kind {
-        .Card => if is_watch { 8i32 } else { 12i32 }
-        .List => if is_watch { 6i32 } else { 8i32 }
+        .Card => if is_watch { 8i32 } else { 14i32 }
+        .List => if is_watch { 6i32 } else { 10i32 }
         .Button => {
             if node.children.len() > 0u64 {
                 if is_watch { 4i32 } else { 6i32 }
@@ -66,31 +66,50 @@ priv fn effective_pad_y(node: bloodsim.types.UiNode, is_watch: bool) -> i32 {
             }
         }
         .Badge => 4i32
-        .TextField => if is_watch { 6i32 } else { 8i32 }
+        .TextField => if is_watch { 8i32 } else { 8i32 }
         .Toggle => 6i32
         _ => 0i32
     }
 }
 
 priv fn measure_text_pt(text: str, font_size_pt: u32, scale: u32, max_w_pt: i32) -> (i32, i32) {
-    let sc = max_u32(1u32, scale)
+    let _ = scale
     let fpt = if font_size_pt == 0u32 { 16u32 } else { font_size_pt }
-    let fpx = fpt * sc
-    let gs = font_scale_for_px(fpx)
-    let min_line_h = ((7u32 * gs + sc - 1u32) / sc).to_i32()
-    let line_step = ((9u32 * gs + sc - 1u32) / sc).to_i32()
+    let line_h = max_i32(12i32, ((fpt.to_f32() * 1.24f32) + 0.5f32).to_i32())
+    let line_step = max_i32(line_h + 2i32, ((fpt.to_f32() * 1.34f32) + 0.5f32).to_i32())
     if text.len() == 0u64 {
-        return (0i32, min_line_h)
+        return (0i32, line_h)
     }
-    let dims = measure_text_px(text, fpx)
-    let tw = ((dims.0 + sc - 1u32) / sc).to_i32()
-    let th = max_i32(min_line_h, ((dims.1 + sc - 1u32) / sc).to_i32())
+    // Proportional Inter TrueType advance estimate (~0.56 em average, slightly wider for uppercase/digits)
+    let est_w_f = 0.0f32
+    let fpt_f = fpt.to_f32()
+    let i: u64 = 0u64
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b == 32u8 {
+            est_w_f = est_w_f + fpt_f * 0.28f32
+        } else if b == 105u8 || b == 108u8 || b == 116u8 || b == 46u8 || b == 44u8 || b == 58u8 || b == 73u8 {
+            est_w_f = est_w_f + fpt_f * 0.30f32
+        } else if b >= 65u8 && b <= 90u8 {
+            est_w_f = est_w_f + fpt_f * 0.68f32
+        } else if b == 109u8 || b == 119u8 || b == 77u8 || b == 87u8 {
+            est_w_f = est_w_f + fpt_f * 0.84f32
+        } else if b < 128u8 {
+            est_w_f = est_w_f + fpt_f * 0.56f32
+        } else if (b & 0xC0u8) != 0x80u8 {
+            // Leading byte of multi-byte UTF-8 symbol (° · — × ÷)
+            est_w_f = est_w_f + fpt_f * 0.54f32
+        }
+        i = i + 1u64
+    }
+    let tw = max_i32(4i32, (est_w_f + 2.0f32).to_i32())
     if max_w_pt > 0i32 && tw > max_w_pt {
         let lines = min_i32(16i32, (tw + max_w_pt - 1i32) / max_w_pt)
-        let wrapped_h = max_i32(th, lines * line_step - max_i32(0i32, line_step - min_line_h))
+        let wrapped_h = max_i32(line_h, lines * line_step - max_i32(0i32, line_step - line_h))
         return (max_w_pt, wrapped_h)
     }
-    (tw, th)
+    (tw, line_h)
 }
 
 priv fn node_expands_width(tree: bloodsim.types.UiTree, node_id: u32, depth: u32) -> bool {
@@ -769,6 +788,13 @@ pub fn layout_tree(
     spec: bloodsim.types.DeviceSpec,
     appearance: bloodsim.types.Appearance,
 ) -> LayoutResult {
+    if tree.bundle_id == "com.apple.springboard" && tree.app_title == "SpringBoard" && tree.nodes.len() > 10u64 && !spec.is_watch && !spec.is_tv {
+        return LayoutResult {
+            boxes: []
+            snapshot: build_springboard_snapshot(device_name, spec, appearance)
+        }
+    }
+
     let boxes: Vec<LayoutBox> = []
     let safe_top = spec.safe_top_pt.to_i32()
     let safe_bottom = spec.safe_bottom_pt.to_i32()

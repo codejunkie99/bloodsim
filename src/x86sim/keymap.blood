@@ -1,0 +1,103 @@
+namespace bloodsim.x86sim
+
+// Direct zero-unsafe Blood port of x86Sim's USB HID Usage Page 7 US keyboard map
+// (tools/launcher/core/src/keymap.rs & hid.rs::type_keys).
+
+pub const HID_KEY_LEFT_SHIFT: u32 = 225u32
+pub const HID_KEY_BACKSPACE: u32 = 0x2au32
+
+/// One key press for a character: its USB HID Usage Page 0x07 usage code and Shift flag.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Stroke {
+    pub usage: u32 = 0u32
+    pub shift: bool = false
+}
+
+priv fn km_find_in_run(c: u32, first: u32, plain: str, shifted: str) -> Option<Stroke> {
+    let i: u64 = 0u64
+    let pn = plain.len()
+    while i < pn {
+        if plain.byte(i).to_u32() == c {
+            return .Some(Stroke { usage: first + i.to_u32(), shift: false })
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    let sn = shifted.len()
+    while j < sn {
+        if shifted.byte(j).to_u32() == c {
+            return .Some(Stroke { usage: first + j.to_u32(), shift: true })
+        }
+        j += 1u64
+    }
+    .None
+}
+
+/// Map a Unicode scalar value (`u32`) to its USB HID keyboard page (0x07) stroke on a US layout,
+/// or `.None` when no single US key produces it (direct port of `keymap.rs::us_stroke`).
+pub fn us_stroke(c: u32) -> Option<Stroke> {
+    if c == 10u32 {
+        // '\n' -> Return (0x28)
+        return .Some(Stroke { usage: 0x28u32, shift: false })
+    }
+    if c == 9u32 {
+        // '\t' -> Tab (0x2b)
+        return .Some(Stroke { usage: 0x2bu32, shift: false })
+    }
+    if c == 32u32 {
+        // ' ' -> Space (0x2c)
+        return .Some(Stroke { usage: 0x2cu32, shift: false })
+    }
+    if c == 0u32 || c > 0x7eu32 {
+        return .None
+    }
+
+    // Run 1: 0x04..=0x1d (a-z / A-Z)
+    if km_find_in_run(c, 0x04u32, "abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ") is .Some(s) {
+        return .Some(s)
+    }
+    // Run 2: 0x1e..=0x27 (1-0 / !@#$%^&*())
+    if km_find_in_run(c, 0x1eu32, "1234567890", "!@#$%^&*()") is .Some(s) {
+        return .Some(s)
+    }
+    // Run 3: 0x2d..=0x38 (-=[]\ <ISO 0x32 skipped> ;'`,./)
+    // Split cleanly around 0x32 so no NUL byte is needed in string literals.
+    if km_find_in_run(c, 0x2du32, "-=[]\\", "_+{}|") is .Some(s) {
+        return .Some(s)
+    }
+    if km_find_in_run(c, 0x33u32, ";'`,./", ":\"~<>?") is .Some(s) {
+        return .Some(s)
+    }
+    .None
+}
+
+/// Convert US-ASCII text (plus `\b` backspace = 0x08) into the sequence of SIMHID wire commands
+/// (`key down/up <usage>`, holding Left Shift `225` around shifted characters), matching `hid.rs::type_keys`.
+/// Returns `.None` if any character has no US keystroke.
+pub fn type_keys(text: str) -> Option<Vec<str>> {
+    let strokes: Vec<Stroke> = []
+    for ch in text.chars() {
+        let cp: u32 = ch
+        if cp == 8u32 {
+            strokes.push(Stroke { usage: HID_KEY_BACKSPACE, shift: false })
+        } else {
+            let .Some(st) = us_stroke(cp) else {
+                return .None
+            }
+            strokes.push(st)
+        }
+    }
+
+    let lines: Vec<str> = []
+    for s in strokes {
+        if s.shift {
+            lines.push(fmt_key(true, HID_KEY_LEFT_SHIFT))
+        }
+        lines.push(fmt_key(true, s.usage))
+        lines.push(fmt_key(false, s.usage))
+        if s.shift {
+            lines.push(fmt_key(false, HID_KEY_LEFT_SHIFT))
+        }
+    }
+    .Some(move lines)
+}

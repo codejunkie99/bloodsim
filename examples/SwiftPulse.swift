@@ -39,7 +39,7 @@ struct ContentView: View {
                     Text("Live Counter: \(count)")
                         .font(.headline)
                         .accessibilityIdentifier("counter_label")
-                    ProgressView(value: progress)
+                    ProgressView(value: progress, total: 100)
                     HStack(spacing: 12) {
                         Button("Decrement") {
                             count -= 1
@@ -81,6 +81,7 @@ struct ContentView: View {
                     count = 0
                     progress = 20
                 }
+                .frame(maxWidth: .infinity)
                 .accessibilityIdentifier("btn_reset")
                 .background(.red)
                 .cornerRadius(14)

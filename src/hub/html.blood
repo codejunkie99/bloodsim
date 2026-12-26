@@ -77,10 +77,18 @@ pub fn hub_index_html() -> str {
       </div>
     </div>
     <div>
+      <h3>Runtime Backend</h3>
+      <div class=\"btn-grid\">
+        <button onclick=\"setBackend('blood')\" class=\"primary\" id=\"btn-be-blood\">Pure Blood</button>
+        <button onclick=\"setBackend('apple')\" id=\"btn-be-apple\">Apple iOS 27.2</button>
+      </div>
+    </div>
+    <div>
       <h3>Environment</h3>
       <div class=\"btn-grid\">
         <button onclick=\"setAppearance('dark')\">Dark Mode</button>
         <button onclick=\"setAppearance('light')\">Light Mode</button>
+        <button onclick=\"toggleFrame()\" style=\"grid-column:span 2\">Toggle Titanium Frame</button>
       </div>
     </div>
     <div>
@@ -99,12 +107,13 @@ pub fn hub_index_html() -> str {
     </div>
   </aside>
   <main>
-    <div class=\"bezel\">
+    <div class=\"bezel\" id=\"bezel-wrap\">
       <img id=\"screen\" src=\"/api/frame.png\" alt=\"BloodSim Screen\" onclick=\"onScreenClick(event)\">
     </div>
     <div class=\"controls\">
       <button onclick=\"launchApp('com.apple.springboard')\">Home</button>
       <button onclick=\"setAppearance('toggle')\">Toggle Appearance</button>
+      <button onclick=\"toggleFrame()\">Titanium Frame</button>
       <button onclick=\"refreshAll()\">Sync Frame</button>
     </div>
   </main>
@@ -195,6 +204,16 @@ async function setModel(m) {
 }
 async function setAppearance(mode) {
   await fetch('/api/appearance?mode=' + encodeURIComponent(mode), { method: 'POST' });
+  await refreshAll();
+}
+async function setBackend(mode) {
+  await fetch('/api/backend?mode=' + encodeURIComponent(mode), { method: 'POST' });
+  document.getElementById('btn-be-blood').classList.toggle('primary', mode !== 'apple');
+  document.getElementById('btn-be-apple').classList.toggle('primary', mode === 'apple');
+  await refreshAll();
+}
+async function toggleFrame() {
+  await fetch('/api/framed', { method: 'POST' });
   await refreshAll();
 }
 async function sendType() {

@@ -382,8 +382,8 @@ priv fn draw_circle(
     }
 }
 
-/// Render an Apple iOS 27 Liquid Glass surface (soft drop shadow, translucent frosted tint,
-/// specular top highlight sheen, top inner bevel, and hairline glass rim).
+/// Render an Apple iOS 27 Liquid Glass surface using real 2-pass Gaussian backdrop blur
+/// masked inside a continuous rounded-squircle SDF, with subtle custom tint glazing.
 priv fn draw_liquid_glass(
     mut pixels: Vec<u8>,
     buf_w: u32,
@@ -401,120 +401,32 @@ priv fn draw_liquid_glass(
     if w <= 0i32 || h <= 0i32 {
         return
     }
-    // 1. Soft ambient elevation shadow
-    let shadow_a = if dark { 68u8 } else { 20u8 }
-    draw_rounded_rect(
-        mut pixels,
-        buf_w,
-        buf_h,
-        x,
-        y + 3i32 * scale,
-        w,
-        h,
-        radius,
-        bloodsim.types.SimColor.rgba(0u8, 0u8, 0u8, shadow_a),
-    )
-
-    // 2. Frosted translucent backdrop tint with vertical light sheen
-    let top_col = if has_custom_bg {
-        let a = min_u32(custom_bg.a.to_u32(), 196u32).to_u8()
-        tint_shift(bloodsim.types.SimColor.rgba(custom_bg.r, custom_bg.g, custom_bg.b, a), 14i32)
-    } else if dark {
-        bloodsim.types.SimColor.rgba(54u8, 60u8, 82u8, 178u8)
-    } else {
-        bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 224u8)
+    let blur_px = max_i32(4i32, min_i32(16i32 * scale, min_i32(w, h) / 4i32))
+    draw_liquid_glass_panel(mut pixels, buf_w, buf_h, x, y, w, h, radius.to_f32(), blur_px, dark, false)
+    if has_custom_bg && custom_bg.a > 0u8 {
+        let glaze_a = min_u32(custom_bg.a.to_u32(), if dark { 118u32 } else { 152u32 }).to_u8()
+        let top_c = tint_shift(bloodsim.types.SimColor.rgba(custom_bg.r, custom_bg.g, custom_bg.b, glaze_a), 8i32)
+        let bot_c = tint_shift(bloodsim.types.SimColor.rgba(custom_bg.r, custom_bg.g, custom_bg.b, glaze_a), -6i32)
+        draw_rounded_rect_grad(mut pixels, buf_w, buf_h, x + scale, y + scale, max_i32(0i32, w - 2i32 * scale), max_i32(0i32, h - 2i32 * scale), max_i32(0i32, radius - scale), top_c, bot_c)
     }
-    let bot_col = if has_custom_bg {
-        let a = min_u32(custom_bg.a.to_u32(), 210u32).to_u8()
-        tint_shift(bloodsim.types.SimColor.rgba(custom_bg.r, custom_bg.g, custom_bg.b, a), -10i32)
-    } else if dark {
-        bloodsim.types.SimColor.rgba(26u8, 30u8, 44u8, 196u8)
-    } else {
-        bloodsim.types.SimColor.rgba(242u8, 245u8, 252u8, 206u8)
-    }
-    draw_rounded_rect_grad(mut pixels, buf_w, buf_h, x, y, w, h, radius, top_col, bot_col)
-
-    // 3. Top specular refraction band
-    let sheen_h = max_i32(4i32, min_i32(h / 3i32, 32i32 * scale))
-    let sheen_a = if dark { 24u8 } else { 64u8 }
-    draw_rounded_rect_grad(
-        mut pixels,
-        buf_w,
-        buf_h,
-        x + scale,
-        y + scale,
-        max_i32(0i32, w - 2i32 * scale),
-        sheen_h,
-        max_i32(0i32, radius - scale),
-        bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, sheen_a),
-        bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 0u8),
-    )
-
-    // 4. Crisp top highlight bevel
-    let r = min_i32(radius, min_i32(w / 2i32, h / 2i32))
-    let bevel_a = if dark { 92u8 } else { 230u8 }
-    fill_hspan_rgba(mut pixels, buf_w, buf_h, x + r, x + w - r, y + scale, 255u8, 255u8, 255u8, bevel_a)
-
-    // 5. Hairline Liquid Glass rim border
-    let rim = if dark {
-        bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 52u8)
-    } else {
-        bloodsim.types.SimColor.rgba(175u8, 184u8, 204u8, 130u8)
-    }
-    stroke_rounded_rect(mut pixels, buf_w, buf_h, x, y, w, h, radius, max_i32(1i32, scale / 2i32), rim)
 }
 
 // ============================================================================
-// Wallpaper, Display Corner Clipping, Dynamic Island, Status Bar, Home Bar
+// Wallpaper, App Canvas, Display Corner Clipping, Dynamic Island, Status Bar
 // ============================================================================
-
-/// Soft quadratic-falloff radial glow for smooth iOS 27 mesh wallpaper ambiance (no sqrt needed!).
-priv fn draw_radial_glow(
-    mut pixels: Vec<u8>,
-    buf_w: u32,
-    buf_h: u32,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    color: bloodsim.types.SimColor,
-) {
-    if radius <= 1.0f32 || color.a == 0u8 {
-        return
-    }
-    let ri = radius.to_i32() + 1i32
-    let x0 = max_i32(0i32, cx.to_i32() - ri)
-    let x1 = min_i32(buf_w.to_i32() - 1i32, cx.to_i32() + ri)
-    let y0 = max_i32(0i32, cy.to_i32() - ri)
-    let y1 = min_i32(buf_h.to_i32() - 1i32, cy.to_i32() + ri)
-    let inv_r2 = 1.0f32 / (radius * radius)
-    let base_a = color.a.to_f32()
-    let py = y0
-    while py <= y1 {
-        let dy = (py.to_f32() + 0.5f32) - cy
-        let dy2 = dy * dy
-        let row_base = py.to_u64() * buf_w.to_u64()
-        let px = x0
-        while px <= x1 {
-            let dx = (px.to_f32() + 0.5f32) - cx
-            let u = (dx * dx + dy2) * inv_r2
-            if u < 1.0f32 {
-                let falloff = 1.0f32 - u
-                let sa = (base_a * falloff * falloff + 0.5f32).to_u32()
-                if sa > 0u32 {
-                    let inv = 255u32 - sa
-                    let idx = (row_base + px.to_u64()) * 4u64
-                    pixels[idx] = ((color.r.to_u32() * sa + pixels[idx].to_u32() * inv + 127u32) / 255u32).to_u8()
-                    pixels[idx + 1u64] = ((color.g.to_u32() * sa + pixels[idx + 1u64].to_u32() * inv + 127u32) / 255u32).to_u8()
-                    pixels[idx + 2u64] = ((color.b.to_u32() * sa + pixels[idx + 2u64].to_u32() * inv + 127u32) / 255u32).to_u8()
-                }
-            }
-            px = px + 1i32
-        }
-        py = py + 1i32
-    }
-}
 
 priv fn draw_default_wallpaper(
+    mut pixels: Vec<u8>,
+    w: u32,
+    h: u32,
+    appearance: bloodsim.types.Appearance,
+) {
+    draw_ios_wallpaper(mut pixels, w, h, appearance == .Dark)
+}
+
+/// Authentic Apple HIG System Grouped background for iOS apps (pure OLED black in Dark Mode,
+/// Apple systemGroupedBackground #F2F2F7 in Light Mode).
+priv fn draw_ios_app_canvas(
     mut pixels: Vec<u8>,
     w: u32,
     h: u32,
@@ -524,53 +436,20 @@ priv fn draw_default_wallpaper(
     let hi = h.to_i32()
     match appearance {
         .Dark => {
-            // Sleek iOS 27 Obsidian / Deep Indigo vertical multi-stop gradient
-            let mid = hi / 2i32
-            let c0 = bloodsim.types.SimColor.rgb(12u8, 16u8, 30u8)
-            let c1 = bloodsim.types.SimColor.rgb(20u8, 25u8, 44u8)
-            let c2 = bloodsim.types.SimColor.rgb(10u8, 12u8, 20u8)
-            fill_rect_vgradient(mut pixels, w, h, 0i32, 0i32, wi, mid, c0, c1)
-            fill_rect_vgradient(mut pixels, w, h, 0i32, mid, wi, hi - mid, c1, c2)
-            // Soft radial mesh glows for Liquid Glass refraction depth
-            let aura_r = min_i32(wi, hi).to_f32() * 0.72f32
-            draw_radial_glow(
-                mut pixels,
-                w,
-                h,
-                wi.to_f32() * 0.22f32,
-                hi.to_f32() * 0.18f32,
-                aura_r,
-                bloodsim.types.SimColor.rgba(52u8, 108u8, 235u8, 56u8),
-            )
-            draw_radial_glow(
-                mut pixels,
-                w,
-                h,
-                wi.to_f32() * 0.80f32,
-                hi.to_f32() * 0.76f32,
-                aura_r * 0.90f32,
-                bloodsim.types.SimColor.rgba(148u8, 68u8, 235u8, 44u8),
-            )
+            let c0 = bloodsim.types.SimColor.rgb(0u8, 0u8, 0u8)
+            let c1 = bloodsim.types.SimColor.rgb(6u8, 7u8, 12u8)
+            fill_rect_vgradient(mut pixels, w, h, 0i32, 0i32, wi, hi, c0, c1)
         }
         .Light => {
-            let c0 = bloodsim.types.SimColor.rgb(245u8, 247u8, 253u8)
-            let c1 = bloodsim.types.SimColor.rgb(233u8, 238u8, 248u8)
-            fill_rect_vgradient(mut pixels, w, h, 0i32, 0i32, wi, hi, c0, c1)
-            let aura_r = min_i32(wi, hi).to_f32() * 0.65f32
-            draw_radial_glow(
-                mut pixels,
-                w,
-                h,
-                wi.to_f32() * 0.20f32,
-                hi.to_f32() * 0.16f32,
-                aura_r,
-                bloodsim.types.SimColor.rgba(120u8, 185u8, 255u8, 42u8),
-            )
+            let c0 = bloodsim.types.SimColor.rgb(242u8, 242u8, 247u8)
+            fill_rect_vgradient(mut pixels, w, h, 0i32, 0i32, wi, hi, c0, c0)
         }
     }
 }
 
-priv fn draw_ios_chrome(
+/// Render crisp anti-aliased TrueType iOS 27 hardware chrome (Dynamic Island, Status Bar, Home Indicator).
+priv fn draw_ios_chrome_ttf(
+    mut fonts: FontFamily,
     mut pixels: Vec<u8>,
     w: u32,
     h: u32,
@@ -583,15 +462,15 @@ priv fn draw_ios_chrome(
     let w_pt = spec.width_pt.to_i32()
     let h_pt = spec.height_pt.to_i32()
     let fg = if on_dark_bg {
-        bloodsim.types.SimColor.rgb(248u8, 249u8, 255u8)
+        bloodsim.types.SimColor.rgb(255u8, 255u8, 255u8)
     } else {
-        bloodsim.types.SimColor.rgb(22u8, 22u8, 28u8)
+        bloodsim.types.SimColor.rgb(0u8, 0u8, 0u8)
     }
-    let fg_dim = bloodsim.types.SimColor.rgba(fg.r, fg.g, fg.b, 84u8)
+    let fg_dim = bloodsim.types.SimColor.rgba(fg.r, fg.g, fg.b, 86u8)
 
     // 1. Dynamic Island (iPhone 16 / 17 Pro / 17 Pro Max)
-    let island_w_pt = 122i32
-    let island_h_pt = 34i32
+    let island_w_pt = 124i32
+    let island_h_pt = 36i32
     let island_x_pt = (w_pt - island_w_pt) / 2i32
     let island_y_pt = 11i32
     if spec.has_dynamic_island {
@@ -601,6 +480,7 @@ priv fn draw_ios_chrome(
         let ih = island_h_pt * sc
         let ir = ih / 2i32
         draw_rounded_rect(mut pixels, w, h, ix, iy, iw, ih, ir, bloodsim.types.SimColor.rgb(0u8, 0u8, 0u8))
+        // Subtle inner rim visible only against dark glass
         stroke_rounded_rect(
             mut pixels,
             w,
@@ -611,21 +491,21 @@ priv fn draw_ios_chrome(
             ih,
             ir,
             max_i32(1i32, sc / 2i32),
-            bloodsim.types.SimColor.rgba(60u8, 64u8, 76u8, 150u8),
+            bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 18u8),
         )
-        // Subtle TrueDepth front camera lens ring on the right side of the Dynamic Island
-        let lens_cx = (ix + iw - 18i32 * sc).to_f32()
+        // Subtle TrueDepth front camera lens on the right side of the Dynamic Island
+        let lens_cx = (ix + iw - 19i32 * sc).to_f32()
         let lens_cy = (iy + ih / 2i32).to_f32()
-        draw_circle(mut pixels, w, h, lens_cx, lens_cy, 6.2f32 * sc.to_f32(), bloodsim.types.SimColor.rgb(18u8, 22u8, 32u8))
-        draw_circle(mut pixels, w, h, lens_cx, lens_cy, 4.0f32 * sc.to_f32(), bloodsim.types.SimColor.rgb(12u8, 34u8, 66u8))
+        draw_circle(mut pixels, w, h, lens_cx, lens_cy, 5.8f32 * sc.to_f32(), bloodsim.types.SimColor.rgb(12u8, 14u8, 22u8))
+        draw_circle(mut pixels, w, h, lens_cx, lens_cy, 3.6f32 * sc.to_f32(), bloodsim.types.SimColor.rgb(16u8, 30u8, 56u8))
         draw_circle(
             mut pixels,
             w,
             h,
-            lens_cx - 1.4f32 * sc.to_f32(),
-            lens_cy - 1.4f32 * sc.to_f32(),
-            1.4f32 * sc.to_f32(),
-            bloodsim.types.SimColor.rgba(120u8, 200u8, 255u8, 205u8),
+            lens_cx - 1.2f32 * sc.to_f32(),
+            lens_cy - 1.2f32 * sc.to_f32(),
+            1.2f32 * sc.to_f32(),
+            bloodsim.types.SimColor.rgba(110u8, 175u8, 240u8, 145u8),
         )
     }
 
@@ -636,35 +516,34 @@ priv fn draw_ios_chrome(
         } else if spec.is_watch {
             14i32
         } else {
-            12i32
+            14i32
         }
         let bar_cy = bar_cy_pt * sc
-        let sc_u = max_u32(1u32, spec.scale)
-        let time_font_px = (if spec.is_watch { 12u32 } else { 14u32 }) * sc_u
-        let time_dims = measure_text_px(status_bar.time_text, time_font_px)
+        let time_font_px = (if spec.is_watch { 12.5f32 } else { 15.5f32 }) * sc.to_f32()
+        let time_dims = FontFamily.measure_text(fonts, status_bar.time_text, time_font_px, .Semibold)
         let time_y = bar_cy - (time_dims.1.to_i32() / 2i32)
         let time_x = if spec.has_dynamic_island {
             let ear_w = island_x_pt * sc
-            max_i32(14i32 * sc, (ear_w - time_dims.0.to_i32()) / 2i32)
+            max_i32(22i32 * sc, (ear_w - time_dims.0.to_i32()) / 2i32 + 4i32 * sc)
         } else if spec.is_watch {
             16i32 * sc
         } else {
-            20i32 * sc
+            24i32 * sc
         }
-        draw_text_px(mut pixels, w, h, time_x, time_y, status_bar.time_text, time_font_px, .Semibold, fg)
+        FontFamily.draw_text(mut fonts, mut pixels, w, h, time_x, time_y, status_bar.time_text, time_font_px, .Semibold, fg)
 
-        // Right status cluster: Battery pill + Wi-Fi + Carrier ("5G") + Cellular Signal Bars
-        let right_cursor = (w_pt - (if spec.is_watch { 16i32 } else { 20i32 })) * sc
+        // Right status cluster: Battery pill + Wi-Fi + Carrier ("5G") + 4 Cellular Signal Bars
+        let right_cursor = (w_pt - (if spec.is_watch { 16i32 } else { 24i32 })) * sc
 
-        // Battery terminal nub + pill
-        let bat_w = (if spec.is_watch { 20i32 } else { 24i32 }) * sc
+        // Sleek Apple Battery pill + terminal nub
+        let bat_w = (if spec.is_watch { 20i32 } else { 25i32 }) * sc
         let bat_h = (if spec.is_watch { 10i32 } else { 12i32 }) * sc
-        let nub_w = 2i32 * sc
+        let nub_w = max_i32(2i32, (3i32 * sc) / 2i32)
         let nub_h = 4i32 * sc
         let nub_x = right_cursor - nub_w
         let bat_x = nub_x - sc - bat_w
         let bat_y = bar_cy - bat_h / 2i32
-        draw_rounded_rect(mut pixels, w, h, nub_x, bar_cy - nub_h / 2i32, nub_w, nub_h, sc, fg_dim)
+        draw_rounded_rect(mut pixels, w, h, nub_x, bar_cy - nub_h / 2i32, nub_w, nub_h, sc, bloodsim.types.SimColor.rgba(fg.r, fg.g, fg.b, 130u8))
         stroke_rounded_rect(
             mut pixels,
             w,
@@ -675,7 +554,7 @@ priv fn draw_ios_chrome(
             bat_h,
             3i32 * sc,
             max_i32(1i32, sc),
-            bloodsim.types.SimColor.rgba(fg.r, fg.g, fg.b, 160u8),
+            bloodsim.types.SimColor.rgba(fg.r, fg.g, fg.b, 128u8),
         )
         let pct = min_u32(100u32, status_bar.battery_pct.to_u32())
         let inner_max_w = max_i32(1i32, bat_w - 4i32 * sc)
@@ -684,32 +563,30 @@ priv fn draw_ios_chrome(
             bloodsim.types.SimColor.rgb(255u8, 59u8, 48u8)
         } else if pct <= 20u32 {
             bloodsim.types.SimColor.rgb(255u8, 204u8, 0u8)
-        } else if pct >= 80u32 {
-            bloodsim.types.SimColor.rgb(52u8, 199u8, 89u8)
         } else {
             fg
         }
         if fill_w > 0i32 {
-            draw_rounded_rect(mut pixels, w, h, bat_x + 2i32 * sc, bat_y + 2i32 * sc, fill_w, bat_h - 4i32 * sc, sc, bat_col)
+            draw_rounded_rect(mut pixels, w, h, bat_x + 2i32 * sc, bat_y + 2i32 * sc, fill_w, bat_h - 4i32 * sc, max_i32(1i32, (3i32 * sc) / 2i32), bat_col)
         }
         right_cursor = bat_x - 6i32 * sc
 
         if !spec.is_watch {
             // Wi-Fi icon
-            let wifi_sz = (13i32 * sc).to_u32()
+            let wifi_sz = (14i32 * sc).to_u32()
             let wifi_cx = right_cursor - (wifi_sz.to_i32() / 2i32)
             let wifi_col = if status_bar.wifi_bars > 0u8 { fg } else { fg_dim }
             draw_sf_symbol(mut pixels, w, h, wifi_cx, bar_cy, wifi_sz, "wifi", wifi_col)
             right_cursor = wifi_cx - (wifi_sz.to_i32() / 2i32) - 5i32 * sc
 
-            // Carrier label (e.g. "5G")
+            // Carrier label ("5G")
             if status_bar.carrier.len() > 0u64 {
-                let car_font = 11u32 * sc_u
-                let cdims = measure_text_px(status_bar.carrier, car_font)
+                let car_font = 11.5f32 * sc.to_f32()
+                let cdims = FontFamily.measure_text(fonts, status_bar.carrier, car_font, .Semibold)
                 let cx = right_cursor - cdims.0.to_i32()
                 let cy = bar_cy - (cdims.1.to_i32() / 2i32)
-                draw_text_px(mut pixels, w, h, cx, cy, status_bar.carrier, car_font, .Semibold, fg)
-                right_cursor = cx - 6i32 * sc
+                FontFamily.draw_text(mut fonts, mut pixels, w, h, cx, cy, status_bar.carrier, car_font, .Semibold, fg)
+                right_cursor = cx - 5i32 * sc
             }
 
             // 4 Ascending cellular signal bars
@@ -734,17 +611,18 @@ priv fn draw_ios_chrome(
         } else if spec.is_watch {
             70i32
         } else {
-            136i32
+            138i32
         }
         let ind_h_pt = 5i32
-        let ind_y_pt = if spec.is_watch { h_pt - 8i32 } else { h_pt - 11i32 }
+        let ind_y_pt = if spec.is_watch { h_pt - 8i32 } else { h_pt - 10i32 }
         let ind_x = ((w_pt - ind_w_pt) / 2i32) * sc
         let ind_y = ind_y_pt * sc
         let ind_w = ind_w_pt * sc
         let ind_h = ind_h_pt * sc
-        let ind_col = match appearance {
-            .Dark => bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 196u8)
-            .Light => bloodsim.types.SimColor.rgba(24u8, 24u8, 30u8, 180u8)
+        let ind_col = if on_dark_bg {
+            bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 215u8)
+        } else {
+            bloodsim.types.SimColor.rgba(0u8, 0u8, 0u8, 196u8)
         }
         draw_rounded_rect(mut pixels, w, h, ind_x, ind_y, ind_w, ind_h, ind_h / 2i32, ind_col)
     }
@@ -863,7 +741,8 @@ priv fn draw_node_background(
     next_on_dark
 }
 
-priv fn draw_aligned_text_box(
+priv fn draw_aligned_text_box_ttf(
+    mut fonts: FontFamily,
     mut pixels: Vec<u8>,
     buf_w: u32,
     buf_h: u32,
@@ -880,10 +759,10 @@ priv fn draw_aligned_text_box(
     if text.len() == 0u64 || w <= 0i32 || h <= 0i32 {
         return
     }
-    let dims = measure_text_px(text, font_size_px)
-    let gs = font_scale_for_px(font_size_px)
-    let line_step = (9u32 * gs).to_i32()
-    let glyph_h = (7u32 * gs).to_i32()
+    let fpx = font_size_px.to_f32()
+    let dims = FontFamily.measure_text(fonts, text, fpx, weight)
+    let glyph_h = max_i32(1i32, dims.1.to_i32())
+    let line_step = max_i32(glyph_h + 2i32, (fpx * 1.28f32 + 0.5f32).to_i32())
 
     // Fast path: fits on a single line (or box only fits 1 line)
     if dims.0.to_i32() <= w || h < line_step + glyph_h {
@@ -892,34 +771,35 @@ priv fn draw_aligned_text_box(
             .Center => x + max_i32(0i32, (w - dims.0.to_i32()) / 2i32)
             .Trailing => x + max_i32(0i32, w - dims.0.to_i32())
         }
-        let ty = y + max_i32(0i32, (h - dims.1.to_i32()) / 2i32)
-        draw_text_clipped_px(mut pixels, buf_w, buf_h, tx, ty, w, text, font_size_px, weight, color)
+        let ty = y + max_i32(0i32, (h - glyph_h) / 2i32)
+        FontFamily.draw_text(mut fonts, mut pixels, buf_w, buf_h, tx, ty, text, fpx, weight, color)
         return
     }
 
-    // Word-wrap across lines when text overflows width and box has vertical space
-    let adv_x = (6u32 * gs).to_i32()
-    let max_cols = max_i32(1i32, (w + gs.to_i32()) / max_i32(1i32, adv_x))
+    // Word-wrap across lines using actual TrueType measured line widths
     let lines: Vec<str> = []
     let cur = std.text.Builder.new()
-    let cur_len = 0i32
     let words = text.split(" ")
+    let has_cur = false
     for wi in 0u64..words.len() {
         let word = words[wi]
-        let wlen = word.len().to_i32()
-        if cur_len > 0i32 && cur_len + 1i32 + wlen > max_cols {
-            lines.push(cur.to_str())
-            cur.clear()
-            cur_len = 0i32
+        if has_cur {
+            let candidate = "${cur.to_str()} ${word}"
+            let cdims = FontFamily.measure_text(fonts, candidate, fpx, weight)
+            if cdims.0.to_i32() > w {
+                lines.push(cur.to_str())
+                cur.clear()
+                cur.push_str(word)
+            } else {
+                cur.push_str(" ")
+                cur.push_str(word)
+            }
+        } else {
+            cur.push_str(word)
+            has_cur = true
         }
-        if cur_len > 0i32 {
-            cur.push_str(" ")
-            cur_len = cur_len + 1i32
-        }
-        cur.push_str(word)
-        cur_len = cur_len + wlen
     }
-    if cur_len > 0i32 {
+    if has_cur {
         lines.push(cur.finish())
     }
     let total_h = if lines.len() == 0u64 {
@@ -932,18 +812,19 @@ priv fn draw_aligned_text_box(
         if cur_y + glyph_h > y + h + line_step {
             break
         }
-        let ldims = measure_text_px(line, font_size_px)
+        let ldims = FontFamily.measure_text(fonts, line, fpx, weight)
         let tx = match align {
             .Leading => x
             .Center => x + max_i32(0i32, (w - ldims.0.to_i32()) / 2i32)
             .Trailing => x + max_i32(0i32, w - ldims.0.to_i32())
         }
-        draw_text_clipped_px(mut pixels, buf_w, buf_h, tx, cur_y, w, line, font_size_px, weight, color)
+        FontFamily.draw_text(mut fonts, mut pixels, buf_w, buf_h, tx, cur_y, line, fpx, weight, color)
         cur_y = cur_y + line_step
     }
 }
 
 priv fn render_node_walk(
+    mut fonts: FontFamily,
     tree: bloodsim.types.UiTree,
     rects: [bloodsim.types.SimRect],
     has_rect: [bool],
@@ -979,8 +860,6 @@ priv fn render_node_walk(
 
     match n.kind {
         .Root => {
-            // Root full-screen wallpaper/gradient/opaque-bg is painted in render_frame.
-            // Only paint glass overlay or translucent tint if requested on Root.
             if n.has_glass || (n.has_bg && !n.has_gradient && n.bg.a > 0u8 && n.bg.a < 255u8) {
                 child_on_dark = draw_node_background(mut pixels, buf_w, buf_h, x, y, rw, rh, 0u32, n, sc, on_dark)
             }
@@ -988,39 +867,57 @@ priv fn render_node_walk(
         .NavigationStack => {
             child_on_dark = draw_node_background(mut pixels, buf_w, buf_h, x, y, rw, rh, 0u32, n, sc, on_dark)
             if n.label.len() > 0u64 {
+                // Authentic Apple HIG seamless Large Title header (no harsh boxy bar)
                 let nav_h = nav_bar_height_pt(spec) * sc
-                let nav_bg = if dark_mode {
-                    bloodsim.types.SimColor.rgba(22u8, 25u8, 36u8, 175u8)
-                } else {
-                    bloodsim.types.SimColor.rgba(248u8, 249u8, 253u8, 215u8)
-                }
-                fill_rect_vgradient(mut pixels, buf_w, buf_h, x, y, rw, nav_h, nav_bg, nav_bg)
-                let sep = if dark_mode {
-                    bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 32u8)
-                } else {
-                    bloodsim.types.SimColor.rgba(60u8, 60u8, 67u8, 38u8)
-                }
-                fill_hspan_rgba(mut pixels, buf_w, buf_h, x, x + rw, y + nav_h - max_i32(1i32, sc / 2i32), sep.r, sep.g, sep.b, sep.a)
-                let title_font = (if spec.is_watch { 15u32 } else { 19u32 }) * sc_u
+                let title_font = (if spec.is_watch { 16u32 } else { 30u32 }) * sc_u
                 let ink = resolve_ink(n.fg, dark_mode, n.enabled)
-                let pad = 16i32 * sc
-                draw_aligned_text_box(mut pixels, buf_w, buf_h, x + pad, y, max_i32(0i32, rw - pad * 2i32), nav_h, n.label, title_font, .Bold, .Leading, ink)
+                let pad = 20i32 * sc
+                draw_aligned_text_box_ttf(
+                    mut fonts,
+                    mut pixels,
+                    buf_w,
+                    buf_h,
+                    x + pad,
+                    y + 4i32 * sc,
+                    max_i32(0i32, rw - pad * 2i32),
+                    nav_h - 4i32 * sc,
+                    n.label,
+                    title_font,
+                    .Bold,
+                    .Leading,
+                    ink,
+                )
             }
         }
         .Card => {
-            let r_pt = if n.corner_radius > 0u32 { n.corner_radius } else { 18u32 }
-            if n.has_glass || (!n.has_bg && !n.has_gradient) {
+            let r_pt = if n.corner_radius > 0u32 { n.corner_radius } else { 20u32 }
+            if n.has_glass {
                 draw_liquid_glass(mut pixels, buf_w, buf_h, x, y, rw, rh, r_pt.to_i32() * sc, sc, dark_mode, n.has_bg, n.bg)
                 if n.has_bg && n.bg.a > 128u8 {
                     child_on_dark = color_luminance(n.bg) < 175u32
                 } else {
                     child_on_dark = dark_mode
                 }
-                if n.border_width > 0u32 && n.border_color.a > 0u8 {
-                    stroke_rounded_rect(mut pixels, buf_w, buf_h, x, y, rw, rh, r_pt.to_i32() * sc, n.border_width.to_i32() * sc, n.border_color)
+            } else if !n.has_bg && !n.has_gradient {
+                // Authentic Apple HIG secondarySystemGroupedBackground card (#1C1C1E dark / #FFFFFF light)
+                let card_bg = if dark_mode {
+                    bloodsim.types.SimColor.rgb(28u8, 28u8, 30u8)
+                } else {
+                    bloodsim.types.SimColor.rgb(255u8, 255u8, 255u8)
                 }
+                let rim_col = if dark_mode {
+                    bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 22u8)
+                } else {
+                    bloodsim.types.SimColor.rgba(0u8, 0u8, 0u8, 14u8)
+                }
+                draw_rounded_rect(mut pixels, buf_w, buf_h, x, y, rw, rh, r_pt.to_i32() * sc, card_bg)
+                stroke_rounded_rect(mut pixels, buf_w, buf_h, x, y, rw, rh, r_pt.to_i32() * sc, max_i32(1i32, sc / 2i32), rim_col)
+                child_on_dark = dark_mode
             } else {
-                child_on_dark = draw_node_background(mut pixels, buf_w, buf_h, x, y, rw, rh, 18u32, n, sc, on_dark)
+                child_on_dark = draw_node_background(mut pixels, buf_w, buf_h, x, y, rw, rh, 20u32, n, sc, on_dark)
+            }
+            if n.border_width > 0u32 && n.border_color.a > 0u8 {
+                stroke_rounded_rect(mut pixels, buf_w, buf_h, x, y, rw, rh, r_pt.to_i32() * sc, n.border_width.to_i32() * sc, n.border_color)
             }
         }
         .List => {
@@ -1028,9 +925,9 @@ priv fn render_node_walk(
                 child_on_dark = draw_node_background(mut pixels, buf_w, buf_h, x, y, rw, rh, 16u32, n, sc, on_dark)
             } else {
                 let list_bg = if dark_mode {
-                    bloodsim.types.SimColor.rgba(28u8, 30u8, 42u8, 178u8)
+                    bloodsim.types.SimColor.rgb(28u8, 28u8, 30u8)
                 } else {
-                    bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 226u8)
+                    bloodsim.types.SimColor.rgb(255u8, 255u8, 255u8)
                 }
                 draw_rounded_rect(mut pixels, buf_w, buf_h, x, y, rw, rh, 16i32 * sc, list_bg)
                 child_on_dark = dark_mode
@@ -1074,12 +971,11 @@ priv fn render_node_walk(
                 draw_rounded_rect_grad(mut pixels, buf_w, buf_h, x, y, rw, rh, r_px, n.bg, n.bg2)
                 btn_on_dark = ((color_luminance(n.bg) + color_luminance(n.bg2)) / 2u32) < 175u32
             } else if n.has_bg && n.bg.a > 0u8 {
-                let top_c = tint_shift(n.bg, 10i32)
-                let bot_c = tint_shift(n.bg, -10i32)
+                let top_c = tint_shift(n.bg, 8i32)
+                let bot_c = tint_shift(n.bg, -6i32)
                 draw_rounded_rect_grad(mut pixels, buf_w, buf_h, x, y, rw, rh, r_px, top_c, bot_c)
                 btn_on_dark = color_luminance(n.bg) < 175u32
             } else if n.children.len() == 0u64 {
-                // Default iOS system accent button with subtle vertical sheen
                 let base = if dark_mode {
                     bloodsim.types.SimColor.rgb(10u8, 132u8, 255u8)
                 } else {
@@ -1090,7 +986,7 @@ priv fn render_node_walk(
                 } else {
                     bloodsim.types.SimColor.rgba(base.r, base.g, base.b, 110u8)
                 }
-                draw_rounded_rect_grad(mut pixels, buf_w, buf_h, x, y, rw, rh, r_px, tint_shift(eff, 14i32), tint_shift(eff, -10i32))
+                draw_rounded_rect_grad(mut pixels, buf_w, buf_h, x, y, rw, rh, r_px, tint_shift(eff, 10i32), tint_shift(eff, -8i32))
                 btn_on_dark = true
             } else {
                 btn_on_dark = on_dark
@@ -1107,18 +1003,18 @@ priv fn render_node_walk(
                 let weight = if n.weight == .Regular { bloodsim.types.TextWeight.Semibold } else { n.weight }
                 if n.symbol.len() > 0u64 && n.label.len() > 0u64 {
                     let sym_sz = max_u32(14u32, n.font_size) * sc_u
-                    let tdims = measure_text_px(n.label, font_px)
-                    let gap = 6i32 * sc
+                    let tdims = FontFamily.measure_text(fonts, n.label, font_px.to_f32(), weight)
+                    let gap = 7i32 * sc
                     let total_w = sym_sz.to_i32() + gap + tdims.0.to_i32()
                     let sx = x + max_i32(4i32 * sc, (rw - total_w) / 2i32)
                     draw_sf_symbol(mut pixels, buf_w, buf_h, sx + sym_sz.to_i32() / 2i32, y + rh / 2i32, sym_sz, n.symbol, ink)
                     let ty = y + max_i32(0i32, (rh - tdims.1.to_i32()) / 2i32)
-                    draw_text_clipped_px(mut pixels, buf_w, buf_h, sx + sym_sz.to_i32() + gap, ty, max_i32(0i32, x + rw - (sx + sym_sz.to_i32() + gap)), n.label, font_px, weight, ink)
+                    FontFamily.draw_text(mut fonts, mut pixels, buf_w, buf_h, sx + sym_sz.to_i32() + gap, ty, n.label, font_px.to_f32(), weight, ink)
                 } else if n.symbol.len() > 0u64 {
                     let sym_sz = min_u32(max_u32(16u32, n.font_size) * sc_u, (min_i32(rw, rh) * 3i32 / 5i32).to_u32())
                     draw_sf_symbol(mut pixels, buf_w, buf_h, x + rw / 2i32, y + rh / 2i32, sym_sz, n.symbol, ink)
                 } else {
-                    draw_aligned_text_box(mut pixels, buf_w, buf_h, x + 4i32 * sc, y, max_i32(0i32, rw - 8i32 * sc), rh, n.label, font_px, weight, .Center, ink)
+                    draw_aligned_text_box_ttf(mut fonts, mut pixels, buf_w, buf_h, x + 4i32 * sc, y, max_i32(0i32, rw - 8i32 * sc), rh, n.label, font_px, weight, .Center, ink)
                 }
             }
         }
@@ -1128,7 +1024,8 @@ priv fn render_node_walk(
             let py = effective_pad_y(n, spec.is_watch) * sc
             let font_px = max_u32(8u32, n.font_size) * sc_u
             let ink = resolve_ink(n.fg, text_on_dark, n.enabled)
-            draw_aligned_text_box(
+            draw_aligned_text_box_ttf(
+                mut fonts,
                 mut pixels,
                 buf_w,
                 buf_h,
@@ -1144,20 +1041,20 @@ priv fn render_node_walk(
             )
         }
         .TextField => {
-            let r_px = (if n.corner_radius > 0u32 { n.corner_radius } else { 10u32 }).to_i32() * sc
+            let r_px = (if n.corner_radius > 0u32 { n.corner_radius } else { 12u32 }).to_i32() * sc
             let field_bg = if n.has_bg && n.bg.a > 0u8 {
                 n.bg
             } else if dark_mode {
-                bloodsim.types.SimColor.rgba(24u8, 28u8, 40u8, 215u8)
+                bloodsim.types.SimColor.rgb(28u8, 28u8, 30u8)
             } else {
-                bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 238u8)
+                bloodsim.types.SimColor.rgb(255u8, 255u8, 255u8)
             }
             let border = if n.border_width > 0u32 && n.border_color.a > 0u8 {
                 n.border_color
             } else if dark_mode {
-                bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 48u8)
+                bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 36u8)
             } else {
-                bloodsim.types.SimColor.rgba(175u8, 182u8, 198u8, 190u8)
+                bloodsim.types.SimColor.rgba(60u8, 60u8, 67u8, 46u8)
             }
             draw_rounded_rect(mut pixels, buf_w, buf_h, x, y, rw, rh, r_px, field_bg)
             stroke_rounded_rect(mut pixels, buf_w, buf_h, x, y, rw, rh, r_px, max_i32(1i32, sc / 2i32), border)
@@ -1169,34 +1066,31 @@ priv fn render_node_walk(
             let ink = if has_val {
                 resolve_ink(n.fg, field_dark, n.enabled)
             } else if field_dark {
-                bloodsim.types.SimColor.rgba(160u8, 166u8, 184u8, 200u8)
+                bloodsim.types.SimColor.rgba(142u8, 142u8, 147u8, 230u8)
             } else {
-                bloodsim.types.SimColor.rgba(130u8, 134u8, 148u8, 210u8)
+                bloodsim.types.SimColor.rgba(142u8, 142u8, 147u8, 230u8)
             }
-            draw_aligned_text_box(mut pixels, buf_w, buf_h, x + pad, y, max_i32(0i32, rw - pad * 2i32), rh, display_str, font_px, .Regular, .Leading, ink)
+            draw_aligned_text_box_ttf(mut fonts, mut pixels, buf_w, buf_h, x + pad, y, max_i32(0i32, rw - pad * 2i32), rh, display_str, font_px, .Regular, .Leading, ink)
         }
         .Toggle => {
             let sw_w = (if spec.is_watch { 38i32 } else { 51i32 }) * sc
             let sw_h = (if spec.is_watch { 22i32 } else { 31i32 }) * sc
             let sw_x = x + rw - sw_w - 4i32 * sc
             let sw_y = y + (rh - sw_h) / 2i32
-            // Label on left
             let font_px = max_u32(12u32, n.font_size) * sc_u
             let ink = resolve_ink(n.fg, on_dark, n.enabled)
             let label_w = max_i32(0i32, sw_x - x - 10i32 * sc)
-            draw_aligned_text_box(mut pixels, buf_w, buf_h, x + 4i32 * sc, y, label_w, rh, n.label, font_px, n.weight, .Leading, ink)
+            draw_aligned_text_box_ttf(mut fonts, mut pixels, buf_w, buf_h, x + 4i32 * sc, y, label_w, rh, n.label, font_px, n.weight, .Leading, ink)
 
-            // iOS green/gray switch pill
             let track_col = if n.toggled {
                 bloodsim.types.SimColor.rgb(52u8, 199u8, 89u8)
             } else if dark_mode {
-                bloodsim.types.SimColor.rgba(116u8, 116u8, 128u8, 120u8)
+                bloodsim.types.SimColor.rgb(57u8, 57u8, 61u8)
             } else {
-                bloodsim.types.SimColor.rgba(120u8, 120u8, 128u8, 78u8)
+                bloodsim.types.SimColor.rgba(120u8, 120u8, 128u8, 72u8)
             }
             draw_rounded_rect(mut pixels, buf_w, buf_h, sw_x, sw_y, sw_w, sw_h, sw_h / 2i32, track_col)
 
-            // Animated circular white thumb
             let thumb_r = (sw_h.to_f32() * 0.5f32) - 2.0f32 * sc.to_f32()
             let off_cx = sw_x.to_f32() + 2.0f32 * sc.to_f32() + thumb_r
             let on_cx = (sw_x + sw_w).to_f32() - 2.0f32 * sc.to_f32() - thumb_r
@@ -1215,9 +1109,9 @@ priv fn render_node_walk(
             let pct = clamp_f32(min_u32(100u32, n.progress).to_f32() / 100.0f32 * ease_t, 0.0f32, 1.0f32)
             let fill_w = (tw.to_f32() * pct).to_i32()
             let track_bg = if dark_mode {
-                bloodsim.types.SimColor.rgba(120u8, 120u8, 128u8, 120u8)
+                bloodsim.types.SimColor.rgba(120u8, 120u8, 128u8, 110u8)
             } else {
-                bloodsim.types.SimColor.rgba(120u8, 120u8, 128u8, 68u8)
+                bloodsim.types.SimColor.rgba(120u8, 120u8, 128u8, 60u8)
             }
             let accent = if !is_default_white(n.fg) && n.fg.a > 0u8 {
                 n.fg
@@ -1230,33 +1124,33 @@ priv fn render_node_walk(
             if fill_w > 0i32 {
                 draw_rounded_rect(mut pixels, buf_w, buf_h, tx, ty, fill_w, track_h, track_h / 2i32, accent)
             }
-            let thumb_r = (if spec.is_watch { 8.0f32 } else { 11.0f32 }) * sc.to_f32()
+            let thumb_r = (if spec.is_watch { 8.0f32 } else { 12.0f32 }) * sc.to_f32()
             let thumb_cx = tx.to_f32() + fill_w.to_f32()
             let thumb_cy = y.to_f32() + rh.to_f32() * 0.5f32
             draw_circle(mut pixels, buf_w, buf_h, thumb_cx, thumb_cy + 1.5f32 * sc.to_f32(), thumb_r, bloodsim.types.SimColor.rgba(0u8, 0u8, 0u8, 60u8))
             draw_circle(mut pixels, buf_w, buf_h, thumb_cx, thumb_cy, thumb_r, bloodsim.types.SimColor.rgb(255u8, 255u8, 255u8))
         }
         .ProgressView => {
-            let bar_h = 7i32 * sc
+            let bar_h = 6i32 * sc
             let bar_y = if n.label.len() > 0u64 {
                 let font_px = max_u32(11u32, n.font_size) * sc_u
                 let ink = resolve_ink(bloodsim.types.SimColor.clear(), on_dark, n.enabled)
-                draw_aligned_text_box(mut pixels, buf_w, buf_h, x, y, rw, max_i32(0i32, rh - bar_h - 4i32 * sc), n.label, font_px, n.weight, .Leading, ink)
+                draw_aligned_text_box_ttf(mut fonts, mut pixels, buf_w, buf_h, x, y, rw, max_i32(0i32, rh - bar_h - 4i32 * sc), n.label, font_px, n.weight, .Leading, ink)
                 y + rh - bar_h
             } else {
                 y + (rh - bar_h) / 2i32
             }
             let track_bg = if dark_mode {
-                bloodsim.types.SimColor.rgba(120u8, 124u8, 140u8, 105u8)
+                bloodsim.types.SimColor.rgba(120u8, 120u8, 128u8, 96u8)
             } else {
-                bloodsim.types.SimColor.rgba(120u8, 120u8, 128u8, 56u8)
+                bloodsim.types.SimColor.rgba(120u8, 120u8, 128u8, 52u8)
             }
             draw_rounded_rect(mut pixels, buf_w, buf_h, x, bar_y, rw, bar_h, bar_h / 2i32, track_bg)
             let pct = clamp_f32(min_u32(100u32, n.progress).to_f32() / 100.0f32 * ease_t, 0.0f32, 1.0f32)
             let fill_w = (rw.to_f32() * pct).to_i32()
             if fill_w > 0i32 {
                 let fill_top = if !is_default_white(n.fg) && n.fg.a > 0u8 {
-                    tint_shift(n.fg, 16i32)
+                    tint_shift(n.fg, 14i32)
                 } else {
                     bloodsim.types.SimColor.rgb(64u8, 168u8, 255u8)
                 }
@@ -1292,15 +1186,15 @@ priv fn render_node_walk(
                 resolve_ink(n.fg, b_dark, n.enabled)
             }
             let font_px = (if n.font_size == 16u32 { 12u32 } else { n.font_size }) * sc_u
-            draw_aligned_text_box(mut pixels, buf_w, buf_h, x + 4i32 * sc, y, max_i32(0i32, rw - 8i32 * sc), rh, n.label, font_px, .Semibold, .Center, ink)
+            draw_aligned_text_box_ttf(mut fonts, mut pixels, buf_w, buf_h, x + 4i32 * sc, y, max_i32(0i32, rw - 8i32 * sc), rh, n.label, font_px, .Semibold, .Center, ink)
         }
         .Divider => {
             let col = if !is_default_white(n.fg) && n.fg.a > 0u8 {
                 n.fg
             } else if dark_mode {
-                bloodsim.types.SimColor.rgba(255u8, 255u8, 255u8, 36u8)
+                bloodsim.types.SimColor.rgba(84u8, 84u8, 88u8, 165u8)
             } else {
-                bloodsim.types.SimColor.rgba(60u8, 60u8, 67u8, 42u8)
+                bloodsim.types.SimColor.rgba(60u8, 60u8, 67u8, 56u8)
             }
             if rw >= rh {
                 let ly = y + rh / 2i32
@@ -1319,6 +1213,7 @@ priv fn render_node_walk(
 
     for cid in n.children {
         render_node_walk(
+            mut fonts,
             tree,
             rects,
             has_rect,
@@ -1336,15 +1231,17 @@ priv fn render_node_walk(
     }
 }
 
-/// Lay out and render a `UiTree` into an RGBA8 CoreAnimation framebuffer with iOS 27 chrome,
-/// Liquid Glass surfaces, smooth SDF corners, SF Symbols, spring easing, and Accessibility snapshot.
-pub fn render_frame(
+/// Lay out and render a `UiTree` using a pre-loaded TrueType `FontFamily`, authentic iOS 27
+/// SpringBoard / HIG app styling, 2-pass Gaussian Liquid Glass, and optional Natural Titanium iPhone 17 Pro frame.
+pub fn render_frame_with_fonts(
+    mut fonts: FontFamily,
     tree: bloodsim.types.UiTree,
     device_name: str,
     spec: bloodsim.types.DeviceSpec,
     appearance: bloodsim.types.Appearance,
     status_bar: bloodsim.types.StatusBar,
     anim_t: f32,
+    framed: bool,
 ) -> RenderedFrame {
     let sc = max_u32(1u32, spec.scale)
     let width_px = spec.width_pt * sc
@@ -1352,10 +1249,30 @@ pub fn render_frame(
     let total_bytes = width_px.to_u64() * height_px.to_u64() * 4u64
     let pixels = std.Vec.zeroed_u8(total_bytes)
 
+    // Bespoke pixel-exact Apple iPhone 17 Pro iOS 27.2 SpringBoard path
+    if tree.bundle_id == "com.apple.springboard" && tree.app_title == "SpringBoard" && tree.nodes.len() > 10u64 && !spec.is_watch && !spec.is_tv {
+        render_springboard_ios27(mut fonts, mut pixels, width_px, height_px, spec, appearance, status_bar)
+        let snap = build_springboard_snapshot(device_name, spec, appearance)
+        if framed {
+            let (fw, fh, fpixels) = wrap_in_iphone_frame(pixels.view_of(), width_px, height_px, spec.corner_radius_pt.to_f32() * sc.to_f32())
+            return RenderedFrame {
+                width_px: fw
+                height_px: fh
+                pixels: move fpixels
+                snapshot: move snap
+            }
+        }
+        return RenderedFrame {
+            width_px: width_px
+            height_px: height_px
+            pixels: move pixels
+            snapshot: move snap
+        }
+    }
+
     // 1. Compute 2-pass layout and Accessibility snapshot
     let laid = layout_tree(tree, device_name, spec, appearance)
 
-    // Build O(1) lookup table from node_id -> SimRect
     let n_nodes = tree.nodes.len()
     let rects: Vec<bloodsim.types.SimRect> = Vec.filled(n_nodes, bloodsim.types.SimRect {})
     let has_rect: Vec<bool> = Vec.filled(n_nodes, false)
@@ -1367,7 +1284,7 @@ pub fn render_frame(
         }
     }
 
-    // 2. Paint full-screen wallpaper / HIG canvas (or custom Root background/gradient)
+    // 2. Paint full-screen authentic iOS HIG canvas (or custom Root gradient/background)
     let root_on_dark = appearance == .Dark
     let drew_custom_root = false
     if n_nodes > 0u64 && tree.root.to_u64() < n_nodes {
@@ -1384,7 +1301,11 @@ pub fn render_frame(
         }
     }
     if !drew_custom_root {
-        draw_default_wallpaper(mut pixels, width_px, height_px, appearance)
+        if spec.is_tv {
+            draw_default_wallpaper(mut pixels, width_px, height_px, appearance)
+        } else {
+            draw_ios_app_canvas(mut pixels, width_px, height_px, appearance)
+        }
     }
 
     // 3. Spring animation curve via Blood's official motion.ease_at(motion.Ease.snap(), anim_t)
@@ -1392,9 +1313,10 @@ pub fn render_frame(
     let ease_t = motion.ease_at(motion.Ease.snap(), clamped_t)
     let anim_dy_px = ((1.0f32 - ease_t) * 16.0f32 * sc.to_f32()).to_i32()
 
-    // 4. Composite UI tree
+    // 4. Composite UI tree with TrueType Inter typography
     if n_nodes > 0u64 && tree.root.to_u64() < n_nodes {
         render_node_walk(
+            mut fonts,
             tree,
             rects.view_of(),
             has_rect.view_of(),
@@ -1411,11 +1333,21 @@ pub fn render_frame(
         )
     }
 
-    // 5. Render iOS 27 hardware chrome (Dynamic Island, Status Bar, Home Indicator)
-    draw_ios_chrome(mut pixels, width_px, height_px, spec, appearance, status_bar, root_on_dark)
+    // 5. Render TrueType iOS 27 hardware chrome (Dynamic Island, Status Bar, Home Indicator)
+    draw_ios_chrome_ttf(mut fonts, mut pixels, width_px, height_px, spec, appearance, status_bar, root_on_dark)
 
     // 6. Apply smooth SDF rounded display corner clipping
     apply_display_corner_clip(mut pixels, width_px, height_px, spec.corner_radius_pt, sc)
+
+    if framed && !spec.is_watch && !spec.is_tv && !spec.is_tablet {
+        let (fw, fh, fpixels) = wrap_in_iphone_frame(pixels.view_of(), width_px, height_px, spec.corner_radius_pt.to_f32() * sc.to_f32())
+        return RenderedFrame {
+            width_px: fw
+            height_px: fh
+            pixels: move fpixels
+            snapshot: move laid.snapshot
+        }
+    }
 
     RenderedFrame {
         width_px: width_px
@@ -1423,6 +1355,33 @@ pub fn render_frame(
         pixels: move pixels
         snapshot: move laid.snapshot
     }
+}
+
+/// Convenience helper that loads bundled Inter TrueType fonts from disk and renders a frame.
+pub fn render_frame_ttf(
+    tree: bloodsim.types.UiTree,
+    device_name: str,
+    spec: bloodsim.types.DeviceSpec,
+    appearance: bloodsim.types.Appearance,
+    status_bar: bloodsim.types.StatusBar,
+    anim_t: f32,
+    framed: bool,
+) -> RenderedFrame needs { std.sys.Fs } {
+    let fonts = FontFamily.load_default()
+    render_frame_with_fonts(mut fonts, tree, device_name, spec, appearance, status_bar, anim_t, framed)
+}
+
+/// Backward-compatible pure (no-Fs) `render_frame` using fallback bitmap metrics for pure unit tests.
+pub fn render_frame(
+    tree: bloodsim.types.UiTree,
+    device_name: str,
+    spec: bloodsim.types.DeviceSpec,
+    appearance: bloodsim.types.Appearance,
+    status_bar: bloodsim.types.StatusBar,
+    anim_t: f32,
+) -> RenderedFrame {
+    let fonts = FontFamily.empty()
+    render_frame_with_fonts(mut fonts, tree, device_name, spec, appearance, status_bar, anim_t, false)
 }
 
 /// Encode a `RenderedFrame` as a standard PNG byte stream using Blood's `image.png_encode`.

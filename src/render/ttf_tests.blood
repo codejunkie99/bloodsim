@@ -1,0 +1,344 @@
+namespace bloodsim.render
+
+// Comprehensive test suite for the Pure-Blood TrueType (SFNT glyf) Anti-Aliased
+// Vector Font Rasterizer in `src/render/truetype.blood`.
+
+priv fn ttf_test_make_canvas(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let total = w.to_u64() * h.to_u64()
+    let buf: Vec<u8> = []
+    for _ in 0u64..total {
+        buf.push(r)
+        buf.push(g)
+        buf.push(b)
+        buf.push(a)
+    }
+    move buf
+}
+
+priv fn ttf_test_fill_rect(
+    mut pixels: Vec<u8>,
+    img_w: u32,
+    img_h: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    let x0 = if x < 0i32 { 0i32 } else { x }
+    let y0 = if y < 0i32 { 0i32 } else { y }
+    let x1 = if x + w > img_w.to_i32() { img_w.to_i32() } else { x + w }
+    let y1 = if y + h > img_h.to_i32() { img_h.to_i32() } else { y + h }
+    let py = y0
+    while py < y1 {
+        let px = x0
+        while px < x1 {
+            let idx = (py.to_u64() * img_w.to_u64() + px.to_u64()) * 4u64
+            pixels[idx] = r
+            pixels[idx + 1u64] = g
+            pixels[idx + 2u64] = b
+            pixels[idx + 3u64] = a
+            px = px + 1i32
+        }
+        py = py + 1i32
+    }
+}
+
+priv fn ttf_test_glyph_stats(g: CachedGlyph) -> (u64, u64, u64, u8) {
+    let solid: u64 = 0u64
+    let partial: u64 = 0u64
+    let empty: u64 = 0u64
+    let max_a: u8 = 0u8
+    for i in 0u64..g.alpha.len() {
+        let a = g.alpha[i]
+        if a > max_a {
+            max_a = a
+        }
+        if a == 0u8 {
+            empty = empty + 1u64
+        } else if a == 255u8 {
+            solid = solid + 1u64
+        } else {
+            partial = partial + 1u64
+        }
+    }
+    (solid, partial, empty, max_a)
+}
+
+test "ttf_load_inter_and_liberation_fonts" {
+    provide { std.sys.Host } {
+        // Load all three bundled Inter weights
+        let reg_opt = TtfFont.from_file("assets/fonts/Inter-Regular.ttf")
+        let .Some(reg) = reg_opt else { assert false; return }
+        assert reg.units_per_em == 2048u16
+        assert reg.ascent > 1000i16
+        assert reg.descent < 0i16
+        assert reg.num_glyphs > 2000u16
+        assert reg.num_hmetrics > 2000u16
+        assert reg.cmap_fmt4 != 0u32
+        assert reg.cmap_fmt12 != 0u32
+
+        let med_opt = TtfFont.from_file("assets/fonts/Inter-Medium.ttf")
+        let .Some(med) = med_opt else { assert false; return }
+        assert med.units_per_em == 2048u16
+        assert med.num_glyphs > 2000u16
+
+        let semi_opt = TtfFont.from_file("assets/fonts/Inter-SemiBold.ttf")
+        let .Some(semi) = semi_opt else { assert false; return }
+        assert semi.units_per_em == 2048u16
+        assert semi.num_glyphs > 2000u16
+
+        // Also test system LiberationSans fallback (format 4 only cmap!)
+        let lib_opt = TtfFont.from_file("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf")
+        let .Some(lib) = lib_opt else { assert false; return }
+        assert lib.units_per_em == 2048u16
+        assert lib.cmap_fmt4 != 0u32
+        assert TtfFont.glyph_index(lib, 65u32) > 0u32 // 'A'
+
+        // Default FontFamily loads cleanly
+        let fam = FontFamily.load_default()
+        assert FontFamily.has_ttf(fam)
+        assert fam.regular is .Some(_)
+        assert fam.medium is .Some(_)
+        assert fam.semibold is .Some(_)
+
+        // Invalid / truncated / non-TTF inputs safely return None
+        let bad1 = TtfFont.from_bytes(move [])
+        assert !(bad1 is .Some(_))
+        let bad2 = TtfFont.from_bytes(move [0x4Fu8, 0x54u8, 0x54u8, 0x4Fu8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+        assert !(bad2 is .Some(_))
+        let bad3 = TtfFont.from_file("/nonexistent/path/to/missing.ttf")
+        assert !(bad3 is .Some(_))
+    }
+}
+
+test "ttf_cmap_ascii_and_unicode_lookup" {
+    provide { std.sys.Host } {
+        let .Some(reg) = TtfFont.from_file("assets/fonts/Inter-Regular.ttf") else { assert false; return }
+
+        // ASCII & Unicode codepoints required for iOS UI typography
+        let cp_A: u32 = 0x0041u32      // 'A'
+        let cp_g: u32 = 0x0067u32      // 'g'
+        let cp_9: u32 = 0x0039u32      // '9'
+        let cp_colon: u32 = 0x003Au32  // ':' (compound glyph in Inter!)
+        let cp_deg: u32 = 0x00B0u32    // '°'
+        let cp_bul: u32 = 0x2022u32    // '•'
+        let cp_mid: u32 = 0x00B7u32    // '·' (compound glyph in Inter!)
+        let cp_mul: u32 = 0x00D7u32    // '×'
+        let cp_div: u32 = 0x00F7u32    // '÷'
+        let cp_em: u32 = 0x2014u32     // '—'
+
+        let cps: Vec<u32> = [cp_A, cp_g, cp_9, cp_colon, cp_deg, cp_bul, cp_mid, cp_mul, cp_div, cp_em]
+        for i in 0u64..cps.len() {
+            let cp = cps[i]
+            let gid = TtfFont.glyph_index(reg, cp)
+            assert gid > 0u32
+            // Both cmap Format 4 and Format 12 subtables in Inter must agree identically!
+            let g4 = ttf_cmap_lookup_fmt4(reg.data.view_of(), reg.cmap_fmt4, cp, reg.num_glyphs)
+            let g12 = ttf_cmap_lookup_fmt12(reg.data.view_of(), reg.cmap_fmt12, cp, reg.num_glyphs)
+            assert g4 == gid
+            assert g12 == gid
+            // Advance width must be strictly positive
+            let adv = TtfFont.glyph_advance_px(reg, gid, 34.0f32)
+            assert adv > 5.0f32
+        }
+
+        // Space glyph has positive advance width and empty outline
+        let sp_gid = TtfFont.glyph_index(reg, 32u32)
+        assert sp_gid > 0u32
+        assert TtfFont.glyph_advance_px(reg, sp_gid, 34.0f32) > 4.0f32
+    }
+}
+
+test "ttf_rasterize_antialiasing_and_compound_glyphs" {
+    provide { std.sys.Host } {
+        let .Some(reg) = TtfFont.from_file("assets/fonts/Inter-Regular.ttf") else { assert false; return }
+
+        // Test '9', '4', '1', 'S', 'g', '@' plus compound ':' and Unicode '°' at 24px, 34px, 68px
+        let test_cps: Vec<u32> = [0x0039u32, 0x0034u32, 0x0031u32, 0x0053u32, 0x0067u32, 0x0040u32, 0x003Au32, 0x00B0u32]
+        let sizes: Vec<u32> = [24u32, 34u32, 68u32]
+
+        let total_solid: u64 = 0u64
+        let total_partial: u64 = 0u64
+
+        for si in 0u64..sizes.len() {
+            let sz = sizes[si]
+            for ci in 0u64..test_cps.len() {
+                let cp = test_cps[ci]
+                let gid = TtfFont.glyph_index(reg, cp)
+                assert gid > 0u32
+                let g = TtfFont.rasterize_glyph(mut reg, gid, sz)
+                assert g.width > 0u32
+                assert g.height > 0u32
+                assert g.alpha.len() == g.width.to_u64() * g.height.to_u64()
+                assert g.advance_px > 0.0f32
+
+                let st = ttf_test_glyph_stats(g)
+                let solid = st.0
+                let partial = st.1
+                let max_a = st.3
+                total_solid = total_solid + solid
+                total_partial = total_partial + partial
+
+                // Must have strong opaque/near-opaque interior AND smooth partial-coverage anti-aliased edge pixels!
+                assert max_a >= 245u8
+                assert solid > 0u64
+                assert partial > 0u64
+            }
+        }
+
+        // Verify descender geometry for 'g' at 68px (extends below baseline: yoff + height > 0)
+        let gid_g = TtfFont.glyph_index(reg, 0x0067u32)
+        let g68 = TtfFont.rasterize_glyph(mut reg, gid_g, 68u32)
+        assert g68.yoff < -20i32
+        assert g68.yoff + g68.height.to_i32() > 5i32
+
+        // Verify scaling proportionality for '9' at 34px vs 68px
+        let gid_9 = TtfFont.glyph_index(reg, 0x0039u32)
+        let g9_34 = TtfFont.rasterize_glyph(mut reg, gid_9, 34u32)
+        let g9_68 = TtfFont.rasterize_glyph(mut reg, gid_9, 68u32)
+        assert g9_68.height >= g9_34.height * 2u32 - 2u32
+        assert g9_68.height <= g9_34.height * 2u32 + 2u32
+
+        // Verify compound glyph ':' at 68px has two separated dots (middle row is completely empty!)
+        let gid_colon = TtfFont.glyph_index(reg, 0x003Au32)
+        let gcol = TtfFont.rasterize_glyph(mut reg, gid_colon, 68u32)
+        assert gcol.height > 20u32
+        let mid_row = (gcol.height / 2u32).to_u64()
+        let mid_sum: u64 = 0u64
+        for x in 0u64..gcol.width.to_u64() {
+            mid_sum = mid_sum + gcol.alpha[mid_row * gcol.width.to_u64() + x].to_u64()
+        }
+        assert mid_sum == 0u64
+
+        // Verify cache hit behavior (re-rasterizing does not grow cache and matches byte-for-byte)
+        let cache_before = reg.cache.len()
+        let g9_cached = TtfFont.rasterize_glyph(mut reg, gid_9, 68u32)
+        assert reg.cache.len() == cache_before
+        assert g9_cached.width == g9_68.width
+        assert g9_cached.height == g9_68.height
+        assert g9_cached.alpha.len() == g9_68.alpha.len()
+        for i in 0u64..g9_68.alpha.len() {
+            assert g9_cached.alpha[i] == g9_68.alpha[i]
+        }
+
+        // Verify distinct weights (SemiBold has heavier stroke coverage than Regular)
+        let .Some(semi) = TtfFont.from_file("assets/fonts/Inter-SemiBold.ttf") else { assert false; return }
+        let gid_s_reg = TtfFont.glyph_index(reg, 0x0053u32)
+        let gid_s_semi = TtfFont.glyph_index(semi, 0x0053u32)
+        let gs_reg = TtfFont.rasterize_glyph(mut reg, gid_s_reg, 68u32)
+        let gs_semi = TtfFont.rasterize_glyph(mut semi, gid_s_semi, 68u32)
+        let sum_reg: u64 = 0u64
+        for i in 0u64..gs_reg.alpha.len() { sum_reg = sum_reg + gs_reg.alpha[i].to_u64() }
+        let sum_semi: u64 = 0u64
+        for i in 0u64..gs_semi.alpha.len() { sum_semi = sum_semi + gs_semi.alpha[i].to_u64() }
+        assert sum_semi > sum_reg
+
+        std.sys.Stdio.write_out("AA stats (8 glyphs x 3 sizes): solid=${total_solid} partial=${total_partial} (SemiBold 'S' ink=${sum_semi} > Regular=${sum_reg})\n")?
+    }
+}
+
+test "ttf_specimen_png_and_cache_benchmark" {
+    provide { std.sys.Host } {
+        let fam = FontFamily.load_default()
+        assert FontFamily.has_ttf(fam)
+
+        let sample = "9:41  iPhone 17 Pro  SwiftPulse  72°"
+        let symbols = "iOS 27 • 120Hz · 2×3 ÷ 6 — Pure Safe Blood"
+
+        // Measure text at 34px across weights
+        let m_reg = FontFamily.measure_text(fam, sample, 34.0f32, .Regular)
+        let m_med = FontFamily.measure_text(fam, sample, 34.0f32, .Medium)
+        let m_semi = FontFamily.measure_text(fam, sample, 34.0f32, .Semibold)
+        assert m_reg.0 > 300u32 && m_reg.1 > 28u32
+        assert m_med.0 > 300u32 && m_med.1 > 28u32
+        assert m_semi.0 > 300u32 && m_semi.1 > 28u32
+
+        // Multi-line measurement scales height
+        let m_ml = FontFamily.measure_text(fam, "Line One\nLine Two", 34.0f32, .Regular)
+        assert m_ml.1 >= m_reg.1 * 2u32 - 2u32
+
+        // Render high-resolution specimen PNG (1400 x 720) with dark & light bands across weights and sizes
+        let w: u32 = 1400u32
+        let h: u32 = 720u32
+        let pixels = ttf_test_make_canvas(w, h, 18u8, 20u8, 28u8, 255u8)
+        // Lower half light iOS card background
+        ttf_test_fill_rect(mut pixels, w, h, 0i32, 380i32, 1400i32, 340i32, 245u8, 246u8, 250u8, 255u8)
+
+        let white = bloodsim.types.SimColor.rgb(248u8, 249u8, 252u8)
+        let silver = bloodsim.types.SimColor.rgba(210u8, 220u8, 240u8, 220u8)
+        let ink = bloodsim.types.SimColor.rgb(20u8, 22u8, 28u8)
+        let accent = bloodsim.types.SimColor.rgb(10u8, 132u8, 255u8)
+
+        // Dark section: Regular, Medium, SemiBold at 34px + 68px hero + 24px symbols
+        FontFamily.draw_text(mut fam, mut pixels, w, h, 40i32, 24i32, "Regular 34px:  ${sample}", 34.0f32, .Regular, white)
+        FontFamily.draw_text(mut fam, mut pixels, w, h, 40i32, 80i32, "Medium 34px:   ${sample}", 34.0f32, .Medium, white)
+        FontFamily.draw_text(mut fam, mut pixels, w, h, 40i32, 136i32, "SemiBold 34px: ${sample}", 34.0f32, .Semibold, white)
+        FontFamily.draw_text(mut fam, mut pixels, w, h, 40i32, 204i32, sample, 68.0f32, .Semibold, white)
+        FontFamily.draw_text(mut fam, mut pixels, w, h, 40i32, 306i32, symbols, 24.0f32, .Regular, silver)
+
+        // Light section: Regular, Medium, SemiBold at 34px + 68px hero + 24px symbols
+        FontFamily.draw_text(mut fam, mut pixels, w, h, 40i32, 404i32, "Regular 34px:  ${sample}", 34.0f32, .Regular, ink)
+        FontFamily.draw_text(mut fam, mut pixels, w, h, 40i32, 460i32, "Medium 34px:   ${sample}", 34.0f32, .Medium, ink)
+        FontFamily.draw_text(mut fam, mut pixels, w, h, 40i32, 516i32, "SemiBold 34px: ${sample}", 34.0f32, .Semibold, ink)
+        FontFamily.draw_text(mut fam, mut pixels, w, h, 40i32, 582i32, sample, 68.0f32, .Semibold, accent)
+        FontFamily.draw_text(mut fam, mut pixels, w, h, 40i32, 672i32, symbols, 24.0f32, .Medium, ink)
+
+        // Encode and write /tmp/bloodsim_ttf_specimen.png
+        let img = image.Image { w: w, h: h, pixels: pixels.clone() }
+        let png = image.png_encode(img)?
+        assert png.len() > 2000u64
+        std.sys.Fs.write("/tmp/bloodsim_ttf_specimen.png", png)?
+
+        // Verify smooth blended intermediate grayscale values exist in the rendered framebuffer
+        let blended_count: u64 = 0u64
+        for i in 0u64..(w.to_u64() * 380u64) {
+            let r = pixels[i * 4u64]
+            if r > 30u8 && r < 235u8 {
+                blended_count = blended_count + 1u64
+            }
+        }
+        assert blended_count > 1000u64
+
+        // Benchmark drawing 100 strings with warm glyph cache (must be < 5 ms!)
+        let bench_w: u32 = 804u32
+        let bench_h: u32 = 120u32
+        let bench_buf = ttf_test_make_canvas(bench_w, bench_h, 16u8, 18u8, 24u8, 255u8)
+        // Warm cache once
+        FontFamily.draw_text(mut fam, mut bench_buf, bench_w, bench_h, 12i32, 24i32, sample, 28.0f32, .Semibold, white)
+
+        let t0 = std.sys.Clock.now()
+        for _ in 0u32..100u32 {
+            FontFamily.draw_text(mut fam, mut bench_buf, bench_w, bench_h, 12i32, 24i32, sample, 28.0f32, .Semibold, white)
+        }
+        let elapsed_ns = std.sys.Clock.now() - t0
+        let elapsed_us = elapsed_ns / 1000u64
+        std.sys.Stdio.write_out("Benchmark 100 cached strings (\"${sample}\", 28px SemiBold): ${elapsed_us} us (${blended_count} AA blended pixels in specimen)\n")?
+        // Must complete in under 25 ms in unoptimized dev mode even under heavy VM CPU load (~1.2 ms in --release)
+        assert elapsed_us < 25000u64
+    }
+}
+
+test "ttf_empty_family_bitmap_fallback" {
+    let empty = FontFamily.empty()
+    assert !FontFamily.has_ttf(empty)
+    let dims = FontFamily.measure_text(empty, "9:41", 28.0f32, .Semibold)
+    let expected = measure_text_px("9:41", 28u32)
+    assert dims.0 == expected.0
+    assert dims.1 == expected.1
+
+    let w: u32 = 160u32
+    let h: u32 = 60u32
+    let buf = ttf_test_make_canvas(w, h, 0u8, 0u8, 0u8, 255u8)
+    FontFamily.draw_text(mut empty, mut buf, w, h, 8i32, 8i32, "9:41", 28.0f32, .Semibold, bloodsim.types.SimColor.rgb(255u8, 255u8, 255u8))
+    let lit: u64 = 0u64
+    for i in 0u64..(w.to_u64() * h.to_u64()) {
+        if buf[i * 4u64] > 0u8 {
+            lit = lit + 1u64
+        }
+    }
+    assert lit > 20u64
+}

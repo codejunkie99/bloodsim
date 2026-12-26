@@ -1,0 +1,372 @@
+namespace bloodsim.render
+
+// Unit tests for Apple-grade iOS 27 visual primitives in `src/render/ios_icons.blood`.
+// Zero unsafe, pure safe Blood v0.0.23.
+
+priv fn ios_test_distinct_colors(pixels: [u8], w: u32, h: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> u64 {
+    let seen: Set<u32> = Set.new()
+    let step_x = if (x1 - x0) > 64u32 { (x1 - x0) / 64u32 } else { 1u32 }
+    let step_y = if (y1 - y0) > 64u32 { (y1 - y0) / 64u32 } else { 1u32 }
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let idx = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+            let key = (pixels[idx].to_u32() << 16u32) | (pixels[idx + 1u64].to_u32() << 8u32) | pixels[idx + 2u64].to_u32()
+            seen.insert(key)
+            x = x + step_x
+        }
+        y = y + step_y
+    }
+    seen.len()
+}
+
+priv fn ios_test_mean_luma(pixels: [u8], w: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> u64 {
+    let sum: u64 = 0u64
+    let cnt: u64 = 0u64
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let idx = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+            let lum = (pixels[idx].to_u64() * 77u64 + pixels[idx + 1u64].to_u64() * 150u64 + pixels[idx + 2u64].to_u64() * 29u64) >> 8u64
+            sum = sum + lum
+            cnt = cnt + 1u64
+            x = x + 2u32
+        }
+        y = y + 2u32
+    }
+    if cnt == 0u64 { 0u64 } else { sum / cnt }
+}
+
+priv fn ios_test_mean_adj_diff(pixels: [u8], w: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> u64 {
+    let sum: u64 = 0u64
+    let cnt: u64 = 0u64
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x + 1u32 < x1 {
+            let i0 = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+            let i1 = i0 + 4u64
+            let a = pixels[i0].to_i32()
+            let b = pixels[i1].to_i32()
+            let d = if a > b { a - b } else { b - a }
+            sum = sum + d.to_u64()
+            cnt = cnt + 1u64
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    if cnt == 0u64 { 0u64 } else { sum / cnt }
+}
+
+priv fn ios_test_fill_checkerboard(mut pixels: Vec<u8>, w: u32, h: u32, cell: u32) {
+    let y = 0u32
+    while y < h {
+        let x = 0u32
+        while x < w {
+            let v = if (((x / cell) + (y / cell)) & 1u32) == 0u32 { 255u8 } else { 0u8 }
+            let idx = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+            pixels[idx] = v
+            pixels[idx + 1u64] = v
+            pixels[idx + 2u64] = v
+            pixels[idx + 3u64] = 255u8
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+}
+
+priv fn ios_test_icon_signature(pixels: [u8], w: u32, x0: u32, y0: u32, sz: u32) -> u64 {
+    let h: u64 = 2166136261u64
+    let modu: u64 = 2305843009213693951u64
+    let dy = 8u32
+    while dy < sz - 8u32 {
+        let dx = 8u32
+        while dx < sz - 8u32 {
+            let idx = ((y0 + dy).to_u64() * w.to_u64() + (x0 + dx).to_u64()) * 4u64
+            let packed = (pixels[idx].to_u64() << 16u64) | (pixels[idx + 1u64].to_u64() << 8u64) | pixels[idx + 2u64].to_u64()
+            h = ((h % 1000000007u64) * 16777619u64 + packed + 1u64) % modu
+            dx = dx + 12u32
+        }
+        dy = dy + 12u32
+    }
+    h
+}
+
+priv fn ios_test_check_png(png: [u8], want_w: u32, want_h: u32) {
+    assert png.len() > 64u64
+    assert png[0u64] == 0x89u8
+    assert png[1u64] == 0x50u8
+    assert png[2u64] == 0x4Eu8
+    assert png[3u64] == 0x47u8
+    let pw = (png[16u64].to_u32() << 24u32) | (png[17u64].to_u32() << 16u32) | (png[18u64].to_u32() << 8u32) | png[19u64].to_u32()
+    let ph = (png[20u64].to_u32() << 24u32) | (png[21u64].to_u32() << 16u32) | (png[22u64].to_u32() << 8u32) | png[23u64].to_u32()
+    assert pw == want_w
+    assert ph == want_h
+}
+
+test "ios_wallpaper_dark_and_light_mesh_gradients" {
+    let w = 240u32
+    let h = 520u32
+    let dark_px = std.Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4u64)
+    let light_px = std.Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4u64)
+
+    draw_ios_wallpaper(mut dark_px, w, h, true)
+    draw_ios_wallpaper(mut light_px, w, h, false)
+
+    let dark_distinct = ios_test_distinct_colors(dark_px.view_of(), w, h, 0u32, 0u32, w, h)
+    let light_distinct = ios_test_distinct_colors(light_px.view_of(), w, h, 0u32, 0u32, w, h)
+    assert dark_distinct > 200u64
+    assert light_distinct > 200u64
+
+    let dark_luma = ios_test_mean_luma(dark_px.view_of(), w, 0u32, 0u32, w, h)
+    let light_luma = ios_test_mean_luma(light_px.view_of(), w, 0u32, 0u32, w, h)
+    assert dark_luma > 25u64 && dark_luma < 150u64
+    assert light_luma > 180u64
+    assert light_luma > dark_luma + 70u64
+
+    // Verify full opacity and PNG encoding
+    assert dark_px[3u64] == 255u8
+    assert light_px[3u64] == 255u8
+    let dark_png = image.png_encode(image.Image { w: w, h: h, pixels: dark_px.clone() })?
+    let light_png = image.png_encode(image.Image { w: w, h: h, pixels: light_px.clone() })?
+    ios_test_check_png(dark_png.view_of(), w, h)
+    ios_test_check_png(light_png.view_of(), w, h)
+}
+
+test "ios_backdrop_blur_rect_clipping_and_smoothing" {
+    let w = 160u32
+    let h = 160u32
+    let buf = std.Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4u64)
+    ios_test_fill_checkerboard(mut buf, w, h, 4u32)
+    let orig = buf.clone()
+
+    let before_diff = ios_test_mean_adj_diff(buf.view_of(), w, 52u32, 52u32, 108u32, 108u32)
+    assert before_diff > 50u64
+
+    backdrop_blur_rect(mut buf, w, h, 40i32, 40i32, 80i32, 80i32, 10i32)
+
+    // Blurred interior must smooth the sharp 4px checkerboard dramatically
+    let after_diff = ios_test_mean_adj_diff(buf.view_of(), w, 52u32, 52u32, 108u32, 108u32)
+    assert after_diff < 12u64
+    let mid_luma = ios_test_mean_luma(buf.view_of(), w, 56u32, 56u32, 104u32, 104u32)
+    assert mid_luma >= 110u64 && mid_luma <= 145u64
+
+    // Strictly clipped: exterior pixels outside [40, 120) x [40, 120) must be bit-identical
+    let y = 0u32
+    while y < h {
+        let x = 0u32
+        while x < w {
+            if x < 40u32 || x >= 120u32 || y < 40u32 || y >= 120u32 {
+                let idx = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+                assert buf[idx] == orig[idx]
+                assert buf[idx + 1u64] == orig[idx + 1u64]
+                assert buf[idx + 2u64] == orig[idx + 2u64]
+            }
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+
+    // Out-of-bounds rects must clip cleanly without panicking
+    backdrop_blur_rect(mut buf, w, h, -25i32, -25i32, 50i32, 50i32, 6i32)
+    backdrop_blur_rect(mut buf, w, h, 140i32, 140i32, 80i32, 80i32, 6i32)
+}
+
+test "ios_liquid_glass_panel_blurs_checkerboard_and_masks_sdf" {
+    let w = 240u32
+    let h = 180u32
+    let dark_buf = std.Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4u64)
+    ios_test_fill_checkerboard(mut dark_buf, w, h, 4u32)
+
+    let raw_diff = ios_test_mean_adj_diff(dark_buf.view_of(), w, 64u32, 54u32, 176u32, 126u32)
+    assert raw_diff > 50u64
+
+    draw_liquid_glass_panel(mut dark_buf, w, h, 40i32, 30i32, 160i32, 120i32, 32.0f32, 14i32, true, false)
+
+    // Inside the Liquid Glass panel, the sharp checkerboard must be smoothly frosted
+    let glass_diff = ios_test_mean_adj_diff(dark_buf.view_of(), w, 64u32, 54u32, 176u32, 126u32)
+    assert glass_diff < 12u64
+
+    // Far exterior corner (2, 2) must stay sharp untouched checkerboard (255)
+    let corner_idx = (2u64 * w.to_u64() + 2u64) * 4u64
+    assert dark_buf[corner_idx] == 255u8
+
+    // Test Light Mode Liquid Glass Dock pill
+    let light_buf = std.Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4u64)
+    ios_test_fill_checkerboard(mut light_buf, w, h, 4u32)
+    draw_liquid_glass_panel(mut light_buf, w, h, 24i32, 45i32, 192i32, 88i32, 44.0f32, 12i32, false, true)
+    let dock_diff = ios_test_mean_adj_diff(light_buf.view_of(), w, 64u32, 65u32, 176u32, 113u32)
+    assert dock_diff < 12u64
+    let dock_luma = ios_test_mean_luma(light_buf.view_of(), w, 64u32, 65u32, 176u32, 113u32)
+    assert dock_luma > 165u64
+}
+
+test "ios_squircle_sdf_continuous_geometry" {
+    let cx = 100.0f32
+    let cy = 100.0f32
+    let h = 50.0f32
+
+    // Center is deeply negative (-50)
+    let d_center = squircle_sdf(cx, cy, cx, cy, h, h)
+    assert d_center < -49.0f32 && d_center > -51.0f32
+
+    // Cardinal edges are exactly 0
+    assert abs_f32(squircle_sdf(cx + h, cy, cx, cy, h, h)) < 0.05f32
+    assert abs_f32(squircle_sdf(cx, cy - h, cx, cy, h, h)) < 0.05f32
+
+    // Outside cardinal point matches Euclidean pixel distance
+    let d_out = squircle_sdf(cx + h + 10.0f32, cy, cx, cy, h, h)
+    assert abs_f32(d_out - 10.0f32) < 0.2f32
+
+    // Continuous squircle (n=4.6): (0.80, 0.80) is INSIDE (unlike a circle!), while (1.0, 1.0) is OUTSIDE
+    let d_diag_in = squircle_sdf(cx + h * 0.80f32, cy + h * 0.80f32, cx, cy, h, h)
+    let d_diag_on = squircle_sdf(cx + h * 0.8601f32, cy + h * 0.8601f32, cx, cy, h, h)
+    let d_diag_out = squircle_sdf(cx + h, cy + h, cx, cy, h, h)
+    assert d_diag_in < -2.0f32
+    assert abs_f32(d_diag_on) < 0.5f32
+    assert d_diag_out > 5.0f32
+}
+
+test "ios_all_18_app_icons_distinct_and_non_flat" {
+    let names = [
+        "calendar",
+        "photos",
+        "camera",
+        "mail",
+        "clock",
+        "maps",
+        "weather",
+        "notes",
+        "health",
+        "appstore",
+        "calculator",
+        "settings",
+        "files",
+        "phone",
+        "safari",
+        "messages",
+        "music",
+        "swiftpulse",
+        "arm64",
+    ]
+    let canvas_w = 148u32
+    let canvas_h = 148u32
+    let sigs: Set<u64> = Set.new()
+
+    let i = 0u64
+    while i < names.len() {
+        let icon_name = names[i]
+        let buf = std.Vec.zeroed_u8(canvas_w.to_u64() * canvas_h.to_u64() * 4u64)
+        // Fill neutral dark magenta sentinel background so squircle clipping is verifiable
+        let k = 0u64
+        while k < canvas_w.to_u64() * canvas_h.to_u64() {
+            buf[k * 4u64] = 17u8
+            buf[k * 4u64 + 1u64] = 19u8
+            buf[k * 4u64 + 2u64] = 29u8
+            buf[k * 4u64 + 3u64] = 255u8
+            k = k + 1u64
+        }
+
+        draw_ios_app_icon(mut buf, canvas_w, canvas_h, 14i32, 14i32, 120i32, icon_name)
+
+        // Each icon must produce rich non-flat anti-aliased RGBA detail
+        let distinct = ios_test_distinct_colors(buf.view_of(), canvas_w, canvas_h, 14u32, 14u32, 134u32, 134u32)
+        assert distinct >= 18u64
+
+        // Far corner (0, 0) outside shadow & squircle remains exact sentinel background
+        assert buf[0u64] == 17u8
+        assert buf[1u64] == 19u8
+        assert buf[2u64] == 29u8
+
+        // Every icon must have a unique visual signature
+        let sig = ios_test_icon_signature(buf.view_of(), canvas_w, 14u32, 14u32, 120u32)
+        assert !sigs.contains(sig)
+        sigs.insert(sig)
+
+        i = i + 1u64
+    }
+    assert sigs.len() == 19u64
+}
+
+test "ios_wrap_in_iphone_frame_dimensions_and_png_encoding" {
+    // 1. Fast detailed test at compact proportional scale
+    let sw = 200u32
+    let sh = 436u32
+    let scr = std.Vec.zeroed_u8(sw.to_u64() * sh.to_u64() * 4u64)
+    draw_ios_wallpaper(mut scr, sw, sh, true)
+    draw_liquid_glass_panel(mut scr, sw, sh, 16i32, 340i32, 168i32, 72i32, 24.0f32, 8i32, true, true)
+    draw_ios_app_icon(mut scr, sw, sh, 28i32, 352i32, 48i32, "safari")
+    draw_ios_app_icon(mut scr, sw, sh, 124i32, 352i32, 48i32, "music")
+
+    let (fw, fh, framed) = wrap_in_iphone_frame(scr.view_of(), sw, sh, 28.0f32)
+    assert fw > sw + 40u32
+    assert fh > sh + 40u32
+    assert framed.len() == fw.to_u64() * fh.to_u64() * 4u64
+
+    // Outer studio background corner (2, 2) must be clean dark studio canvas
+    let cidx = (2u64 * fw.to_u64() + 2u64) * 4u64
+    assert framed[cidx] < 35u8 && framed[cidx + 1u64] < 38u8 && framed[cidx + 2u64] < 45u8
+
+    // Center of wrapped frame must preserve the rendered display pixels exactly
+    let mid_src = ((sh / 2u32).to_u64() * sw.to_u64() + (sw / 2u32).to_u64()) * 4u64
+    let mid_dst = ((fh / 2u32).to_u64() * fw.to_u64() + (fw / 2u32).to_u64()) * 4u64
+    assert framed[mid_dst] == scr[mid_src]
+    assert framed[mid_dst + 1u64] == scr[mid_src + 1u64]
+    assert framed[mid_dst + 2u64] == scr[mid_src + 2u64]
+
+    // Must have metallic Natural Titanium rail pixels along the left mid-height edge
+    let found_titanium = false
+    let tx = 0u32
+    while tx < (fw - sw) / 2u32 {
+        let tidx = ((fh / 2u32).to_u64() * fw.to_u64() + tx.to_u64()) * 4u64
+        if framed[tidx] > 110u8 && framed[tidx + 1u64] > 105u8 && framed[tidx + 2u64] > 95u8 {
+            found_titanium = true
+        }
+        tx = tx + 1u32
+    }
+    assert found_titanium
+
+    // Verify valid PNG encoding of framed iPhone presentation output
+    let png = image.png_encode(image.Image { w: fw, h: fh, pixels: framed.clone() })?
+    ios_test_check_png(png.view_of(), fw, fh)
+
+    // 2. Verify full iPhone 17 Pro 804x1748 display wraps cleanly with exact expected dimensions
+    let full_w = 804u32
+    let full_h = 1748u32
+    let full_scr = std.Vec.zeroed_u8(full_w.to_u64() * full_h.to_u64() * 4u64)
+    draw_ios_wallpaper(mut full_scr, full_w, full_h, true)
+    let (ffw, ffh, full_framed) = wrap_in_iphone_frame(full_scr.view_of(), full_w, full_h, 110.0f32)
+    assert ffw > full_w + 160u32
+    assert ffh > full_h + 150u32
+    assert full_framed.len() == ffw.to_u64() * ffh.to_u64() * 4u64
+    let full_png = image.png_encode(image.Image { w: ffw, h: ffh, pixels: full_framed.clone() })?
+    ios_test_check_png(full_png.view_of(), ffw, ffh)
+}
+
+test "ios_edge_cases_and_fallback_safety" {
+    // Zero-sized or undersized buffers must safely no-op without panicking
+    let empty = std.Vec.zeroed_u8(0u64)
+    draw_ios_wallpaper(mut empty, 0u32, 0u32, true)
+    draw_ios_wallpaper(mut empty, 100u32, 100u32, false)
+    backdrop_blur_rect(mut empty, 0u32, 0u32, 0i32, 0i32, 10i32, 10i32, 4i32)
+    draw_liquid_glass_panel(mut empty, 0u32, 0u32, 0i32, 0i32, 20i32, 20i32, 8.0f32, 4i32, true, false)
+    draw_ios_app_icon(mut empty, 0u32, 0u32, 0i32, 0i32, 64i32, "safari")
+    let (zw, zh, zbuf) = wrap_in_iphone_frame(empty.view_of(), 0u32, 0u32, 20.0f32)
+    assert zw == 0u32 && zh == 0u32 && zbuf.len() == 0u64
+
+    // Fallback icon_id renders the indigo-violet-blue SwiftPulse emblem cleanly
+    let w = 96u32
+    let h = 96u32
+    let a = std.Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4u64)
+    let b = std.Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4u64)
+    draw_ios_app_icon(mut a, w, h, 8i32, 8i32, 80i32, "swiftpulse")
+    draw_ios_app_icon(mut b, w, h, 8i32, 8i32, 80i32, "unknown_custom_app")
+    assert ios_test_icon_signature(a.view_of(), w, 8u32, 8u32, 80u32)
+        == ios_test_icon_signature(b.view_of(), w, 8u32, 8u32, 80u32)
+
+    // Partial off-screen icon placement clips cleanly with zero out-of-bounds access
+    draw_ios_app_icon(mut a, w, h, -30i32, -30i32, 80i32, "calendar")
+    draw_ios_app_icon(mut a, w, h, 50i32, 50i32, 80i32, "photos")
+}

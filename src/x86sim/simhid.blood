@@ -1,0 +1,467 @@
+namespace bloodsim.x86sim
+
+// Direct zero-unsafe Blood port of x86Sim's HID wire-protocol layer
+// (tools/launcher/core/src/hid.rs & docs/protocols/SIMHID.md).
+
+/// Unit of a wheel scroll command (`hid.rs::WheelUnit`).
+@derive(Copy, Eq, Show)
+pub enum WheelUnit {
+    Notch
+    Px(f64, f64)
+}
+
+/// Two-screen phone hinge preset (`hid.rs::HingePose`).
+@derive(Eq, Show)
+pub struct HingePose {
+    pub key: str = ""
+    pub label: str = ""
+    pub angle: f64 = 0.0
+    pub orientation: Option<str> = .None
+}
+
+priv fn hid_ascii_lower_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    let n = a.len()
+    while i < n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        let la = if ba >= 65u8 && ba <= 90u8 { ba + 32u8 } else { ba }
+        let lb = if bb >= 65u8 && bb <= 90u8 { bb + 32u8 } else { bb }
+        if la != lb {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn hid_clamp01(v: f64) -> f64 {
+    if v < 0.0 {
+        0.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+/// Format an `f64` with fixed decimals, preserving negative zero (`-0.0`) to match Rust's `format!`.
+priv fn hid_fmt_fixed(v: f64, decimals: u64) -> str {
+    let raw = std.text.fmt_f64_fixed(v, decimals)
+    // Preserve IEEE-754 sign bit on -0.0 (e.g. `unrotate_vec(0.0, 10.0, 270)` -> `(10.0, -0.0)`).
+    if v == 0.0 && (std.f64.to_bits(v) >> 63u64) == 1u64 && !raw.starts_with("-") {
+        return "-${raw}"
+    }
+    raw
+}
+
+priv fn hid_display_prefix(display_id: Option<u32>) -> str {
+    match display_id {
+        .Some(id) => "@${id} "
+        .None => ""
+    }
+}
+
+/// Canonical UIDeviceOrientation name (1..6 or case-insensitive name), matching `hid.rs::orientation_name`.
+pub fn orientation_name(arg: str) -> Option<str> {
+    let a = arg.trim()
+    if a.len() == 0u64 {
+        return .None
+    }
+    if hid_ascii_lower_eq(a, "portrait") || a == "1" {
+        return .Some("portrait")
+    }
+    if hid_ascii_lower_eq(a, "portraitUpsideDown") || a == "2" {
+        return .Some("portraitUpsideDown")
+    }
+    if hid_ascii_lower_eq(a, "landscapeLeft") || a == "3" {
+        return .Some("landscapeLeft")
+    }
+    if hid_ascii_lower_eq(a, "landscapeRight") || a == "4" {
+        return .Some("landscapeRight")
+    }
+    if hid_ascii_lower_eq(a, "faceUp") || a == "5" {
+        return .Some("faceUp")
+    }
+    if hid_ascii_lower_eq(a, "faceDown") || a == "6" {
+        return .Some("faceDown")
+    }
+    .None
+}
+
+/// Panel display rotation in degrees for an orientation name (`hid.rs::orientation_rot`).
+/// `faceUp`, `faceDown`, and unknown names return `.None` (window keeps its previous turn).
+pub fn orientation_rot(o: str) -> Option<u32> {
+    if o == "portrait" {
+        .Some(0u32)
+    } else if o == "landscapeLeft" {
+        .Some(90u32)
+    } else if o == "portraitUpsideDown" {
+        .Some(180u32)
+    } else if o == "landscapeRight" {
+        .Some(270u32)
+    } else {
+        .None
+    }
+}
+
+/// Map upright normalized `(x, y)` on a panel mounted at `rot` degrees back to panel framebuffer coordinates.
+pub fn unrotate(x: f64, y: f64, rot: u32) -> (f64, f64) {
+    let r = rot % 360u32
+    if r == 270u32 {
+        (y, 1.0 - x)
+    } else if r == 90u32 {
+        (1.0 - y, x)
+    } else if r == 180u32 {
+        (1.0 - x, 1.0 - y)
+    } else {
+        (x, y)
+    }
+}
+
+/// Map an upright delta vector `(dx, dy)` onto a panel mounted at `rot` degrees.
+pub fn unrotate_vec(dx: f64, dy: f64, rot: u32) -> (f64, f64) {
+    let r = rot % 360u32
+    if r == 270u32 {
+        (dy, -dx)
+    } else if r == 90u32 {
+        (-dy, dx)
+    } else if r == 180u32 {
+        (-dx, -dy)
+    } else {
+        (dx, dy)
+    }
+}
+
+/// Rotate a screen edge name (`top`, `right`, `bottom`, `left`) back onto the raw framebuffer panel.
+pub fn unrotate_edge(e: str, rot: u32) -> str {
+    let idx: u32 = if e == "top" {
+        0u32
+    } else if e == "right" {
+        1u32
+    } else if e == "bottom" {
+        2u32
+    } else if e == "left" {
+        3u32
+    } else {
+        return e.clone()
+    }
+    let next = (idx + ((rot % 360u32) / 90u32)) % 4u32
+    if next == 0u32 {
+        "top"
+    } else if next == 1u32 {
+        "right"
+    } else if next == 2u32 {
+        "bottom"
+    } else {
+        "left"
+    }
+}
+
+/// Apple's Simulator 4% edge detection rule (`hid.rs::edge_at`):
+/// within 4% of the width of an edge; top and bottom win in the corners.
+pub fn edge_at(x: f64, y: f64, w: u32, h: u32) -> Option<str> {
+    let mx = 0.04
+    let h_safe = if h > 0u32 { h } else { 1u32 }
+    let my = 0.04 * w.to_f64() / h_safe.to_f64()
+    if y >= 1.0 - my {
+        .Some("bottom")
+    } else if y <= my {
+        .Some("top")
+    } else if x <= mx {
+        .Some("left")
+    } else if x >= 1.0 - mx {
+        .Some("right")
+    } else {
+        .None
+    }
+}
+
+/// Convert browser wheel delta (`deltaMode`: 0 = pixels, 1 = notches/lines, 2 = pages) into `WheelUnit`.
+pub fn web_wheel(mode: u64, dx: f64, dy: f64, pw: f64, ph: f64) -> (WheelUnit, f64, f64) {
+    if mode == 1u64 {
+        (.Notch, dx, dy)
+    } else if mode == 2u64 {
+        (.Px(pw, ph), dx * pw, dy * ph)
+    } else {
+        (.Px(pw, ph), dx, dy)
+    }
+}
+
+/// CoreMotion hinge state label for a foldable angle in degrees (`hid.rs::hinge_state`).
+pub fn hinge_state(deg: f64) -> str {
+    if deg <= 5.0 {
+        "Closed"
+    } else if deg >= 170.0 {
+        "Open flat"
+    } else {
+        "Partially open"
+    }
+}
+
+/// DeviceHub hinge pose presets for two-screen phones (`hid.rs::HINGE_POSES`).
+pub fn hinge_poses() -> Vec<HingePose> {
+    [
+        HingePose { key: "closed", label: "Closed", angle: 0.0, orientation: .Some("portrait") }
+        HingePose { key: "half-portrait", label: "Half open", angle: 90.0, orientation: .Some("portrait") }
+        HingePose { key: "half-landscape", label: "Half open, landscape", angle: 90.0, orientation: .Some("landscapeLeft") }
+        HingePose { key: "open", label: "Open", angle: 180.0, orientation: .Some("portrait") }
+    ]
+}
+
+// ============================================================================
+// Pure Wire-Command Formatters (matching host/indigohid & hid.rs byte-for-byte)
+// ============================================================================
+
+/// Format a single-finger touch line (`[@<id> ]touch <phase> <x:.5> <y:.5>[ <edge>]`).
+pub fn fmt_touch(
+    display_id: Option<u32>,
+    main_rot: u32,
+    phase: str,
+    x: f64,
+    y: f64,
+    edge: Option<str>,
+) -> str {
+    let pre = hid_display_prefix(display_id)
+    let (ux, uy) = unrotate(hid_clamp01(x), hid_clamp01(y), main_rot)
+    let sx = hid_fmt_fixed(ux, 5u64)
+    let sy = hid_fmt_fixed(uy, 5u64)
+    match edge {
+        .Some(e) => {
+            let ue = unrotate_edge(e, main_rot)
+            "${pre}touch ${phase} ${sx} ${sy} ${ue}"
+        }
+        .None => "${pre}touch ${phase} ${sx} ${sy}"
+    }
+}
+
+/// Format a two-finger touch line (`[@<id> ]touch2 <phase> <x1:.5> <y1:.5> <x2:.5> <y2:.5>`).
+pub fn fmt_touch2(
+    display_id: Option<u32>,
+    main_rot: u32,
+    phase: str,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+) -> str {
+    let pre = hid_display_prefix(display_id)
+    let (ux1, uy1) = unrotate(hid_clamp01(x1), hid_clamp01(y1), main_rot)
+    let (ux2, uy2) = unrotate(hid_clamp01(x2), hid_clamp01(y2), main_rot)
+    let s1 = hid_fmt_fixed(ux1, 5u64)
+    let s2 = hid_fmt_fixed(uy1, 5u64)
+    let s3 = hid_fmt_fixed(ux2, 5u64)
+    let s4 = hid_fmt_fixed(uy2, 5u64)
+    "${pre}touch2 ${phase} ${s1} ${s2} ${s3} ${s4}"
+}
+
+/// Build the sequence of touch wire lines for a swipe from `(ax, ay)` to `(bx, by)` over `ms`,
+/// with optional `hold_ms` rest at the destination. When `hold_ms > 0.0`, applies exact cubic
+/// ease-out `1 - (1 - f)^3` (matching `hid.rs::swipe_path` for SpringBoard App Switcher pause).
+pub fn fmt_swipe_commands(
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    ms: f64,
+    hold_ms: f64,
+    edge: Option<str>,
+    main_rot: u32,
+) -> Vec<str> {
+    let n_raw = (ms / 16.0).to_i64()
+    let n: u64 = if n_raw < 2i64 { 2u64 } else { n_raw.to_u64() }
+    let cmds: Vec<str> = []
+    cmds.push(fmt_touch(.None, main_rot, "down", ax, ay, edge))
+
+    let i: u64 = 1u64
+    while i <= n {
+        let f = i.to_f64() / n.to_f64()
+        let t = if hold_ms > 0.0 {
+            let inv = 1.0 - f
+            1.0 - inv * inv * inv
+        } else {
+            f
+        }
+        let px = ax + (bx - ax) * t
+        let py = ay + (by - ay) * t
+        cmds.push(fmt_touch(.None, main_rot, "move", px, py, .None))
+        i += 1u64
+    }
+
+    if hold_ms > 0.0 {
+        let hold_steps = std.f64.ceil(hold_ms / 16.0).to_u64()
+        let h_i: u64 = 0u64
+        while h_i < hold_steps {
+            cmds.push(fmt_touch(.None, main_rot, "move", bx, by, .None))
+            h_i += 1u64
+        }
+    }
+
+    cmds.push(fmt_touch(.None, main_rot, "up", bx, by, .None))
+    cmds
+}
+
+/// Format a mouse wheel / touchpad scroll command (`hid.rs::Hid::wheel`).
+pub fn fmt_wheel(
+    display_id: Option<u32>,
+    main_rot: u32,
+    unit: WheelUnit,
+    dx: f64,
+    dy: f64,
+    x: f64,
+    y: f64,
+) -> str {
+    let pre = hid_display_prefix(display_id)
+    let (ux, uy) = unrotate(hid_clamp01(x), hid_clamp01(y), main_rot)
+    let (udx, udy) = unrotate_vec(dx, dy, main_rot)
+    let sx = hid_fmt_fixed(ux, 5u64)
+    let sy = hid_fmt_fixed(uy, 5u64)
+    match unit {
+        .Notch => {
+            let sdx = hid_fmt_fixed(udx, 3u64)
+            let sdy = hid_fmt_fixed(udy, 3u64)
+            "${pre}wheel notch ${sdx} ${sdy} ${sx} ${sy}"
+        }
+        .Px(w, h) => {
+            let (rw, rh) = if main_rot % 180u32 == 90u32 { (h, w) } else { (w, h) }
+            let cw = std.f64.max(rw, 1.0)
+            let ch = std.f64.max(rh, 1.0)
+            let sdx = hid_fmt_fixed(udx, 2u64)
+            let sdy = hid_fmt_fixed(udy, 2u64)
+            let sw = hid_fmt_fixed(cw, 1u64)
+            let sh = hid_fmt_fixed(ch, 1u64)
+            "${pre}wheel px ${sdx} ${sdy} ${sx} ${sy} ${sw} ${sh}"
+        }
+    }
+}
+
+pub fn fmt_wheel_end() -> str {
+    "wheel end"
+}
+
+pub fn fmt_hinge(deg: f64, ms: u32) -> str {
+    let sd = hid_fmt_fixed(deg, 1u64)
+    "hinge ${sd} ${ms}"
+}
+
+pub fn fmt_crown(delta: f64) -> str {
+    let sd = hid_fmt_fixed(delta, 2u64)
+    "crown ${sd} y"
+}
+
+pub fn fmt_key(down: bool, usage: u32) -> str {
+    let act = if down { "down" } else { "up" }
+    "key ${act} ${usage}"
+}
+
+pub fn fmt_button(name: str, down: bool) -> str {
+    let act = if down { "down" } else { "up" }
+    "button ${name} ${act}"
+}
+
+pub fn fmt_hwkb(on: bool) -> str {
+    if on {
+        "hwkb connect"
+    } else {
+        "hwkb disconnect"
+    }
+}
+
+pub fn fmt_orientation(name: str) -> str {
+    let t = name.trim()
+    if t.len() == 0u64 {
+        "orientation"
+    } else {
+        "orientation ${t}"
+    }
+}
+
+pub fn fmt_rotate(left: bool) -> str {
+    if left {
+        "rotate left"
+    } else {
+        "rotate right"
+    }
+}
+
+pub fn fmt_biometric(action: str, kind: str) -> str {
+    let t = kind.trim()
+    if t.len() == 0u64 {
+        "biometric ${action}"
+    } else {
+        "biometric ${action} ${t}"
+    }
+}
+
+pub fn fmt_shake() -> str {
+    "shake"
+}
+
+pub fn fmt_ping() -> str {
+    "ping"
+}
+
+pub fn fmt_gamepad(button: str, action: str) -> str {
+    if action == "down" || action == "up" {
+        "gamepad ${button} ${action}"
+    } else {
+        "gamepad press ${button}"
+    }
+}
+
+pub fn fmt_gamepad_stick(right: bool, x: f64, y: f64) -> str {
+    let side = if right { "right" } else { "left" }
+    let sx = hid_fmt_fixed(x, 3u64)
+    let sy = hid_fmt_fixed(y, 3u64)
+    "gamepad stick ${side} ${sx} ${sy}"
+}
+
+// ============================================================================
+// Safe Zero-FFI AF_UNIX Stream Transport
+// ============================================================================
+
+/// Send newline-delimited wire commands to a SIMHID Unix domain socket (resolving symlinks
+/// per `hid.rs::connect` for paths longer than `sun_path`). Uses a tiny inline Python3 AF_UNIX
+/// stream client with zero C FFI and zero `std.Unsafe`.
+pub fn send_hid_lines(sock_path: str, lines: Vec<str>) -> (bool, str) needs { std.sys.Process } {
+    send_hid_lines_paced(sock_path, lines, 0u64)
+}
+
+/// Send newline-delimited wire commands over a single AF_UNIX connection, optionally sleeping
+/// `delay_ms` between consecutive lines (used for 80ms tap / button press intervals).
+pub fn send_hid_lines_paced(
+    sock_path: str,
+    lines: Vec<str>,
+    delay_ms: u64,
+) -> (bool, str) needs { std.sys.Process } {
+    let payload = std.text.Builder.new()
+    let i: u64 = 0u64
+    let n = lines.len()
+    while i < n {
+        payload.push_str(lines[i])
+        payload.push_str("\n")
+        i += 1u64
+    }
+    let body = payload.finish()
+
+    let script = "import os, socket, sys, time\np = os.path.realpath(sys.argv[1])\nraw = sys.argv[2]\ndelay_ms = int(sys.argv[3])\ns = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\ns.settimeout(1.5)\ntry:\n    s.connect(p)\n    lines = raw.splitlines()\n    for idx, ln in enumerate(lines):\n        s.sendall((ln + '\\n').encode('utf-8'))\n        if delay_ms > 0 and idx + 1 < len(lines):\n            time.sleep(delay_ms / 1000.0)\n    try:\n        s.shutdown(socket.SHUT_WR)\n    except OSError:\n        pass\n    s.settimeout(0.35)\n    chunks = []\n    try:\n        while True:\n            d = s.recv(65536)\n            if not d:\n                break\n            chunks.append(d)\n    except socket.timeout:\n        pass\n    sys.stdout.write(b''.join(chunks).decode('utf-8', 'replace'))\nfinally:\n    s.close()\n"
+
+    let cmd = std.sys.Command {
+        program: "python3"
+        args: ["-c", move script, sock_path.clone(), move body, "${delay_ms}"]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 5000000000u64
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        (true, out.stdout.trim())
+    } catch {
+        std.sys.Nonzero { output } => (false, output.stderr.trim())
+        std.sys.IoError { .. } => (false, "io error spawning python3 af_unix client")
+    }
+}

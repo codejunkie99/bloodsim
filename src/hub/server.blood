@@ -8,6 +8,10 @@ pub struct HubSession {
     pub arm64_stdout: str
     pub last_snapshot: bloodsim.types.FrameSnapshot
     pub active_bundle: str
+    pub fonts: bloodsim.render.FontFamily
+    pub framed: bool = false
+    pub backend: str = "blood"
+    pub apple_device_name: str = ""
 }
 
 pub fn HubSession.new(device_name: str, initial_swift_path: str) -> HubSession needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
@@ -41,6 +45,7 @@ pub fn HubSession.new(device_name: str, initial_swift_path: str) -> HubSession n
     }
 
     let demo = bloodsim.arm64.run_demo_arm64_uikit_app()
+    let fonts = bloodsim.render.FontFamily.load_default()
     HubSession {
         device: dev
         swift_rt: rt
@@ -48,7 +53,11 @@ pub fn HubSession.new(device_name: str, initial_swift_path: str) -> HubSession n
         arm64_tree: demo.ui_tree
         arm64_stdout: demo.stdout
         last_snapshot: bloodsim.types.FrameSnapshot {}
-        active_bundle: "com.bloodsim.swiftpulse"
+        active_bundle: "com.apple.springboard"
+        fonts: move fonts
+        framed: false
+        backend: "blood"
+        apple_device_name: ""
     }
 }
 
@@ -62,16 +71,57 @@ pub fn HubSession.current_tree(s: HubSession) -> bloodsim.types.UiTree {
     bloodsim.swiftui.render_ui_tree(s.swift_rt, s.device.appearance)
 }
 
-pub fn HubSession.render_png(mut s: HubSession) -> Vec<u8> {
+priv fn find_apple_device(preferred: str) -> Option<bloodsim.x86sim.AppleDevice> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let devs = bloodsim.x86sim.discover_devices()
+    if devs.len() == 0u64 {
+        return .None
+    }
+    if preferred != "" {
+        for d in devs {
+            if d.name == preferred {
+                return .Some(d.clone())
+            }
+        }
+    }
+    // Prefer a running device with non-zero frame seq
+    for d in devs {
+        if d.running || d.frame_seq > 0u64 {
+            return .Some(d.clone())
+        }
+    }
+    .Some(devs[0u64].clone())
+}
+
+pub fn HubSession.render_png(mut s: HubSession) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if s.backend == "apple" {
+        if find_apple_device(s.apple_device_name) is .Some(adev) {
+            if bloodsim.x86sim.capture_latest_frame(adev) is .Some(fr) {
+                if s.framed {
+                    let (rw, rh, rgba) = bloodsim.x86sim.frame_to_rgba(fr, 0u32, 2u32)
+                    let (fw, fh, fpixels) = bloodsim.render.wrap_in_iphone_frame(rgba.view_of(), rw, rh, 82.0f32)
+                    let rf = bloodsim.render.RenderedFrame {
+                        width_px: fw
+                        height_px: fh
+                        pixels: move fpixels
+                        snapshot: s.last_snapshot.clone()
+                    }
+                    return bloodsim.render.encode_png(rf) ?? []
+                }
+                return bloodsim.x86sim.frame_to_png(fr, 0u32, 2u32) ?? []
+            }
+        }
+    }
     let spec = bloodsim.types.device_spec(s.device.model)
     let tree = s.current_tree()
-    let frame = bloodsim.render.render_frame(
+    let frame = bloodsim.render.render_frame_with_fonts(
+        mut s.fonts,
         tree,
         s.device.name,
         spec,
         s.device.appearance,
         s.device.status_bar,
         1.0f32,
+        s.framed,
     )
     s.last_snapshot = frame.snapshot.clone()
     bloodsim.render.encode_png(frame) ?? []
@@ -116,7 +166,15 @@ pub fn HubSession.tap_action(mut s: HubSession, action: str) -> bool {
     bloodsim.swiftui.dispatch_action(mut s.swift_rt, action)
 }
 
-pub fn HubSession.tap_point(mut s: HubSession, x_pt: i32, y_pt: i32) -> bool {
+pub fn HubSession.tap_point(mut s: HubSession, x_pt: i32, y_pt: i32) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if s.backend == "apple" {
+        if find_apple_device(s.apple_device_name) is .Some(adev) {
+            let spec = bloodsim.types.device_spec(s.device.model)
+            let nx = x_pt.to_f64() / spec.width_pt.to_f64()
+            let ny = y_pt.to_f64() / spec.height_pt.to_f64()
+            return bloodsim.x86sim.tap_normalized(adev, nx, ny)
+        }
+    }
     let snap = s.snapshot()
     match bloodsim.render.hit_test(snap, x_pt, y_pt) {
         .Some(el) => s.tap_action(el.action)
@@ -287,7 +345,7 @@ priv fn send_http_response(fd: std.os.Fd, status: str, content_type: str, body: 
     }
 }
 
-priv fn handle_request(mut s: HubSession, fd: std.os.Fd) needs { std.sys.Net } {
+priv fn handle_request(mut s: HubSession, fd: std.os.Fd) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     let buf = std.bytes.Bytes.new()
     let _ = std.sys.Net.recv_upto(fd, mut buf, 65536u64) ?? 0u64
     let raw = std.bytes.to_str(buf.view_of()) ?? ""
@@ -312,6 +370,44 @@ priv fn handle_request(mut s: HubSession, fd: std.os.Fd) needs { std.sys.Net } {
     if path == "/api/snapshot" {
         let snap = s.snapshot()
         let j = std.json.encode(snap)
+        let jb = std.bytes.of_str(j)
+        send_http_response(fd, "200 OK", "application/json", jb.view_of())
+        return
+    }
+
+    if path == "/api/backend" {
+        match query_param(query, "mode") {
+            .Some(m) => {
+                if m == "apple" {
+                    s.backend = "apple"
+                } else {
+                    s.backend = "blood"
+                }
+            }
+            .None => ()
+        }
+        match query_param(query, "device") {
+            .Some(dn) => { s.apple_device_name = dn.clone() }
+            .None => ()
+        }
+        let rb = std.bytes.of_str("{\"ok\":true,\"backend\":\"${s.backend}\"}")
+        send_http_response(fd, "200 OK", "application/json", rb.view_of())
+        return
+    }
+
+    if path == "/api/framed" {
+        match query_param(query, "on") {
+            .Some(v) => { s.framed = (v == "1" || v == "true") }
+            .None => { s.framed = !s.framed }
+        }
+        let rb = std.bytes.of_str("{\"ok\":true,\"framed\":${s.framed}}")
+        send_http_response(fd, "200 OK", "application/json", rb.view_of())
+        return
+    }
+
+    if path == "/api/apple/devices" {
+        let devs = bloodsim.x86sim.discover_devices()
+        let j = std.json.encode(devs)
         let jb = std.bytes.of_str(j)
         send_http_response(fd, "200 OK", "application/json", jb.view_of())
         return
@@ -415,7 +511,7 @@ priv fn handle_request(mut s: HubSession, fd: std.os.Fd) needs { std.sys.Net } {
     send_http_response(fd, "404 Not Found", "text/plain", nf.view_of())
 }
 
-pub fn serve_hub(port: u16, device_name: str, initial_swift_path: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+pub fn serve_hub(port: u16, device_name: str, initial_swift_path: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
     let session = HubSession.new(device_name, initial_swift_path)
     let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001u32 }, port: port }
     let listener = try {

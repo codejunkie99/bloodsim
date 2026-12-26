@@ -474,6 +474,8 @@ priv fn is_swift_color_name(name: str) -> bool {
         || name == "teal"
         || name == "indigo"
         || name == "gray"
+        || name == "charcoal"
+        || name == "silver"
         || name == "black"
         || name == "white"
         || name == "yellow"
@@ -1767,6 +1769,12 @@ priv fn color_by_name(name: str, appearance: bloodsim.types.Appearance) -> blood
     }
     if s == "gray" {
         return if dark { bloodsim.types.SimColor.rgb(142u8, 142u8, 147u8) } else { bloodsim.types.SimColor.rgb(142u8, 142u8, 147u8) }
+    }
+    if s == "charcoal" {
+        return bloodsim.types.SimColor.rgb(51u8, 51u8, 51u8)
+    }
+    if s == "silver" {
+        return bloodsim.types.SimColor.rgb(165u8, 165u8, 165u8)
     }
     if s == "black" {
         return bloodsim.types.SimColor.rgb(0u8, 0u8, 0u8)
