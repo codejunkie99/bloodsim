@@ -704,6 +704,93 @@ pub fn hub_index_html() -> str {
     z-index: 90;
   }
   .toast.show { opacity: 1; }
+  .dev-fleet-list {
+    padding: 2px 10px 6px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-height: 230px;
+    overflow-y: auto;
+  }
+  .dev-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    height: 27px;
+    padding: 0 8px;
+    border-radius: 6px;
+    color: var(--text-2);
+    font-size: 12px;
+    text-align: left;
+  }
+  .dev-row:hover { background: rgba(255,255,255,0.04); color: var(--text); }
+  .dev-row.selected { background: rgba(59,130,246,0.16); color: #fff; border: 1px solid rgba(59,130,246,0.42); }
+  .dev-row-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .add-dev-btn {
+    margin-top: 3px;
+    height: 26px;
+    padding: 0 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    color: #60a5fa;
+    font-size: 11.5px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .add-dev-btn:hover { background: var(--bg-hover); }
+  .modal-bg {
+    position: fixed;
+    inset: 0;
+    background: rgba(0,0,0,0.62);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 80;
+  }
+  .modal-bg.open { display: flex; }
+  .modal-box {
+    width: 680px;
+    max-width: 92vw;
+    max-height: 82vh;
+    background: #121216;
+    border: 1px solid var(--border-hi);
+    border-radius: 14px;
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    box-shadow: 0 24px 64px rgba(0,0,0,0.75);
+  }
+  .modal-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    overflow-y: auto;
+    max-height: 360px;
+  }
+  .model-card {
+    padding: 10px 12px;
+    border-radius: 9px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    text-align: left;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .model-card:hover { background: var(--bg-hover); }
+  .model-card.sel { background: rgba(59,130,246,0.16); border-color: rgba(59,130,246,0.45); }
+  .modal-input {
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 7px;
+    background: var(--bg-root);
+    border: 1px solid var(--border-mid);
+    color: var(--text);
+    font: inherit;
+  }
 </style>
 </head>
 <body>
@@ -726,6 +813,7 @@ pub fn hub_index_html() -> str {
         <span>Devices</span>
         <span class=\"nav-badge\" id=\"devCountBadge\">1</span>
       </button>
+      <div class=\"dev-fleet-list\" id=\"devFleetList\"></div>
       <button class=\"nav-item\" data-nav=\"develop\" onclick=\"switchPage('develop')\">
         <svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\"><path d=\"M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z\"></path></svg>
         <span>Develop</span>
@@ -786,6 +874,9 @@ pub fn hub_index_html() -> str {
         </button>
         <button class=\"top-btn ghost\" id=\"moreMenuBtn\" onclick=\"toggleMoreMenu(event)\" title=\"More device actions\">
           <svg viewBox=\"0 0 24 24\" fill=\"currentColor\"><circle cx=\"5\" cy=\"12\" r=\"1.8\"></circle><circle cx=\"12\" cy=\"12\" r=\"1.8\"></circle><circle cx=\"19\" cy=\"12\" r=\"1.8\"></circle></svg>
+        </button>
+        <button class=\"top-btn\" style=\"border-color:rgba(59,130,246,0.45);background:rgba(59,130,246,0.16);color:#60a5fa\" onclick=\"openAddPhoneModal()\">
+          + Add Phone
         </button>
         <button class=\"top-btn\" onclick=\"shareDevice()\">
           <svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><circle cx=\"18\" cy=\"5\" r=\"3\"></circle><circle cx=\"6\" cy=\"12\" r=\"3\"></circle><circle cx=\"18\" cy=\"19\" r=\"3\"></circle><line x1=\"8.59\" y1=\"13.51\" x2=\"15.42\" y2=\"17.49\"></line><line x1=\"15.41\" y1=\"6.51\" x2=\"8.59\" y2=\"10.49\"></line></svg>
@@ -1165,6 +1256,25 @@ public func bloodsim_patch_delta() -> Int32 {
         </div>
       </div>
     </section>
+  </div>
+</div>
+
+<div class=\"modal-bg\" id=\"addPhoneModal\" onclick=\"if(event.target===this)closeAddPhoneModal()\">
+  <div class=\"modal-box\">
+    <div style=\"display:flex;justify-content:space-between;align-items:center\">
+      <div>
+        <div style=\"font-size:16px;font-weight:650\">Add Real Apple Device (85 Models)</div>
+        <div style=\"font-size:12px;color:var(--text-2)\">Shares iOS 27.2.simruntime &middot; 18 MB container per phone or iPad</div>
+      </div>
+      <button class=\"top-btn\" onclick=\"closeAddPhoneModal()\">Close</button>
+    </div>
+    <input class=\"modal-input\" id=\"modelSearch\" placeholder=\"Search iPhone 18, Air, mini, SE, iPad Pro...\" oninput=\"renderModels()\">
+    <div class=\"modal-grid\" id=\"modelGrid\"></div>
+    <div style=\"display:flex;gap:8px;align-items:center;justify-content:space-between;border-top:1px solid var(--border);padding-top:10px\">
+      <input class=\"modal-input\" id=\"newDevSlug\" placeholder=\"container name (e.g. iphone18pro)\" style=\"width:220px\">
+      <span id=\"selModelLbl\" style=\"font-size:12px;color:var(--text-2);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap\">iPhone 18 Pro</span>
+      <button class=\"top-btn\" style=\"background:#2563eb;border-color:#3b82f6;color:#fff\" onclick=\"createPhoneDevice()\">+ Create Device</button>
+    </div>
   </div>
 </div>
 
@@ -1822,13 +1932,106 @@ public func bloodsim_patch_delta() -> Int32 {
     }
   };
 
+  // ── Multi-Phone Fleet Switcher & 85-Model Add Phone Modal ───────────
+  var fleetDevices = [];
+  var allModels = [];
+  var pickedModel = 'iPhone 18 Pro';
+
+  async function refreshDevices() {
+    try {
+      var res = await fetch('/api/apple/devices', { cache: 'no-store' });
+      if (!res.ok) return;
+      var d = await res.json();
+      fleetDevices = d.devices || [];
+      var cur = d.selected || '';
+      document.getElementById('devCountBadge').textContent = String(fleetDevices.length || 1);
+      var html = '';
+      for (var i = 0; i < fleetDevices.length; i++) {
+        var dev = fleetDevices[i];
+        var cls = 'dev-row' + (dev.name === cur ? ' selected' : '');
+        var dot = dev.running ? '' : ' stopped';
+        var label = (dev.model || dev.name).replace(' (3rd generation)', ' 3rd').replace('11-inch (M5)', '11\" M5');
+        html += '<button class=\"' + cls + '\" onclick=\"selectDevice(\\'' + escHtml(dev.name) + '\\')\"><span class=\"status-dot' + dot + '\"></span><span class=\"dev-row-name\">' + escHtml(label) + '</span></button>';
+      }
+      html += '<button class=\"add-dev-btn\" onclick=\"openAddPhoneModal()\">+ Add Phone / iPad...</button>';
+      document.getElementById('devFleetList').innerHTML = html;
+    } catch (e) {}
+  }
+
+  window.selectDevice = async function(name) {
+    await fetch('/api/apple/device/select', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: name }) });
+    state.lastEtag = '';
+    state.lastSeq = 0;
+    showToast('Switched to ' + name);
+    switchPage('devices');
+    refreshDevices();
+    refreshStatus();
+    refreshProcesses();
+    kickBurst(2400);
+  };
+
+  window.openAddPhoneModal = async function() {
+    document.getElementById('addPhoneModal').classList.add('open');
+    if (allModels.length === 0) {
+      try {
+        var res = await fetch('/api/apple/models', { cache: 'no-store' });
+        if (res.ok) {
+          var raw = await res.json();
+          var keys = Object.keys(raw || {});
+          allModels = keys.map(function(k) { return { name: k, model: raw[k].model || '', w: raw[k].w || '', h: raw[k].h || '', scale: raw[k].scale || '3' }; });
+        }
+      } catch (e) {}
+    }
+    renderModels();
+  };
+
+  window.closeAddPhoneModal = function() {
+    document.getElementById('addPhoneModal').classList.remove('open');
+  };
+
+  window.pickModelName = function(m) {
+    pickedModel = m;
+    document.getElementById('selModelLbl').textContent = m;
+    var slug = m.toLowerCase().replace(/pro max/g, 'max').replace(/[^a-z0-9]/g, '').slice(0, 14) || 'device';
+    document.getElementById('newDevSlug').value = slug;
+    renderModels();
+  };
+
+  window.renderModels = function() {
+    var q = (document.getElementById('modelSearch').value || '').trim().toLowerCase();
+    var html = '';
+    for (var i = 0; i < allModels.length; i++) {
+      var m = allModels[i];
+      if (q && m.name.toLowerCase().indexOf(q) === -1 && m.model.toLowerCase().indexOf(q) === -1) continue;
+      var sel = m.name === pickedModel ? ' sel' : '';
+      html += '<button class=\"model-card' + sel + '\" onclick=\"pickModelName(\\'' + m.name.replace(/'/g, '') + '\\')\"><div><div style=\"font-weight:600\">' + escHtml(m.name) + '</div><div style=\"font-size:11px;color:var(--text-3)\">' + escHtml(m.model + ' · ' + m.w + 'x' + m.h + ' @' + m.scale + 'x') + '</div></div></button>';
+    }
+    document.getElementById('modelGrid').innerHTML = html || '<div style=\"color:var(--text-3)\">No matching models</div>';
+  };
+
+  window.createPhoneDevice = async function() {
+    var slug = (document.getElementById('newDevSlug').value || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    if (!slug) { showToast('Enter a short container name'); return; }
+    closeAddPhoneModal();
+    showToast('Creating ' + pickedModel + ' (' + slug + ')...');
+    var res = await fetch('/api/apple/device/create', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: slug, model: pickedModel }) });
+    var d = await res.json().catch(function() { return {}; });
+    if (d.ok) {
+      showToast('Created ' + pickedModel + ' (' + slug + ')');
+      refreshDevices();
+    } else {
+      showToast(d.error || 'Create failed');
+    }
+  };
+
   // ── Boot live polling loops ─────────────────────────────────────────
   pumpLoop();
+  setTimeout(refreshDevices, 80);
   setTimeout(refreshProcesses, 120);
   setTimeout(refreshStatus, 260);
   setTimeout(refreshFeatures, 450);
   setTimeout(refreshPerf, 650);
-  setInterval(function() { if (!document.hidden) refreshStatus(); }, 10000);
+  setInterval(function() { if (!document.hidden) { refreshStatus(); refreshDevices(); } }, 10000);
   setInterval(function() { if (!document.hidden) refreshProcesses(); }, 6000);
   setInterval(function() {
     if (!document.hidden && document.getElementById('acc-logs').classList.contains('open')) refreshLogs();

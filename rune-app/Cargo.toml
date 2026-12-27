@@ -1,0 +1,25 @@
+[package]
+name = "bloodsim-rune"
+version = "1.2.0"
+edition = "2024"
+description = "BloodSim Studio — Native GPU-rendered Multi-Phone iOS 27.2 Simulator Desktop App built with anomalyco/rune"
+license = "MIT"
+
+[[bin]]
+name = "BloodSim"
+path = "src/main.rs"
+
+[features]
+default = []
+tooling = ["rune/tooling"]
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "a0b6e6889cc96efce8969eb7daaf54e5f79e4aa0" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "a0b6e6889cc96efce8969eb7daaf54e5f79e4aa0", default-features = false, features = ["menu"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = false
+codegen-units = 16
+strip = true

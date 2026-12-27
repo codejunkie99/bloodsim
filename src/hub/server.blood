@@ -185,6 +185,12 @@ priv struct AppleReloadReq {
     pub code: str = ""
 }
 
+@derive(std.Json)
+priv struct AppleDeviceCreateReq {
+    pub name: str = ""
+    pub model: str = "iPhone 17 Pro"
+}
+
 priv struct HttpRequest {
     pub method: str = ""
     pub path: str = ""
@@ -1975,6 +1981,66 @@ priv fn handle_request(mut s: HubSession, fd: std.os.Fd) needs { std.sys.Clock, 
             s.cached_apple_dev = .Some(devs[0u64].clone())
         }
         send_json_str(fd, "200 OK", std.json.encode(devs))
+        return
+    }
+
+    if path == "/api/apple/models" {
+        let models_json = bloodsim.x86sim.read_device_models_json()
+        send_json_str(fd, "200 OK", models_json)
+        return
+    }
+
+    if path == "/api/apple/device/create" {
+        let parsed = if body.trim().starts_with("{") {
+            try { std.json.decode<AppleDeviceCreateReq>(body)? } catch { _ => AppleDeviceCreateReq {} }
+        } else {
+            AppleDeviceCreateReq {}
+        }
+        let dname = query_param(query, "name") ?? parsed.name
+        let dmodel = query_param(query, "model") ?? parsed.model
+        if dname.trim().len() == 0u64 || dmodel.trim().len() == 0u64 {
+            send_json_str(fd, "400 Bad Request", "{\"ok\":false,\"error\":\"name and model required\"}")
+            return
+        }
+        let (ok, out, err) = bloodsim.x86sim.create_device(dname.trim(), dmodel.trim())
+        s.cached_apple_dev = .None
+        let resp = AppleActionResponse { ok: ok, device: dname.trim(), action: "device-create", detail: dmodel.trim(), reply: move out, error: if ok { "" } else { err } }
+        send_json_str(fd, "200 OK", std.json.encode(resp))
+        return
+    }
+
+    if path == "/api/apple/device/delete" {
+        let parsed = if body.trim().starts_with("{") {
+            try { std.json.decode<AppleDeviceCreateReq>(body)? } catch { _ => AppleDeviceCreateReq {} }
+        } else {
+            AppleDeviceCreateReq {}
+        }
+        let dname = query_param(query, "name") ?? parsed.name
+        if dname.trim().len() == 0u64 {
+            send_json_str(fd, "400 Bad Request", "{\"ok\":false,\"error\":\"name required\"}")
+            return
+        }
+        let (ok, out, err) = bloodsim.x86sim.delete_device(dname.trim())
+        s.cached_apple_dev = .None
+        let resp = AppleActionResponse { ok: ok, device: dname.trim(), action: "device-delete", reply: move out, error: if ok { "" } else { err } }
+        send_json_str(fd, "200 OK", std.json.encode(resp))
+        return
+    }
+
+    if path == "/api/apple/device/select" {
+        let parsed = if body.trim().starts_with("{") {
+            try { std.json.decode<AppleDeviceCreateReq>(body)? } catch { _ => AppleDeviceCreateReq {} }
+        } else {
+            AppleDeviceCreateReq {}
+        }
+        let dname = query_param(query, "device") ?? (query_param(query, "name") ?? parsed.name)
+        if dname.trim().len() > 0u64 {
+            s.apple_device_name = dname.trim()
+            s.apple_rot = 0u32
+            s.cached_apple_dev = .None
+        }
+        let st = build_apple_status(mut s, s.apple_device_name)
+        send_json_str(fd, "200 OK", std.json.encode(st))
         return
     }
 

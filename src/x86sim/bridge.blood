@@ -18,6 +18,9 @@ pub struct AppleDevice {
     pub udid: str = ""
     pub model: str = ""
     pub runtime: str = ""
+    pub width: u32 = 1206u32
+    pub height: u32 = 2622u32
+    pub scale: u32 = 3u32
     pub ring_path: str = ""
     pub dump_path: str = ""
     pub hid_sock: str = ""
@@ -281,6 +284,12 @@ pub fn discover_devices() -> Vec<AppleDevice> needs { std.sys.Env, std.sys.Fs, s
         }
 
         let udid = env_get(pairs, "SIMULATOR_UDID") ?? ""
+        let sw_raw = env_get(pairs, "SIMULATOR_MAINSCREEN_WIDTH") ?? "1206"
+        let sh_raw = env_get(pairs, "SIMULATOR_MAINSCREEN_HEIGHT") ?? "2622"
+        let sc_raw = env_get(pairs, "SIMULATOR_MAINSCREEN_SCALE") ?? "3"
+        let dev_w = br_parse_u32(sw_raw, 1206u32)
+        let dev_h = br_parse_u32(sh_raw, 2622u32)
+        let dev_scale = br_parse_u32(sc_raw, 3u32)
 
         let rname = ring_name(dev_id)
         let fallback_ring = "${default_rdir}/${rname}"
@@ -306,6 +315,10 @@ pub fn discover_devices() -> Vec<AppleDevice> needs { std.sys.Env, std.sys.Fs, s
         if br_fs_exists(ring_path) {
             if read_ring_header_file(ring_path) is .Some(hdr) {
                 frame_seq = hdr.seq
+                if hdr.width > 0u32 && hdr.height > 0u32 {
+                    dev_w = hdr.width
+                    dev_h = hdr.height
+                }
             }
         }
 
@@ -321,6 +334,9 @@ pub fn discover_devices() -> Vec<AppleDevice> needs { std.sys.Env, std.sys.Fs, s
             udid: move udid
             model: move model
             runtime: move runtime
+            width: dev_w
+            height: dev_h
+            scale: dev_scale
             ring_path: move ring_path
             dump_path: move dump_path
             hid_sock: move hid_sock
@@ -704,4 +720,56 @@ pub fn tap_ax_target(dev: AppleDevice, target: str) -> (bool, str, f64, f64) nee
     let desc = "${node.ref_id} ${node.role} \"${node.label}\" (${node.frame.center_x()},${node.frame.center_y()})"
     (ok, move desc, nx, ny)
 }
+
+priv fn br_parse_u32(s: str, fallback: u32) -> u32 {
+    let t = s.trim()
+    let n = t.len()
+    if n == 0u64 {
+        return fallback
+    }
+    let acc: u32 = 0u32
+    let saw = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = t.byte(i)
+        if b == 46u8 {
+            break
+        }
+        if b < 48u8 || b > 57u8 {
+            return fallback
+        }
+        saw = true
+        acc = acc * 10u32 + (b - 48u8).to_u32()
+        i += 1u64
+    }
+    if saw { acc } else { fallback }
+}
+
+/// Create a new real Apple simulator device for any supported model (e.g. "iPhone 18 Pro Max",
+/// "iPhone Air", "iPhone SE (3rd generation)", "iPad Pro 11-inch (M5)") and apply the minimal
+/// FD-headroom feature preset with keyboard enabled.
+pub fn create_device(name: str, model: str) -> (bool, str, str) needs { std.sys.Env, std.sys.Process } {
+    let (ok, out, err) = x86sim_ctl(["device", "create", "--model", model.clone(), name.clone()], 45000u64)
+    if ok {
+        let _ = x86sim_ctl(["aot", "--device", name.clone(), "features", "preset", "minimal"], 15000u64)
+        let _ = x86sim_ctl(["aot", "--device", name.clone(), "features", "set", "keyboard", "on"], 15000u64)
+    }
+    (ok, move out, move err)
+}
+
+/// Stop and delete an Apple simulator device by name.
+pub fn delete_device(name: str) -> (bool, str, str) needs { std.sys.Env, std.sys.Process } {
+    x86sim_ctl(["device", "delete", "--stop", name.clone()], 30000u64)
+}
+
+/// Read the installed 85-model Apple device catalog (`devicetypes-a64.json`) directly from disk.
+pub fn read_device_models_json() -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? "/home/antigravity"
+    let xdg_data = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    let data_home = if xdg_data.trim().len() > 0u64 { xdg_data.trim() } else { "${home}/.local/share" }
+    let p = "${data_home}/x86sim/cli/lib/devicetypes-a64.json"
+    let txt = std.sys.Fs.read_text(p) ?? "{}"
+    if txt.trim().starts_with("{") { txt } else { "{}" }
+}
+
 
