@@ -8,6 +8,7 @@
 mod desktop;
 mod devices;
 mod inspector;
+mod macos_sim;
 mod sim_bridge;
 mod state;
 mod theme;
@@ -98,6 +99,7 @@ mod tests {
     use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn real_multi_phone_discovery_and_85_model_catalog() {
         let state = AppState::new(true);
         assert!(
@@ -133,6 +135,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn headless_rune_studio_multi_phone_switching_fleet_and_add_modal() {
         let env = Env {
             system_dark: true,
@@ -231,5 +234,87 @@ mod tests {
         rt.frame(0.6);
         assert_eq!(rt.state.active_page, ActivePage::Develop);
         assert!(rt.find("btn-hot-reload").is_some(), "Hot-Reload button visible");
+    }
+
+    #[test]
+    fn macos_coresimulator_parsers_and_bmp_decoder_verified() {
+        // 1. Test `xcrun simctl list -j devices devicetypes runtimes` JSON parsing
+        let sample_simctl = r#"{
+            "devicetypes": [
+                {"identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro", "name": "iPhone 17 Pro"},
+                {"identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-Duo", "name": "iPhone Duo"},
+                {"identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-SE-3rd-generation", "name": "iPhone SE (3rd generation)"},
+                {"identifier": "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-11-inch-M4", "name": "iPad Pro 11-inch (M4)"}
+            ],
+            "runtimes": [
+                {"identifier": "com.apple.CoreSimulator.SimRuntime.iOS-26-2", "name": "iOS 26.2", "isAvailable": true}
+            ],
+            "devices": {
+                "com.apple.CoreSimulator.SimRuntime.iOS-26-2": [
+                    {"udid": "AAA-111", "name": "iPhone 17 Pro", "state": "Booted", "isAvailable": true, "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro"},
+                    {"udid": "BBB-222", "name": "iPhone Duo", "state": "Shutdown", "isAvailable": true, "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-Duo"},
+                    {"udid": "CCC-333", "name": "iPhone SE (3rd generation)", "state": "Shutdown", "isAvailable": true, "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-SE-3rd-generation"},
+                    {"udid": "DDD-444", "name": "iPad Pro 11-inch (M4)", "state": "Shutdown", "isAvailable": true, "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-11-inch-M4"}
+                ]
+            }
+        }"#;
+        let devs = macos_sim::parse_simctl_devices_json(sample_simctl, std::path::Path::new("/tmp/CoreSim"));
+        assert_eq!(devs.len(), 4);
+        assert_eq!(devs[0].udid, "AAA-111");
+        assert!(devs[0].running);
+        assert_eq!(devs[0].runtime, "iOS 26.2");
+        assert_eq!((devs[0].width, devs[0].height, devs[0].scale), (1206, 2622, 3));
+        assert!(devs.iter().any(|d| d.chassis == ChassisStyle::FoldableDuo && d.width == 1398 && d.height == 2034));
+        assert!(devs.iter().any(|d| d.chassis == ChassisStyle::ClassicHomeButton && d.width == 750));
+        assert!(devs.iter().any(|d| d.chassis == ChassisStyle::TabletIPad && d.width == 1668));
+
+        let cat = macos_sim::parse_simctl_catalog_json(sample_simctl);
+        assert_eq!(cat.len(), 4);
+        assert_eq!(cat[0].chassis, ChassisStyle::FoldableDuo);
+        assert!(cat[0].ios27_ready);
+
+        // 2. Test BSD `ps` etime parser
+        assert_eq!(macos_sim::parse_bsd_etime("00:45"), 45);
+        assert_eq!(macos_sim::parse_bsd_etime("12:34"), 754);
+        assert_eq!(macos_sim::parse_bsd_etime("01:02:03"), 3723);
+        assert_eq!(macos_sim::parse_bsd_etime("2-03:04:05"), 2 * 86400 + 3 * 3600 + 4 * 60 + 5);
+
+        // 3. Test zero-unsafe uncompressed 32-bit bottom-up BMP -> RGBA decoder (with 2x downscale)
+        let (w, h) = (4u32, 4u32);
+        let mut bmp = vec![0u8; 54 + (w * h * 4) as usize];
+        bmp[0] = b'B';
+        bmp[1] = b'M';
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&(w as i32).to_le_bytes());
+        bmp[22..26].copy_from_slice(&(h as i32).to_le_bytes()); // positive = bottom-up
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&32u16.to_le_bytes());
+        // Bottom row (visual y=3) = blue (B=255, G=0, R=0), top row (visual y=0) = red (B=0, G=0, R=255)
+        for x in 0..4usize {
+            let bottom_off = 54 + x * 4;
+            bmp[bottom_off] = 255; // B
+            let top_off = 54 + (3 * 16) + x * 4;
+            bmp[top_off + 2] = 255; // R
+        }
+        let (sw, sh, ow, oh, rgba) = macos_sim::decode_bmp_to_rgba(&bmp, 0, 1).expect("valid 32-bit BMP");
+        assert_eq!((sw, sh, ow, oh), (4, 4, 4, 4));
+        assert_eq!(&rgba[0..4], &[255, 0, 0, 255]); // visual top-left = red
+        let bottom_px = (3 * 4) * 4;
+        assert_eq!(&rgba[bottom_px..bottom_px + 4], &[0, 0, 255, 255]); // visual bottom-left = blue
+
+        let (_, _, dw, dh, _) = macos_sim::decode_bmp_to_rgba(&bmp, 0, 2).expect("2x downscaled BMP");
+        assert_eq!((dw, dh), (2, 2));
+
+        let (_, _, rw, rh, _) = macos_sim::decode_bmp_to_rgba(&bmp, 90, 1).expect("90-deg rotated BMP");
+        assert_eq!((rw, rh), (4, 4));
+
+        // 4. Test cross-platform runtime label formatting
+        assert_eq!(sim_bridge::short_runtime_label("ios-27.2-24B8117-arm64"), "iOS 27.2");
+        assert_eq!(sim_bridge::short_runtime_label("iOS 26.2"), "iOS 26.2");
+        assert_eq!(
+            sim_bridge::short_runtime_label("com.apple.CoreSimulator.SimRuntime.iOS-18-4"),
+            "iOS 18.4"
+        );
     }
 }

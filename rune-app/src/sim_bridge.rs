@@ -472,7 +472,14 @@ fn convert_bgra_to_rgba(bgra: &[u8], w: usize, h: usize, stride: usize, rot: u32
     (rw as u32, rh as u32, out)
 }
 
+pub fn is_macos_backend() -> bool {
+    cfg!(target_os = "macos")
+}
+
 pub fn discover_devices() -> Vec<AppleDeviceInfo> {
+    if cfg!(target_os = "macos") {
+        return crate::macos_sim::discover_devices();
+    }
     let var_dir = data_home().join("x86sim/var");
     let Ok(rd) = fs::read_dir(&var_dir) else {
         return Vec::new();
@@ -571,6 +578,9 @@ pub fn discover_devices() -> Vec<AppleDeviceInfo> {
 }
 
 pub fn has_duo_runtime() -> bool {
+    if cfg!(target_os = "macos") {
+        return true;
+    }
     let rt_dir = data_home().join("x86sim/runtimes");
     let Ok(rd) = fs::read_dir(rt_dir) else {
         return false;
@@ -582,6 +592,9 @@ pub fn has_duo_runtime() -> bool {
 }
 
 pub fn load_device_catalog() -> Vec<CatalogModel> {
+    if cfg!(target_os = "macos") {
+        return crate::macos_sim::load_device_catalog();
+    }
     let p = data_home().join("x86sim/cli/lib/devicetypes-a64.json");
     let Ok(txt) = fs::read_to_string(&p) else {
         return Vec::new();
@@ -763,6 +776,9 @@ pub fn ascii_to_hid(ch: char) -> Option<(u32, bool)> {
 // ── Direct UnixSocket SIMAX Accessibility Tree ───────────────────────────
 
 pub fn query_simax_tree(dev: &AppleDeviceInfo) -> Vec<AxNodeInfo> {
+    if cfg!(target_os = "macos") {
+        return crate::macos_sim::query_ax_tree(&dev.udid);
+    }
     let ax_dir = dev.ring_path.parent().map(Path::to_path_buf).unwrap_or_else(default_run_dir);
     let Ok(rd) = fs::read_dir(&ax_dir) else {
         return Vec::new();
@@ -892,6 +908,9 @@ fn extract_proc_name(comm: &str, args: &str) -> String {
 }
 
 pub fn sample_telemetry(dev: &AppleDeviceInfo, include_aot: bool) -> TelemetrySnapshot {
+    if cfg!(target_os = "macos") {
+        return crate::macos_sim::sample_telemetry(dev);
+    }
     let mut snap = TelemetrySnapshot {
         device: dev.name.clone(),
         running: dev.running,
@@ -1115,7 +1134,17 @@ pub fn run_bloodsim(args: &[&str]) -> (bool, String) {
     }
 }
 
+pub fn read_live_frame_for_device(dev: &AppleDeviceInfo, rot: u32, div: u32) -> Option<LiveFrame> {
+    if cfg!(target_os = "macos") {
+        return crate::macos_sim::read_live_frame(dev, rot, div);
+    }
+    read_sfbr_live_frame(&dev.ring_path, rot, div)
+}
+
 pub fn create_device(name: &str, model: &str) -> (bool, String) {
+    if cfg!(target_os = "macos") {
+        return crate::macos_sim::create_device(name, model);
+    }
     let (ok, msg) = run_x86sim(&["device", "create", "--model", model, name]);
     if ok {
         let _ = run_x86sim(&["aot", "--device", name, "features", "preset", "minimal"]);
@@ -1125,7 +1154,17 @@ pub fn create_device(name: &str, model: &str) -> (bool, String) {
 }
 
 pub fn delete_device(name: &str) -> (bool, String) {
+    if cfg!(target_os = "macos") {
+        return crate::macos_sim::delete_device(name);
+    }
     run_x86sim(&["device", "delete", "--stop", name])
+}
+
+pub fn delete_device_info(dev: &AppleDeviceInfo) -> (bool, String) {
+    if cfg!(target_os = "macos") {
+        return crate::macos_sim::delete_device(&dev.udid);
+    }
+    delete_device(&dev.name)
 }
 
 pub fn pause_or_resume(name: &str, pause: bool) -> (bool, String) {
@@ -1133,6 +1172,143 @@ pub fn pause_or_resume(name: &str, pause: bool) -> (bool, String) {
     run_bloodsim(&["apple", sub, name])
 }
 
+pub fn lifecycle_device(dev: &AppleDeviceInfo, action: &str) -> (bool, String) {
+    if cfg!(target_os = "macos") {
+        return crate::macos_sim::lifecycle(&dev.udid, action);
+    }
+    match action {
+        "start" => run_x86sim(&["start", &dev.name]),
+        "stop" => run_x86sim(&["stop", &dev.name]),
+        "restart" => {
+            let _ = run_x86sim(&["stop", &dev.name]);
+            run_x86sim(&["start", &dev.name])
+        }
+        "pause" => pause_or_resume(&dev.name, true),
+        "resume" => pause_or_resume(&dev.name, false),
+        _ => (false, "Unknown action".into()),
+    }
+}
+
+pub fn set_appearance_device(dev: &AppleDeviceInfo, dark: bool) -> (bool, String) {
+    if cfg!(target_os = "macos") {
+        return crate::macos_sim::set_appearance(&dev.udid, dark);
+    }
+    let mode = if dark { "dark" } else { "light" };
+    run_x86sim(&["appearance", "--device", &dev.name, mode])
+}
+
+pub fn set_location_device(dev: &AppleDeviceInfo, lat: f64, lon: f64) -> (bool, String) {
+    if cfg!(target_os = "macos") {
+        return crate::macos_sim::set_location(&dev.udid, lat, lon);
+    }
+    let lat_s = format!("{lat:.4}");
+    let lon_s = format!("{lon:.4}");
+    run_x86sim(&["location", "--device", &dev.name, &lat_s, &lon_s])
+}
+
+pub fn launch_app_device(dev: &AppleDeviceInfo, bundle: &str) -> (bool, String) {
+    if cfg!(target_os = "macos") {
+        return crate::macos_sim::launch_app(&dev.udid, bundle);
+    }
+    run_x86sim(&["launch", "--device", &dev.name, bundle])
+}
+
+pub fn save_screenshot_device(dev: &AppleDeviceInfo, out_path: &str) -> (bool, String) {
+    if cfg!(target_os = "macos") {
+        return crate::macos_sim::save_screenshot(&dev.udid, out_path);
+    }
+    run_bloodsim(&["apple", "shot", &dev.name, out_path])
+}
+
+pub fn send_button_device(dev: &AppleDeviceInfo, btn: &str) -> bool {
+    if cfg!(target_os = "macos") {
+        return crate::macos_sim::send_button(&dev.udid, btn);
+    }
+    send_button(&dev.hid_sock, btn)
+}
+
+pub fn send_app_switcher_device(dev: &AppleDeviceInfo) -> bool {
+    if cfg!(target_os = "macos") {
+        let (pw, ph) = dev.pt_dims();
+        return crate::macos_sim::send_app_switcher(&dev.udid, pw, ph);
+    }
+    send_app_switcher(&dev.hid_sock)
+}
+
+pub fn send_rotate_device(dev: &AppleDeviceInfo, left: bool) -> bool {
+    if cfg!(target_os = "macos") {
+        return true;
+    }
+    send_rotate(&dev.hid_sock, left)
+}
+
+pub fn send_shake_device(dev: &AppleDeviceInfo) -> bool {
+    if cfg!(target_os = "macos") {
+        return crate::macos_sim::send_button(&dev.udid, "shake");
+    }
+    send_shake(&dev.hid_sock)
+}
+
+pub fn send_touch_gesture(
+    dev: &AppleDeviceInfo,
+    rot: u32,
+    phase: &str,
+    sx: f64,
+    sy: f64,
+    nx: f64,
+    ny: f64,
+) -> bool {
+    if cfg!(target_os = "macos") {
+        if phase == "up" {
+            let map_rot = |x: f64, y: f64| match rot % 360 {
+                90 => (1.0 - y, x),
+                180 => (1.0 - x, 1.0 - y),
+                270 => (y, 1.0 - x),
+                _ => (x, y),
+            };
+            let (tx1, ty1) = map_rot(sx, sy);
+            let (tx2, ty2) = map_rot(nx, ny);
+            let (pw, ph) = dev.pt_dims();
+            return crate::macos_sim::send_tap_or_swipe(&dev.udid, pw, ph, tx1, ty1, tx2, ty2);
+        }
+        return true;
+    }
+    send_touch(&dev.hid_sock, rot, phase, nx, ny)
+}
+
+pub fn compile_hot_reload_device(dev: &AppleDeviceInfo, swift_src: &str) -> (bool, String) {
+    if cfg!(target_os = "macos") {
+        return crate::macos_sim::compile_and_launch_swift(&dev.udid, swift_src);
+    }
+    let tmp = "/tmp/bloodsim_rune_live.swift";
+    let _ = fs::write(tmp, swift_src);
+    run_bloodsim(&["apple", "run", &dev.name, tmp])
+}
+
 pub fn fetch_duo_runtime() -> (bool, String) {
+    if cfg!(target_os = "macos") {
+        return (true, "On macOS, install additional simulator runtimes via Xcode -> Settings -> Components.".into());
+    }
     run_x86sim(&["runtime", "fetch", "24B91016s"])
+}
+
+/// Formats runtime identifiers into concise UI labels (e.g. "ios-27.2-24B8117-arm64" -> "iOS 27.2",
+/// "iOS 26.2" -> "iOS 26.2").
+pub fn short_runtime_label(rt: &str) -> String {
+    let trimmed = rt.trim();
+    if trimmed.is_empty() {
+        return if cfg!(target_os = "macos") {
+            "CoreSimulator".to_string()
+        } else {
+            "iOS 27.2".to_string()
+        };
+    }
+    if let Some(rest) = trimmed.strip_prefix("ios-") {
+        let ver = rest.split('-').next().unwrap_or("27.2");
+        return format!("iOS {ver}");
+    }
+    if trimmed.contains("SimRuntime.") {
+        return crate::macos_sim::format_runtime_id(trimmed);
+    }
+    trimmed.to_string()
 }

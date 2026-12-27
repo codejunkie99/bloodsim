@@ -6,6 +6,7 @@
 
 use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
 
+use crate::sim_bridge;
 use crate::state::{AppState, format_mem_mb, format_uptime};
 use crate::theme::{
     IC_CHEV_DOWN, IC_CHEV_RIGHT, PAL, TY_METRIC, TY_MONO_TINY, TY_SMALL, TY_TINY,
@@ -114,7 +115,12 @@ fn performance_body(s: &AppState) -> El {
             .child(
                 mini_action_btn("btn-profile-5s", "Profile 5 s", |st: &mut AppState| {
                     st.refresh_telemetry_now(true);
-                    st.push_toast("Sampled live /proc & AOT telemetry", None);
+                    let msg = if sim_bridge::is_macos_backend() {
+                        "Sampled live CoreSimulator process telemetry"
+                    } else {
+                        "Sampled live /proc & AOT telemetry"
+                    };
+                    st.push_toast(msg, None);
                 })
                 .grow(1.0),
             )
@@ -122,7 +128,8 @@ fn performance_body(s: &AppState) -> El {
                 mini_action_btn("btn-screen-updates", "Screen updates", |st: &mut AppState| {
                     st.stream_div = if st.stream_div == 2 { 1 } else { 2 };
                     let q = if st.stream_div == 1 { "Native 1:1" } else { "Fast 2x" };
-                    st.push_toast(format!("SFBR stream quality -> {q}"), None);
+                    let kind = if sim_bridge::is_macos_backend() { "CoreSim BMP" } else { "SFBR" };
+                    st.push_toast(format!("{kind} stream quality -> {q}"), None);
                 })
                 .grow(1.0),
             ),
@@ -176,7 +183,12 @@ fn performance_body(s: &AppState) -> El {
 fn logs_body(s: &AppState) -> El {
     let mut body = col().w_full().px(8.0).py(6.0).gap(4.0);
     if s.telemetry.logs.is_empty() {
-        return body.child(text("No recent iOS or mtlvk logs yet.").font(TY_SMALL).color(PAL.ink_3));
+        let empty = if sim_bridge::is_macos_backend() {
+            "No recent CoreSimulator system.log entries yet."
+        } else {
+            "No recent iOS or mtlvk logs yet."
+        };
+        return body.child(text(empty).font(TY_SMALL).color(PAL.ink_3));
     }
     for line in s.telemetry.logs.iter().rev().take(10) {
         body = body.child(text(line.clone()).font(TY_MONO_TINY).color(PAL.ink_2).truncate());
@@ -185,17 +197,27 @@ fn logs_body(s: &AppState) -> El {
 }
 
 fn network_body(s: &AppState) -> El {
-    let sfbr_info = s
+    let frame_info = s
         .current_device()
         .and_then(|d| s.frames.get(&d.name))
         .map(|f| format!("seq #{} · {}×{} ({:.1} ms)", f.seq, f.out_w, f.out_h, f.blit_ms))
         .unwrap_or_else(|| "Idle".to_string());
+    if sim_bridge::is_macos_backend() {
+        return col()
+            .w_full()
+            .px(8.0)
+            .py(6.0)
+            .gap(4.0)
+            .child(kv_row("CoreSim BMP", frame_info))
+            .child(kv_row("Transport", "xcrun simctl io screenshot --type=bmp".into()))
+            .child(kv_row("HID Touch", "idb IndigoHID / Simulator.app".into()));
+    }
     col()
         .w_full()
         .px(8.0)
         .py(6.0)
         .gap(4.0)
-        .child(kv_row("SFBR Ring", sfbr_info))
+        .child(kv_row("SFBR Ring", frame_info))
         .child(kv_row("Submits", format!("{}", s.telemetry.sfbr_submits)))
         .child(kv_row("Copied", format!("{}", s.telemetry.sfbr_copied)))
         .child(kv_row("SIMHID", "Unix socket · direct IndigoHID".into()))
@@ -203,12 +225,13 @@ fn network_body(s: &AppState) -> El {
 
 fn accessibility_body(s: &AppState) -> El {
     let mut body = col().w_full().px(8.0).py(6.0).gap(6.0);
+    let btn_label = if sim_bridge::is_macos_backend() { "Read AX Tree" } else { "Read SIMAX Tree" };
     body = body.child(
         row()
             .w_full()
             .gap(6.0)
             .child(
-                mini_action_btn("btn-ax-refresh", "Read SIMAX Tree", |st: &mut AppState| {
+                mini_action_btn("btn-ax-refresh", btn_label, |st: &mut AppState| {
                     st.refresh_ax_tree();
                 })
                 .grow(1.0),
@@ -224,11 +247,12 @@ fn accessibility_body(s: &AppState) -> El {
     );
 
     if s.ax_nodes.is_empty() {
-        body = body.child(
-            text("Click 'Read SIMAX Tree' to query live UIKit / SwiftUI elements directly via Unix socket.")
-                .font(TY_SMALL)
-                .color(PAL.ink_3),
-        );
+        let hint = if sim_bridge::is_macos_backend() {
+            "Click 'Read AX Tree' to inspect live UIKit / SwiftUI elements via idb ui describe-all."
+        } else {
+            "Click 'Read SIMAX Tree' to query live UIKit / SwiftUI elements directly via Unix socket."
+        };
+        body = body.child(text(hint).font(TY_SMALL).color(PAL.ink_3));
     } else {
         for n in s.ax_nodes.iter().take(10) {
             let lbl = if n.label.is_empty() { n.role.clone() } else { n.label.clone() };
@@ -248,7 +272,12 @@ fn accessibility_body(s: &AppState) -> El {
 fn features_body(s: &AppState) -> El {
     let mut body = col().w_full().px(8.0).py(6.0).gap(5.0);
     if s.telemetry.features.is_empty() {
-        return body.child(text("features.json preset: minimal + keyboard").font(TY_SMALL).color(PAL.ink_3));
+        let fallback = if sim_bridge::is_macos_backend() {
+            "Native CoreSimulator · Apple Metal"
+        } else {
+            "features.json preset: minimal + keyboard"
+        };
+        return body.child(text(fallback).font(TY_SMALL).color(PAL.ink_3));
     }
     for (name, on) in s.telemetry.features.iter().take(12) {
         let fname = name.clone();
@@ -285,6 +314,16 @@ fn features_body(s: &AppState) -> El {
 
 fn gpu_body(s: &AppState) -> El {
     let g = &s.telemetry.gpu;
+    if sim_bridge::is_macos_backend() {
+        return col()
+            .w_full()
+            .px(8.0)
+            .py(6.0)
+            .gap(4.0)
+            .child(kv_row("Renderer", "Apple Metal (Native)".into()))
+            .child(kv_row("Studio UI", "anomalyco/rune Metal GPU".into()))
+            .child(kv_row("Simulator", "CoreSimulator Metal Guest".into()));
+    }
     col()
         .w_full()
         .px(8.0)
@@ -370,6 +409,22 @@ fn limits_body(s: &AppState) -> El {
 }
 
 fn advanced_body(s: &AppState) -> El {
+    if sim_bridge::is_macos_backend() {
+        let udid = s
+            .current_device()
+            .map(|d| d.udid.clone())
+            .unwrap_or_else(|| "—".into());
+        return col()
+            .w_full()
+            .px(8.0)
+            .py(6.0)
+            .gap(6.0)
+            .child(kv_row("UDID", udid))
+            .child(kv_row("Execution", "Native ARM64 / CoreSimulator".into()))
+            .child(mini_action_btn("btn-open-simapp", "Open in Simulator.app", |st| {
+                st.open_in_simulator_app();
+            }));
+    }
     col()
         .w_full()
         .px(8.0)
@@ -385,6 +440,25 @@ fn advanced_body(s: &AppState) -> El {
 
 fn pair_body(s: &AppState) -> El {
     let dev = s.selected_device.clone();
+    if sim_bridge::is_macos_backend() {
+        let udid = s
+            .current_device()
+            .map(|d| d.udid.clone())
+            .filter(|u| !u.is_empty())
+            .unwrap_or(dev);
+        return col()
+            .w_full()
+            .px(8.0)
+            .py(6.0)
+            .gap(6.0)
+            .child(text("xcrun simctl list devices").font(TY_MONO_TINY).color(PAL.ink_2))
+            .child(
+                text(format!("xcrun simctl boot {udid}"))
+                    .font(TY_MONO_TINY)
+                    .color(PAL.ink_3)
+                    .truncate(),
+            );
+    }
     col()
         .w_full()
         .px(8.0)
@@ -411,7 +485,16 @@ pub fn right_inspector(s: &AppState) -> El {
     let cpu_str = if t.running { format!("{:.1}%", t.total_cpu_pct) } else { "—".to_string() };
     let up_str = if t.running { format_uptime(t.uptime_sec) } else { "Stopped".to_string() };
 
-    let gpu_line = if t.gpu.found && t.running {
+    let gpu_line = if sim_bridge::is_macos_backend() {
+        if t.running {
+            "Apple Metal · Native CoreSimulator GPU".to_string()
+        } else {
+            let rt = dev_opt
+                .map(|d| sim_bridge::short_runtime_label(&d.runtime))
+                .unwrap_or_else(|| "CoreSimulator".into());
+            format!("CoreSimulator shutdown ({rt} · ready to boot)")
+        }
+    } else if t.gpu.found && t.running {
         let gname = if t.gpu.name.is_empty() { "llvmpipe (LLVM)" } else { &t.gpu.name };
         format!("+ {} GPU helper · {gname}", format_mem_mb(t.gpu.rss_mb))
     } else if t.running {
@@ -441,7 +524,13 @@ pub fn right_inspector(s: &AppState) -> El {
         "Stopped".to_string()
     };
 
-    let buf_str = if t.gpu.found && t.running {
+    let buf_str = if sim_bridge::is_macos_backend() {
+        if t.running {
+            "Apple Metal IOSurface · BMP stream".to_string()
+        } else {
+            "Idle".to_string()
+        }
+    } else if t.gpu.found && t.running {
         format!(
             "{} direct · tex {} · smp {}",
             t.gpu.direct_buffers, t.gpu.texture_used, t.gpu.sampler_used

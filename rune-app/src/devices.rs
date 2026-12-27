@@ -4,7 +4,7 @@
 use rune::{Color, Drag, El, Phase, ScrollSpec, SurfaceFit, TextStyle, col, el, icon, row, text};
 use rune_kit::{Kit, TextInput};
 
-use crate::sim_bridge::{AppleDeviceInfo, ChassisStyle, DeviceCategory};
+use crate::sim_bridge::{self, AppleDeviceInfo, ChassisStyle, DeviceCategory};
 use crate::state::AppState;
 use crate::theme::{
     IC_AX, IC_CAMERA, IC_CLOSE, IC_DOWNLOAD, IC_DUO, IC_HOME, IC_IPAD, IC_KEYBOARD, IC_LAYERS,
@@ -110,6 +110,8 @@ fn screen_surface(s: &AppState, dev: &AppleDeviceInfo, sw: f32, sh: f32, screen_
                 if d.w <= 1.0 || d.h <= 1.0 {
                     return;
                 }
+                let sx = (d.start_x / d.w).clamp(0.0, 1.0) as f64;
+                let sy = (d.start_y / d.h).clamp(0.0, 1.0) as f64;
                 let nx = (d.x / d.w).clamp(0.0, 1.0) as f64;
                 let ny = (d.y / d.h).clamp(0.0, 1.0) as f64;
                 let phase = match d.phase {
@@ -117,7 +119,7 @@ fn screen_surface(s: &AppState, dev: &AppleDeviceInfo, sw: f32, sh: f32, screen_
                     Phase::Move => "move",
                     Phase::Up => "up",
                 };
-                st.send_touch(phase, nx, ny);
+                st.send_touch_gesture(phase, sx, sy, nx, ny);
             });
         screen = screen.child(surface);
 
@@ -178,6 +180,7 @@ fn screen_surface(s: &AppState, dev: &AppleDeviceInfo, sw: f32, sh: f32, screen_
             format!("{} × {} @{}x · {} × {} pt", dev.width, dev.height, dev.scale, pw, ph)
         };
 
+        let rt_short = sim_bridge::short_runtime_label(&dev.runtime);
         let rt_badge = if is_duo && !s.duo_runtime_installed {
             row()
                 .px(8.0)
@@ -193,7 +196,7 @@ fn screen_surface(s: &AppState, dev: &AppleDeviceInfo, sw: f32, sh: f32, screen_
                 .radius(6.0)
                 .fill(PAL.bg_card)
                 .border(1.0, PAL.border)
-                .child(text("iOS 27.2 Ready").font(TY_TINY).color(PAL.green))
+                .child(text(format!("{rt_short} Ready")).font(TY_TINY).color(PAL.green))
         };
 
         let hint_col = if is_duo && !s.duo_runtime_installed {
@@ -202,11 +205,17 @@ fn screen_surface(s: &AppState, dev: &AppleDeviceInfo, sw: f32, sh: f32, screen_
                 .gap(2.0)
                 .child(text("Real Apple iPhone19,4 (V68) profile provisioned on disk.").font(TY_SMALL).color(PAL.ink_3))
                 .child(text("Apple ships iPhone Duo on iOS 27.2 build 24B91016s (8.3 GB).").font(TY_SMALL).color(PAL.ink_3))
+        } else if sim_bridge::is_macos_backend() {
+            col()
+                .items_center()
+                .gap(2.0)
+                .child(text(format!("Native Apple CoreSimulator device ({rt_short}).")).font(TY_SMALL).color(PAL.ink_3))
+                .child(text("Click below to boot and stream live Metal pixels.").font(TY_SMALL).color(PAL.ink_3))
         } else {
             col()
                 .items_center()
                 .gap(2.0)
-                .child(text("Real Apple iOS 27.2 container on disk.").font(TY_SMALL).color(PAL.ink_3))
+                .child(text(format!("Real Apple {rt_short} container on disk.")).font(TY_SMALL).color(PAL.ink_3))
                 .child(text("Click below to boot and stream live SFBR pixels.").font(TY_SMALL).color(PAL.ink_3))
         };
 
@@ -610,15 +619,24 @@ pub fn phone_stage_chassis(s: &AppState) -> El {
     wrap = wrap.child(chassis_with_buttons);
 
     if s.show_chassis_badges {
+        let rt_short = sim_bridge::short_runtime_label(&dev.runtime);
         let frame_info = s
             .frames
             .get(&dev.name)
-            .map(|f| format!("SFBR seq #{} · {:.1} ms blit", f.seq, f.blit_ms))
+            .map(|f| {
+                if sim_bridge::is_macos_backend() {
+                    format!("CoreSim #{} · {:.1} ms", f.seq, f.blit_ms)
+                } else {
+                    format!("SFBR seq #{} · {:.1} ms blit", f.seq, f.blit_ms)
+                }
+            })
             .unwrap_or_else(|| {
                 if chassis == ChassisStyle::FoldableDuo && !s.duo_runtime_installed {
                     "Provisioned · iOS 27.2 Duo (24B91016s)".to_string()
+                } else if sim_bridge::is_macos_backend() {
+                    format!("Shutdown · {rt_short} CoreSimulator")
                 } else {
-                    "Stopped · iOS 27.2 container".to_string()
+                    format!("Stopped · {rt_short} container")
                 }
             });
         wrap = wrap.child(
@@ -737,6 +755,21 @@ pub fn hardware_rail(s: &AppState) -> El {
 
 /// Multi-Phone Fleet Gallery Grid showing all real configured Apple devices side-by-side.
 pub fn fleet_grid_view(s: &AppState) -> El {
+    let fleet_sub = if sim_bridge::is_macos_backend() {
+        format!(
+            "{} Apple CoreSimulator devices · {} booted · {} official models available",
+            s.devices.len(),
+            s.running_count(),
+            s.catalog.len()
+        )
+    } else {
+        format!(
+            "{} real iOS 27.2 containers on disk · {} running · {} Apple models available",
+            s.devices.len(),
+            s.running_count(),
+            s.catalog.len()
+        )
+    };
     let header = row()
         .w_full()
         .items_center()
@@ -745,15 +778,7 @@ pub fn fleet_grid_view(s: &AppState) -> El {
             col()
                 .gap(3.0)
                 .child(text("Apple Device Fleet").font(TY_PAGE_TITLE).color(PAL.ink))
-                .child(
-                    text(format!(
-                        "{} real iOS 27.2 containers on disk · {} running · 85 Apple models available",
-                        s.devices.len(),
-                        s.running_count()
-                    ))
-                    .font(TY_SMALL)
-                    .color(PAL.ink_2),
-                ),
+                .child(text(fleet_sub).font(TY_SMALL).color(PAL.ink_2)),
         )
         .child(
             row()
@@ -780,6 +805,7 @@ pub fn fleet_grid_view(s: &AppState) -> El {
         let name_del = dev.name.clone();
         let running = dev.running;
         let (pw, ph) = dev.pt_dims();
+        let rt_short = sim_bridge::short_runtime_label(&dev.runtime);
 
         // Mini scaled silhouette preview matching each model's true proportions!
         let (mw, mh, mr) = match dev.chassis {
@@ -861,7 +887,7 @@ pub fn fleet_grid_view(s: &AppState) -> El {
                         col()
                             .gap(2.0)
                             .child(text(dev.model.clone()).font(TY_TITLE).color(PAL.ink))
-                            .child(text(format!("{} · iOS 27.2", dev.name)).font(TY_MONO_TINY).color(PAL.ink_3)),
+                            .child(text(format!("{} · {rt_short}", dev.name)).font(TY_MONO_TINY).color(PAL.ink_3)),
                     )
                     .child(status_pill),
             )
@@ -985,9 +1011,12 @@ pub fn fleet_grid_view(s: &AppState) -> El {
             )
             .child(text("Add Another Phone or iPad").font(TY_TITLE).color(PAL.ink))
             .child(
-                text("Choose from all 85 official Apple models\n(iPhone 11–18 Pro Max, Air, mini, SE, iPad Pro)")
-                    .font(TY_SMALL)
-                    .color(PAL.ink_3),
+                text(format!(
+                    "Choose from all {} official Apple models\n(iPhone, Air, mini, SE, Duo, iPad Pro)",
+                    s.catalog.len()
+                ))
+                .font(TY_SMALL)
+                .color(PAL.ink_3),
             ),
     );
 
@@ -1019,7 +1048,7 @@ pub fn fleet_grid_view(s: &AppState) -> El {
         .child(grid)
 }
 
-/// Full 85-Model Apple Device Catalog "+ Add Phone / Device" Modal.
+/// Full Apple Device Catalog "+ Add Phone / Device" Modal.
 pub fn add_device_modal(s: &AppState, k: &Kit) -> Option<El> {
     if !s.add_modal_open {
         return None;
@@ -1187,6 +1216,17 @@ pub fn add_device_modal(s: &AppState, k: &Kit) -> Option<El> {
         .map(|m| m.ios27_ready)
         .unwrap_or(true);
 
+    let modal_sub = if sim_bridge::is_macos_backend() {
+        format!("{} official Apple profiles loaded from Xcode CoreSimulator (xcrun simctl)", s.catalog.len())
+    } else {
+        format!("{} official Apple profiles loaded from devicetypes-a64.json · shares iOS 27.2.simruntime", s.catalog.len())
+    };
+    let create_cta = if sel_ready {
+        if sim_bridge::is_macos_backend() { "Create Simulator" } else { "Create iOS 27.2 Device" }
+    } else {
+        "Runtime Required"
+    };
+
     let panel = obsidian_modal(
         col()
             .key("modal-add-device")
@@ -1205,14 +1245,7 @@ pub fn add_device_modal(s: &AppState, k: &Kit) -> Option<El> {
                         col()
                             .gap(2.0)
                             .child(text("Add Real Apple Device").font(TY_PAGE_TITLE).color(PAL.ink))
-                            .child(
-                                text(format!(
-                                    "{} official Apple profiles loaded from devicetypes-a64.json · shares iOS 27.2.simruntime",
-                                    s.catalog.len()
-                                ))
-                                .font(TY_SMALL)
-                                .color(PAL.ink_2),
-                            ),
+                            .child(text(modal_sub).font(TY_SMALL).color(PAL.ink_2)),
                     )
                     .child(
                         row()
@@ -1259,7 +1292,7 @@ pub fn add_device_modal(s: &AppState, k: &Kit) -> Option<El> {
                             .min_w(0.0)
                             .items_center()
                             .gap(10.0)
-                            .child(text("Container name").font(TY_SMALL_SEMI).color(PAL.ink_2))
+                            .child(text("Device name").font(TY_SMALL_SEMI).color(PAL.ink_2))
                             .child(
                                 col()
                                     .w(210.0)
@@ -1296,7 +1329,7 @@ pub fn add_device_modal(s: &AppState, k: &Kit) -> Option<El> {
                             .on_press(|st: &mut AppState| st.create_selected_device())
                             .child(icon(&IC_PLUS, 13.0).color(if sel_ready { Color::WHITE } else { PAL.ink_2 }))
                             .child(
-                                text(if sel_ready { "Create iOS 27.2 Device" } else { "Runtime Required" })
+                                text(create_cta)
                                     .font(TY_UI_SEMI)
                                     .color(if sel_ready { Color::WHITE } else { PAL.ink_2 }),
                             ),

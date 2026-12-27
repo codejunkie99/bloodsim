@@ -99,6 +99,7 @@ pub struct AppState {
     pub kb_capture_on: bool,
     pub dark_appearance: bool,
     pub last_drag_move: Option<Instant>,
+    pub idb_hint_shown: bool,
 
     // Right Inspector accordions (Performance open by default matching x86Sim 1:1)
     pub logs_open: bool,
@@ -155,7 +156,7 @@ impl AppState {
         let mut frames = HashMap::new();
         for dev in &devices {
             if dev.running {
-                if let Some(frame) = sim_bridge::read_sfbr_live_frame(&dev.ring_path, 0, 2) {
+                if let Some(frame) = sim_bridge::read_live_frame_for_device(dev, 0, 2) {
                     frames.insert(dev.name.clone(), frame);
                 }
             }
@@ -177,7 +178,7 @@ impl AppState {
             .find(|m| m.name == "iPhone 18 Pro")
             .or_else(|| catalog.iter().find(|m| m.ios27_ready))
             .map(|m| m.name.clone())
-            .unwrap_or_else(|| "iPhone 18 Pro".to_string());
+            .unwrap_or_else(|| "iPhone 17 Pro".to_string());
         let suggested_slug = suggest_device_slug(&default_model, &devices);
 
         let target = PollerTarget {
@@ -185,6 +186,12 @@ impl AppState {
             rot: 0,
             div: 2,
             paused: false,
+        };
+
+        let reload_status = if sim_bridge::is_macos_backend() {
+            "Ready · Native Apple iphonesimulator swiftc + simctl install".to_string()
+        } else {
+            "Ready · Zero-Xcode ARM64 SwiftUI SDK (52 types)".to_string()
         };
 
         Self {
@@ -205,6 +212,7 @@ impl AppState {
             kb_capture_on: false,
             dark_appearance: true,
             last_drag_move: None,
+            idb_hint_shown: false,
             logs_open: false,
             net_open: false,
             ax_open: false,
@@ -226,7 +234,7 @@ impl AppState {
             toasts: Vec::new(),
             next_toast_id: 1,
             reload_code: TextEdit::new(DEFAULT_SWIFT_CODE),
-            reload_status: "Ready · Zero-Xcode ARM64 SwiftUI SDK (52 types)".to_string(),
+            reload_status,
             auto_stream: true,
             show_chassis_badges: true,
             inbox: Arc::new(Mutex::new(Vec::new())),
@@ -305,27 +313,42 @@ impl AppState {
                 }
 
                 if !cfg.paused {
-                    for dev in &cached_devices {
-                        if !dev.running {
-                            continue;
+                    if sim_bridge::is_macos_backend() {
+                        // On macOS, capture the selected booted simulator cleanly via zero-PNG BMP stream
+                        if let Some(sel) = cached_devices.iter().find(|d| d.name == cfg.selected && d.running) {
+                            if let Some(frame) = sim_bridge::read_live_frame_for_device(sel, cfg.rot, cfg.div) {
+                                if let Ok(mut q) = inbox.lock() {
+                                    q.push(BgUpdate::Frame {
+                                        device: sel.name.clone(),
+                                        frame,
+                                    });
+                                }
+                                pushed = true;
+                            }
                         }
-                        let is_sel = dev.name == cfg.selected;
-                        if let Some(hdr) = sim_bridge::read_sfbr_header(&dev.ring_path) {
-                            let prev = last_seq.get(&dev.name).copied().unwrap_or(0);
-                            if hdr.seq != prev && hdr.seq > 0 {
-                                let rot = if is_sel { cfg.rot } else { 0 };
-                                let div = if is_sel { cfg.div } else { 3 };
-                                if let Some(frame) =
-                                    sim_bridge::read_sfbr_live_frame(&dev.ring_path, rot, div)
-                                {
-                                    last_seq.insert(dev.name.clone(), frame.seq);
-                                    if let Ok(mut q) = inbox.lock() {
-                                        q.push(BgUpdate::Frame {
-                                            device: dev.name.clone(),
-                                            frame,
-                                        });
+                    } else {
+                        for dev in &cached_devices {
+                            if !dev.running {
+                                continue;
+                            }
+                            let is_sel = dev.name == cfg.selected;
+                            if let Some(hdr) = sim_bridge::read_sfbr_header(&dev.ring_path) {
+                                let prev = last_seq.get(&dev.name).copied().unwrap_or(0);
+                                if hdr.seq != prev && hdr.seq > 0 {
+                                    let rot = if is_sel { cfg.rot } else { 0 };
+                                    let div = if is_sel { cfg.div } else { 3 };
+                                    if let Some(frame) =
+                                        sim_bridge::read_sfbr_live_frame(&dev.ring_path, rot, div)
+                                    {
+                                        last_seq.insert(dev.name.clone(), frame.seq);
+                                        if let Ok(mut q) = inbox.lock() {
+                                            q.push(BgUpdate::Frame {
+                                                device: dev.name.clone(),
+                                                frame,
+                                            });
+                                        }
+                                        pushed = true;
                                     }
-                                    pushed = true;
                                 }
                             }
                         }
@@ -335,7 +358,8 @@ impl AppState {
                 if pushed {
                     Self::wake_ui(&waker);
                 }
-                std::thread::sleep(Duration::from_millis(38));
+                let sleep_ms = if sim_bridge::is_macos_backend() { 70 } else { 38 };
+                std::thread::sleep(Duration::from_millis(sleep_ms));
             }
         });
     }
@@ -427,7 +451,7 @@ impl AppState {
 
         if let Some(dev) = self.devices.iter().find(|d| d.name == name).cloned() {
             if dev.running {
-                if let Some(frame) = sim_bridge::read_sfbr_live_frame(&dev.ring_path, self.rot, self.stream_div) {
+                if let Some(frame) = sim_bridge::read_live_frame_for_device(&dev, self.rot, self.stream_div) {
                     self.frames.insert(dev.name.clone(), frame);
                 }
             }
@@ -478,10 +502,12 @@ impl AppState {
 
         self.creating_device = true;
         self.add_modal_open = false;
-        self.push_toast(
-            format!("Creating {model}"),
-            Some(format!("Provisioning real iOS 27.2 container '{slug}'…")),
-        );
+        let prov_detail = if sim_bridge::is_macos_backend() {
+            format!("Creating native CoreSimulator device '{slug}'…")
+        } else {
+            format!("Provisioning real iOS 27.2 container '{slug}'…")
+        };
+        self.push_toast(format!("Creating {model}"), Some(prov_detail));
 
         let inbox = Arc::clone(&self.inbox);
         let waker = Arc::clone(&self.waker_slot);
@@ -495,9 +521,14 @@ impl AppState {
                     if let Ok(mut t) = target.lock() {
                         t.selected = slug.clone();
                     }
+                    let ready_msg = if sim_bridge::is_macos_backend() {
+                        "Ready to boot via Apple CoreSimulator".into()
+                    } else {
+                        "Ready to boot on iOS 27.2".into()
+                    };
                     q.push(BgUpdate::Toast {
                         title: format!("Created {model} ({slug})"),
-                        detail: Some("Ready to boot on iOS 27.2".into()),
+                        detail: Some(ready_msg),
                     });
                 } else {
                     q.push(BgUpdate::Toast {
@@ -515,13 +546,16 @@ impl AppState {
             self.push_toast("Keep at least one device", Some("Create another phone first.".into()));
             return;
         }
-        let target_name = name.to_string();
+        let Some(dev) = self.devices.iter().find(|d| d.name == name).cloned() else {
+            return;
+        };
+        let target_name = dev.name.clone();
         self.more_menu_open = false;
         self.push_toast(format!("Removing '{target_name}'…"), None);
         let inbox = Arc::clone(&self.inbox);
         let waker = Arc::clone(&self.waker_slot);
         std::thread::spawn(move || {
-            let (ok, msg) = sim_bridge::delete_device(&target_name);
+            let (ok, msg) = sim_bridge::delete_device_info(&dev);
             let devs = sim_bridge::discover_devices();
             if let Ok(mut q) = inbox.lock() {
                 q.push(BgUpdate::Devices(devs));
@@ -539,28 +573,23 @@ impl AppState {
     }
 
     pub fn device_lifecycle(&mut self, name: &str, action: &str) {
-        let dev_name = name.to_string();
+        let Some(dev) = self.devices.iter().find(|d| d.name == name).cloned() else {
+            return;
+        };
+        let dev_name = dev.name.clone();
         let act = action.to_string();
         self.more_menu_open = false;
-        self.push_toast(
-            format!("{} '{dev_name}'…", capitalize(&act)),
-            Some("Running real x86sim Apple runtime command".into()),
-        );
+        let sub = if sim_bridge::is_macos_backend() {
+            "Running native Apple CoreSimulator (xcrun simctl)"
+        } else {
+            "Running real x86sim Apple runtime command"
+        };
+        self.push_toast(format!("{} '{dev_name}'…", capitalize(&act)), Some(sub.into()));
 
         let inbox = Arc::clone(&self.inbox);
         let waker = Arc::clone(&self.waker_slot);
         std::thread::spawn(move || {
-            let (ok, msg) = match act.as_str() {
-                "start" => sim_bridge::run_x86sim(&["start", &dev_name]),
-                "stop" => sim_bridge::run_x86sim(&["stop", &dev_name]),
-                "restart" => {
-                    let _ = sim_bridge::run_x86sim(&["stop", &dev_name]);
-                    sim_bridge::run_x86sim(&["start", &dev_name])
-                }
-                "pause" => sim_bridge::pause_or_resume(&dev_name, true),
-                "resume" => sim_bridge::pause_or_resume(&dev_name, false),
-                _ => (false, "Unknown action".into()),
-            };
+            let (ok, msg) = sim_bridge::lifecycle_device(&dev, &act);
             let devs = sim_bridge::discover_devices();
             let snap = devs
                 .iter()
@@ -587,7 +616,31 @@ impl AppState {
         });
     }
 
-    pub fn send_touch(&mut self, phase: &str, nx: f64, ny: f64) {
+    pub fn open_in_simulator_app(&mut self) {
+        let Some(dev) = self.current_device().cloned() else { return };
+        self.more_menu_open = false;
+        if !sim_bridge::is_macos_backend() {
+            return;
+        }
+        let inbox = Arc::clone(&self.inbox);
+        let waker = Arc::clone(&self.waker_slot);
+        std::thread::spawn(move || {
+            let (ok, msg) = crate::macos_sim::open_in_simulator_app(&dev.udid);
+            if let Ok(mut q) = inbox.lock() {
+                q.push(BgUpdate::Toast {
+                    title: if ok {
+                        format!("Opened {} in Simulator.app", dev.model)
+                    } else {
+                        "Could not open Simulator.app".into()
+                    },
+                    detail: if msg.is_empty() { None } else { Some(truncate_str(&msg, 96)) },
+                });
+            }
+            Self::wake_ui(&waker);
+        });
+    }
+
+    pub fn send_touch_gesture(&mut self, phase: &str, sx: f64, sy: f64, nx: f64, ny: f64) {
         if phase == "move" {
             if let Some(prev) = self.last_drag_move {
                 if prev.elapsed() < Duration::from_millis(16) {
@@ -598,34 +651,57 @@ impl AppState {
         } else {
             self.last_drag_move = None;
         }
-        let Some(dev) = self.current_device() else { return };
+        let Some(dev) = self.current_device().cloned() else { return };
         if !dev.running {
             return;
         }
-        let _ = sim_bridge::send_touch(&dev.hid_sock, self.rot, phase, nx, ny);
+        let rot = self.rot;
+        if sim_bridge::is_macos_backend() {
+            if phase != "up" {
+                return;
+            }
+            let notify_idb = !self.idb_hint_shown;
+            if notify_idb {
+                self.idb_hint_shown = true;
+            }
+            let inbox = Arc::clone(&self.inbox);
+            let waker = Arc::clone(&self.waker_slot);
+            std::thread::spawn(move || {
+                let ok = sim_bridge::send_touch_gesture(&dev, rot, "up", sx, sy, nx, ny);
+                if !ok && notify_idb {
+                    if let Ok(mut q) = inbox.lock() {
+                        q.push(BgUpdate::Toast {
+                            title: "Install idb for direct in-window touch".into(),
+                            detail: Some("brew tap facebook/fb && brew install idb-companion && pip3 install fb-idb".into()),
+                        });
+                    }
+                    Self::wake_ui(&waker);
+                }
+            });
+            return;
+        }
+        let _ = sim_bridge::send_touch_gesture(&dev, rot, phase, sx, sy, nx, ny);
     }
 
     pub fn send_button(&mut self, btn: &str) {
-        let Some(dev) = self.current_device() else { return };
+        let Some(dev) = self.current_device().cloned() else { return };
         if !dev.running {
             self.push_toast("Device is stopped", Some("Boot the device first.".into()));
             return;
         }
-        let sock = dev.hid_sock.clone();
         let b = btn.to_string();
         std::thread::spawn(move || {
-            let _ = sim_bridge::send_button(&sock, &b);
+            let _ = sim_bridge::send_button_device(&dev, &b);
         });
     }
 
     pub fn send_app_switcher(&mut self) {
-        let Some(dev) = self.current_device() else { return };
+        let Some(dev) = self.current_device().cloned() else { return };
         if !dev.running {
             return;
         }
-        let sock = dev.hid_sock.clone();
         std::thread::spawn(move || {
-            let _ = sim_bridge::send_app_switcher(&sock);
+            let _ = sim_bridge::send_app_switcher_device(&dev);
         });
     }
 
@@ -634,11 +710,11 @@ impl AppState {
         self.sync_poller_target();
         if let Some(dev) = self.current_device().cloned() {
             if dev.running {
-                let sock = dev.hid_sock.clone();
+                let dev_rot = dev.clone();
                 std::thread::spawn(move || {
-                    let _ = sim_bridge::send_rotate(&sock, left);
+                    let _ = sim_bridge::send_rotate_device(&dev_rot, left);
                 });
-                if let Some(frame) = sim_bridge::read_sfbr_live_frame(&dev.ring_path, self.rot, self.stream_div) {
+                if let Some(frame) = sim_bridge::read_live_frame_for_device(&dev, self.rot, self.stream_div) {
                     self.frames.insert(dev.name.clone(), frame);
                 }
             }
@@ -646,15 +722,15 @@ impl AppState {
     }
 
     pub fn send_shake(&mut self) {
-        let Some(dev) = self.current_device() else { return };
+        let Some(dev) = self.current_device().cloned() else { return };
         if !dev.running {
             return;
         }
-        let sock = dev.hid_sock.clone();
+        let model = dev.model.clone();
         std::thread::spawn(move || {
-            let _ = sim_bridge::send_shake(&sock);
+            let _ = sim_bridge::send_shake_device(&dev);
         });
-        self.push_toast("Sent Shake gesture", Some(dev.model.clone()));
+        self.push_toast("Sent Shake gesture", Some(model));
     }
 
     pub fn toggle_ax_overlay(&mut self) {
@@ -710,7 +786,8 @@ impl AppState {
 
     pub fn toggle_appearance(&mut self) {
         self.dark_appearance = !self.dark_appearance;
-        let mode = if self.dark_appearance { "dark" } else { "light" };
+        let dark = self.dark_appearance;
+        let mode = if dark { "dark" } else { "light" };
         let Some(dev) = self.current_device().cloned() else { return };
         if !dev.running {
             return;
@@ -720,7 +797,7 @@ impl AppState {
             Some(dev.model.clone()),
         );
         std::thread::spawn(move || {
-            let _ = sim_bridge::run_x86sim(&["appearance", "--device", &dev.name, mode]);
+            let _ = sim_bridge::set_appearance_device(&dev, dark);
         });
     }
 
@@ -733,7 +810,7 @@ impl AppState {
         let lon_s = format!("{lon:.4}");
         self.push_toast(format!("GPS -> {label}"), Some(format!("{lat_s}, {lon_s}")));
         std::thread::spawn(move || {
-            let _ = sim_bridge::run_x86sim(&["location", "--device", &dev.name, &lat_s, &lon_s]);
+            let _ = sim_bridge::set_location_device(&dev, lat, lon);
         });
     }
 
@@ -748,11 +825,18 @@ impl AppState {
         let lbl = label.to_string();
         self.push_toast(format!("Launching {lbl}"), Some(b.clone()));
         std::thread::spawn(move || {
-            let _ = sim_bridge::run_x86sim(&["launch", "--device", &dev.name, &b]);
+            let _ = sim_bridge::launch_app_device(&dev, &b);
         });
     }
 
     pub fn toggle_feature(&mut self, feat: &str, next_on: bool) {
+        if sim_bridge::is_macos_backend() {
+            self.push_toast(
+                "Managed by macOS CoreSimulator",
+                Some(format!("{feat} is configured automatically on macOS.")),
+            );
+            return;
+        }
         let Some(dev) = self.current_device().cloned() else { return };
         let f = feat.to_string();
         let val = if next_on { "on" } else { "off" };
@@ -773,13 +857,14 @@ impl AppState {
             self.push_toast("Device is stopped", Some("Nothing to capture.".into()));
             return;
         }
-        let out = format!("/tmp/bloodsim-{}-shot.png", dev.name);
+        let slug = sanitize_slug(&dev.name);
+        let out = format!("/tmp/bloodsim-{}-shot.png", if slug.is_empty() { "device" } else { &slug });
         let out_c = out.clone();
         self.push_toast("Capturing Retina PNG…", Some(out.clone()));
         let inbox = Arc::clone(&self.inbox);
         let waker = Arc::clone(&self.waker_slot);
         std::thread::spawn(move || {
-            let (ok, msg) = sim_bridge::run_bloodsim(&["apple", "shot", &dev.name, &out_c]);
+            let (ok, msg) = sim_bridge::save_screenshot_device(&dev, &out_c);
             if let Ok(mut q) = inbox.lock() {
                 q.push(BgUpdate::Toast {
                     title: if ok {
@@ -795,10 +880,12 @@ impl AppState {
     }
 
     pub fn fetch_duo_runtime(&mut self) {
-        self.push_toast(
-            "Fetching iOS 27.2 Duo Runtime (24B91016s)…",
-            Some("Running x86sim runtime fetch 24B91016s (8.3 GB)".into()),
-        );
+        let toast_sub = if sim_bridge::is_macos_backend() {
+            "Use Xcode -> Settings -> Components to download runtimes"
+        } else {
+            "Running x86sim runtime fetch 24B91016s (8.3 GB)"
+        };
+        self.push_toast("Fetching iPhone Duo Runtime…", Some(toast_sub.into()));
         let inbox = Arc::clone(&self.inbox);
         let waker = Arc::clone(&self.waker_slot);
         std::thread::spawn(move || {
@@ -808,7 +895,7 @@ impl AppState {
                 q.push(BgUpdate::Devices(devs));
                 q.push(BgUpdate::Toast {
                     title: if ok {
-                        "iPhone Duo runtime (24B91016s) ready".into()
+                        "iPhone Duo runtime ready".into()
                     } else {
                         "Duo runtime fetch notice".into()
                     },
@@ -822,13 +909,15 @@ impl AppState {
     pub fn run_swift_hot_reload(&mut self) {
         let Some(dev) = self.current_device().cloned() else { return };
         let src = self.reload_code.text.clone();
-        self.reload_status = format!("Compiling ARM64 SwiftUI dylib for {}…", dev.name);
+        self.reload_status = if sim_bridge::is_macos_backend() {
+            format!("Compiling native SwiftUI app via xcrun swiftc for {}…", dev.name)
+        } else {
+            format!("Compiling ARM64 SwiftUI dylib for {}…", dev.name)
+        };
         let inbox = Arc::clone(&self.inbox);
         let waker = Arc::clone(&self.waker_slot);
         std::thread::spawn(move || {
-            let tmp = "/tmp/bloodsim_rune_live.swift";
-            let _ = std::fs::write(tmp, src);
-            let (ok, msg) = sim_bridge::run_bloodsim(&["apple", "run", &dev.name, tmp]);
+            let (ok, msg) = sim_bridge::compile_hot_reload_device(&dev, &src);
             if let Ok(mut q) = inbox.lock() {
                 let st = if ok {
                     format!("Hot-reloaded onto {} ({})", dev.model, dev.name)

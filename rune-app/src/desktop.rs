@@ -76,27 +76,38 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
 
-    // Direct SIMHID hardware keyboard forwarding when active and no text box is focused
+    // Direct hardware keyboard forwarding (Linux SIMHID / macOS idb) when active
     if s.kb_capture_on && !tx.text_focused() && !s.add_modal_open {
         if let Some(dev) = s.current_device() {
             if dev.running {
-                let mapped = match &ev.key {
-                    Key::Enter => Some((0x28, false)),
-                    Key::Backspace => Some((0x2a, false)),
-                    Key::Tab => Some((0x2b, false)),
-                    Key::Right => Some((0x4f, false)),
-                    Key::Left => Some((0x50, false)),
-                    Key::Down => Some((0x51, false)),
-                    Key::Up => Some((0x52, false)),
-                    Key::Text(t) => t.chars().next().and_then(sim_bridge::ascii_to_hid),
-                    _ => None,
-                };
-                if let Some((usage, shift)) = mapped {
-                    let sock = dev.hid_sock.clone();
-                    std::thread::spawn(move || {
-                        let _ = sim_bridge::send_hid_key(&sock, usage, shift);
-                    });
-                    return true;
+                if sim_bridge::is_macos_backend() {
+                    if let Key::Text(t) = &ev.key {
+                        let udid = dev.udid.clone();
+                        let txt = t.clone();
+                        std::thread::spawn(move || {
+                            let _ = crate::macos_sim::send_key_text(&udid, &txt);
+                        });
+                        return true;
+                    }
+                } else {
+                    let mapped = match &ev.key {
+                        Key::Enter => Some((0x28, false)),
+                        Key::Backspace => Some((0x2a, false)),
+                        Key::Tab => Some((0x2b, false)),
+                        Key::Right => Some((0x4f, false)),
+                        Key::Left => Some((0x50, false)),
+                        Key::Down => Some((0x51, false)),
+                        Key::Up => Some((0x52, false)),
+                        Key::Text(t) => t.chars().next().and_then(sim_bridge::ascii_to_hid),
+                        _ => None,
+                    };
+                    if let Some((usage, shift)) = mapped {
+                        let sock = dev.hid_sock.clone();
+                        std::thread::spawn(move || {
+                            let _ = sim_bridge::send_hid_key(&sock, usage, shift);
+                        });
+                        return true;
+                    }
                 }
             }
         }

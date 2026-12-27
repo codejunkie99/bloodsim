@@ -13,7 +13,7 @@ use rune_kit::{Kit, TextArea};
 
 use crate::devices::{add_device_modal, fleet_grid_view, hardware_rail, phone_stage_chassis};
 use crate::inspector::right_inspector;
-use crate::sim_bridge::ChassisStyle;
+use crate::sim_bridge::{self, ChassisStyle};
 use crate::state::{ActivePage, AppState, format_mem_mb};
 use crate::theme::{
     IC_BOLT, IC_CHEV_LEFT, IC_CLOSE, IC_DOWNLOAD, IC_DUO, IC_GRID, IC_IPAD, IC_MORE, IC_PHONE,
@@ -99,7 +99,11 @@ fn left_sidebar(s: &AppState, titlebar_inset: f32) -> El {
                 .radius(5.0)
                 .fill(PAL.bg_card)
                 .border(1.0, PAL.border_mid)
-                .child(text("Rune GPU").font(TextStyle::new(9.5, 620.0)).color(PAL.blue_bright)),
+                .child(
+                    text(if sim_bridge::is_macos_backend() { "Metal GPU" } else { "Rune GPU" })
+                        .font(TextStyle::new(9.5, 620.0))
+                        .color(PAL.blue_bright),
+                ),
         );
 
     // Compact Multi-Phone Fleet Switcher right in the left sidebar!
@@ -276,7 +280,13 @@ fn left_sidebar(s: &AppState, titlebar_inset: f32) -> El {
                                     "nav-versions",
                                     &IC_DOWNLOAD,
                                     "Versions",
-                                    Some("27.2".into()),
+                                    Some(if sim_bridge::is_macos_backend() {
+                                        s.current_device()
+                                            .map(|d| sim_bridge::short_runtime_label(&d.runtime).replace("iOS ", ""))
+                                            .unwrap_or_else(|| "Xcode".into())
+                                    } else {
+                                        "27.2".into()
+                                    }),
                                     s.active_page == ActivePage::Versions,
                                     |st| st.active_page = ActivePage::Versions,
                                 ))
@@ -329,6 +339,9 @@ fn top_chrome_bar(s: &AppState) -> El {
     let dev = s.current_device();
     let model_name = dev.map(|d| d.model.clone()).unwrap_or_else(|| "iPhone 17 Pro".into());
     let dev_slug = dev.map(|d| d.name.clone()).unwrap_or_else(|| "bloodapple".into());
+    let rt_short = dev
+        .map(|d| sim_bridge::short_runtime_label(&d.runtime))
+        .unwrap_or_else(|| if sim_bridge::is_macos_backend() { "CoreSimulator".into() } else { "iOS 27.2".into() });
     let running = dev.map(|d| d.running).unwrap_or(false);
 
     let left = row()
@@ -361,7 +374,7 @@ fn top_chrome_bar(s: &AppState) -> El {
                 .border(1.0, PAL.border)
                 .child(el().size(6.0, 6.0).radius(3.0).fill(if running { PAL.green } else { PAL.ink_3 }))
                 .child(
-                    text(format!("{dev_slug} · iOS 27.2 · {}", if running { "Running" } else { "Stopped" }))
+                    text(format!("{dev_slug} · {rt_short} · {}", if running { "Running" } else { "Stopped" }))
                         .font(TY_MONO_TINY)
                         .color(if running { PAL.ink_2 } else { PAL.ink_3 }),
                 ),
@@ -369,6 +382,7 @@ fn top_chrome_bar(s: &AppState) -> El {
 
     let slug_restart = dev_slug.clone();
     let slug_life = dev_slug.clone();
+    let share_rt = rt_short.clone();
     let right = row()
         .items_center()
         .gap(6.0)
@@ -396,8 +410,8 @@ fn top_chrome_bar(s: &AppState) -> El {
             Some((PAL.blue_tint, PAL.blue_border, PAL.blue_bright)),
             |st| st.open_add_modal(),
         ))
-        .child(top_action_btn("top-share", Some(&IC_SHARE), "Share", None, |st| {
-            let msg = format!("BloodSim Studio · {} ({}) · iOS 27.2", st.selected_device, st.devices.len());
+        .child(top_action_btn("top-share", Some(&IC_SHARE), "Share", None, move |st| {
+            let msg = format!("BloodSim Studio · {} ({}) · {share_rt}", st.selected_device, st.devices.len());
             st.push_toast("Copied device spec", Some(msg));
         }));
 
@@ -426,6 +440,11 @@ fn more_popover(s: &AppState) -> Option<El> {
     let paused = s.telemetry.paused;
     let slug_pause = slug.clone();
     let slug_del = slug.clone();
+    let bp_bundle = if sim_bridge::is_macos_backend() {
+        "dev.bloodsim.live"
+    } else {
+        "dev.bloodsim.bloodpulse"
+    };
 
     fn item(key: &str, label: &str, danger: bool, on_click: impl Fn(&mut AppState) + 'static) -> El {
         row()
@@ -441,36 +460,43 @@ fn more_popover(s: &AppState) -> Option<El> {
             .child(text(label.to_string()).font(TY_SMALL).color(if danger { PAL.red } else { PAL.ink }))
     }
 
-    let card = obsidian_modal(
-        col()
-            .key("pop-more-menu")
-            .anchored_fit("top-more", Side::Bottom, Align::End, 6.0)
-            .w(210.0)
-            .padding(6.0)
-            .gap(2.0)
-            .hit()
-            .on_press(|_: &mut AppState| {})
-            .child(item("m-settings", "Launch iOS Settings", false, |st| {
-                st.launch_app("com.apple.Preferences", "Settings")
-            }))
-            .child(item("m-safari", "Launch Safari", false, |st| {
-                st.launch_app("com.apple.mobilesafari", "Safari")
-            }))
-            .child(item("m-bloodpulse", "Launch BloodPulse", false, |st| {
-                st.launch_app("dev.bloodsim.bloodpulse", "BloodPulse")
-            }))
-            .child(el().w_full().h(1.0).my(3.0).fill(PAL.border))
-            .child(item(
-                "m-pause",
-                if paused { "Resume Device (SIGCONT)" } else { "Freeze Device (SIGSTOP)" },
-                false,
-                move |st| st.device_lifecycle(&slug_pause, if paused { "resume" } else { "pause" }),
-            ))
-            .child(item("m-delete", "Delete Device Container", true, move |st| {
-                st.delete_device_by_name(&slug_del);
-            })),
-        10.0,
-    );
+    let mut menu = col()
+        .key("pop-more-menu")
+        .anchored_fit("top-more", Side::Bottom, Align::End, 6.0)
+        .w(218.0)
+        .padding(6.0)
+        .gap(2.0)
+        .hit()
+        .on_press(|_: &mut AppState| {})
+        .child(item("m-settings", "Launch iOS Settings", false, |st| {
+            st.launch_app("com.apple.Preferences", "Settings")
+        }))
+        .child(item("m-safari", "Launch Safari", false, |st| {
+            st.launch_app("com.apple.mobilesafari", "Safari")
+        }))
+        .child(item("m-bloodpulse", "Launch BloodPulse", false, move |st| {
+            st.launch_app(bp_bundle, "BloodPulse")
+        }));
+
+    if sim_bridge::is_macos_backend() {
+        menu = menu.child(item("m-simapp", "Open in Simulator.app", false, |st| {
+            st.open_in_simulator_app();
+        }));
+    }
+
+    menu = menu
+        .child(el().w_full().h(1.0).my(3.0).fill(PAL.border))
+        .child(item(
+            "m-pause",
+            if paused { "Resume Device (SIGCONT)" } else { "Freeze Device (SIGSTOP)" },
+            false,
+            move |st| st.device_lifecycle(&slug_pause, if paused { "resume" } else { "pause" }),
+        ))
+        .child(item("m-delete", "Delete Device Container", true, move |st| {
+            st.delete_device_by_name(&slug_del);
+        }));
+
+    let card = obsidian_modal(menu, 10.0);
 
     Some(
         el().key("pop-more-backdrop")
@@ -488,6 +514,26 @@ fn develop_page(s: &AppState, k: &Kit) -> El {
         .current_device()
         .map(|d| format!("{} ({})", d.model, d.name))
         .unwrap_or_else(|| "bloodapple".into());
+    let rt_short = s
+        .current_device()
+        .map(|d| sim_bridge::short_runtime_label(&d.runtime))
+        .unwrap_or_else(|| "iOS".into());
+    let bp_bundle = if sim_bridge::is_macos_backend() {
+        "dev.bloodsim.live"
+    } else {
+        "dev.bloodsim.bloodpulse"
+    };
+    let dev_title = if sim_bridge::is_macos_backend() {
+        "Develop · Native macOS SwiftUI Studio"
+    } else {
+        "Develop · Zero-Xcode ARM64 SwiftUI Studio"
+    };
+    let dev_sub = if sim_bridge::is_macos_backend() {
+        format!("Target device: {dev_label} · Native xcrun --sdk iphonesimulator swiftc + simctl install/launch")
+    } else {
+        format!("Target device: {dev_label} · 52-type SwiftUI SDK + live .dylib hot-reload")
+    };
+    let transport_tag = if sim_bridge::is_macos_backend() { "BMP" } else { "SFBR" };
 
     col()
         .key("page-develop")
@@ -507,12 +553,8 @@ fn develop_page(s: &AppState, k: &Kit) -> El {
                 .child(
                     col()
                         .gap(3.0)
-                        .child(text("Develop · Zero-Xcode ARM64 SwiftUI Studio").font(TY_PAGE_TITLE).color(PAL.ink))
-                        .child(
-                            text(format!("Target device: {dev_label} · 52-type SwiftUI SDK + live .dylib hot-reload"))
-                                .font(TY_SMALL)
-                                .color(PAL.ink_2),
-                        ),
+                        .child(text(dev_title).font(TY_PAGE_TITLE).color(PAL.ink))
+                        .child(text(dev_sub).font(TY_SMALL).color(PAL.ink_2)),
                 )
                 .child(
                     row()
@@ -545,8 +587,8 @@ fn develop_page(s: &AppState, k: &Kit) -> El {
                 .child(
                     row()
                         .gap(6.0)
-                        .child(top_action_btn("dev-launch-bp", None, "Open BloodPulse", None, |st| {
-                            st.launch_app("dev.bloodsim.bloodpulse", "BloodPulse")
+                        .child(top_action_btn("dev-launch-bp", None, "Open BloodPulse", None, move |st| {
+                            st.launch_app(bp_bundle, "BloodPulse")
                         }))
                         .child(top_action_btn("dev-launch-set", None, "Open Settings", None, |st| {
                             st.launch_app("com.apple.Preferences", "Settings")
@@ -597,8 +639,8 @@ fn develop_page(s: &AppState, k: &Kit) -> El {
                                 .w_full()
                                 .items_center()
                                 .justify_between()
-                                .child(text("Live iOS 27.2 Preview").font(TY_SMALL_SEMI).color(PAL.ink))
-                                .child(text("SFBR").font(TY_MONO_TINY).color(PAL.green)),
+                                .child(text(format!("Live {rt_short} Preview")).font(TY_SMALL_SEMI).color(PAL.ink))
+                                .child(text(transport_tag).font(TY_MONO_TINY).color(PAL.green)),
                         )
                         .child(if let Some(frame) = live_preview {
                             col()
@@ -692,6 +734,17 @@ fn settings_page(s: &AppState) -> El {
             )
     }
 
+    let stream_title = if sim_bridge::is_macos_backend() {
+        "Live CoreSimulator BMP Frame Streaming"
+    } else {
+        "Live SFBR Shared-Memory Streaming"
+    };
+    let stream_sub = if sim_bridge::is_macos_backend() {
+        "Stream uncompressed BMP frames via xcrun simctl io screenshot directly into Metal Rune Pixels."
+    } else {
+        "Poll Apple IOSurface SFBR ring directly into GPU Rune Pixels at ~26-30 FPS."
+    };
+
     col()
         .key("page-settings")
         .grow(1.0)
@@ -704,22 +757,22 @@ fn settings_page(s: &AppState) -> El {
         .child(text("Studio Settings").font(TY_PAGE_TITLE).color(PAL.ink))
         .child(toggle_card(
             "set-autostream",
-            "Live SFBR Shared-Memory Streaming",
-            "Poll Apple IOSurface SFBR ring directly into GPU Rune Pixels at ~26-30 FPS.",
+            stream_title,
+            stream_sub,
             s.auto_stream,
             |st| st.auto_stream = !st.auto_stream,
         ))
         .child(toggle_card(
             "set-stream-res",
             "Native 1:1 Retina Framebuffer Resolution",
-            "Disable 2x downscale for full pixel-exact Retina capture (uses higher CPU bandwidth on llvmpipe).",
+            "Disable 2x downscale for full pixel-exact Retina capture (uses slightly more frame bandwidth).",
             s.stream_div == 1,
             |st| st.stream_div = if st.stream_div == 1 { 2 } else { 1 },
         ))
         .child(toggle_card(
             "set-badges",
             "Show Hardware Chassis Telemetry Caption",
-            "Display model name, chassis profile, and SFBR frame blit latency below the phone.",
+            "Display model name, chassis profile, and frame blit latency below the phone.",
             s.show_chassis_badges,
             |st| st.show_chassis_badges = !st.show_chassis_badges,
         ))
@@ -792,45 +845,103 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .child(right_inspector(s)),
         ActivePage::FleetGrid => fleet_grid_view(s),
         ActivePage::Develop => develop_page(s, &k),
-        ActivePage::Versions => info_card_page(
-            "Apple Simulator Runtimes",
-            "Installed real Apple .simruntime images shared across all configured devices.",
-            vec![
-                ("iOS 27.2 (24B8117 · arm64)", "Installed · Active on 7 devices (iPhone 13–18 & iPad Pro)".into()),
-                (
-                    "iOS 27.2 Duo (24B91016s · iPhone19,4 / V68)",
-                    if s.duo_runtime_installed {
-                        "Installed · Ready to boot iPhone Duo".into()
-                    } else {
-                        "Dedicated Apple iPhone Duo build · x86sim runtime fetch 24B91016s (8.3 GB)".into()
-                    },
-                ),
-                ("watchOS / tvOS / visionOS", "Catalog listed (85 models) · Optional runtime download".into()),
-                ("Zero-Copy Storage Model", "18 MB per device container via fuse-overlayfs".into()),
-            ],
-        ),
-        ActivePage::PreTranslate => info_card_page(
-            "ARM64 -> x86_64 AOT Pre-Translation",
-            "Native instruction translation cache accelerating Apple iOS 27.2 Mach-O binaries on Linux.",
-            vec![
-                ("Active Device", s.selected_device.clone()),
-                ("AOT Modules Current", format!("{} / {}", s.telemetry.aot_current, s.telemetry.aot_total)),
-                ("Translated Code Cache", format!("{} MB", s.telemetry.aot_code_mb)),
-                ("Hot Basic Blocks", format!("{}", s.telemetry.aot_hot_blocks)),
-                ("Optimization Preset", "minimal + keyboard on (lowest boot latency)".into()),
-            ],
-        ),
-        ActivePage::Setup => info_card_page(
-            "Environment & Native GPU Diagnostics",
-            "Zero-Electron, zero-WebView native Rust Rune GPU studio connected directly to Linux kernel/Unix sockets.",
-            vec![
-                ("UI Framework", "anomalyco/rune + rune-kit (Rust 2024 · #![forbid(unsafe_code)])".into()),
-                ("Core Blood Engine", "BloodSim v1.1.0 (0 std.Unsafe · 0 extern \"C\" · 109 tests)".into()),
-                ("Framebuffer Path", "Direct seqlock SFBR ring -> single-pass BGRA->RGBA -> rune::Pixels".into()),
-                ("Input Path", "Direct UnixStream SIMHID IndigoHID (touch/drag/buttons/keys)".into()),
-                ("Configured Real Devices", format!("{} real Apple iOS 27.2 devices", s.devices.len())),
-            ],
-        ),
+        ActivePage::Versions => {
+            if sim_bridge::is_macos_backend() {
+                let mut rt_list: Vec<String> = s
+                    .devices
+                    .iter()
+                    .map(|d| sim_bridge::short_runtime_label(&d.runtime))
+                    .collect();
+                rt_list.sort();
+                rt_list.dedup();
+                let summary = if rt_list.is_empty() {
+                    "Install iOS Simulator Runtime in Xcode -> Settings -> Components".to_string()
+                } else {
+                    rt_list.join(" · ")
+                };
+                info_card_page(
+                    "Apple CoreSimulator Runtimes (macOS)",
+                    "Native Apple simulator runtimes managed by Xcode and CoreSimulator.",
+                    vec![
+                        ("Installed Runtimes", summary),
+                        ("Available Device Profiles", format!("{} official models from xcrun simctl", s.catalog.len())),
+                        ("Configured Simulators", format!("{} CoreSimulator devices ({} booted)", s.devices.len(), s.running_count())),
+                        ("Install More Runtimes", "Xcode -> Settings -> Components (or xcodebuild -downloadPlatform iOS)".into()),
+                    ],
+                )
+            } else {
+                info_card_page(
+                    "Apple Simulator Runtimes",
+                    "Installed real Apple .simruntime images shared across all configured devices.",
+                    vec![
+                        ("iOS 27.2 (24B8117 · arm64)", "Installed · Active on 7 devices (iPhone 13–18 & iPad Pro)".into()),
+                        (
+                            "iOS 27.2 Duo (24B91016s · iPhone19,4 / V68)",
+                            if s.duo_runtime_installed {
+                                "Installed · Ready to boot iPhone Duo".into()
+                            } else {
+                                "Dedicated Apple iPhone Duo build · x86sim runtime fetch 24B91016s (8.3 GB)".into()
+                            },
+                        ),
+                        ("watchOS / tvOS / visionOS", "Catalog listed (85 models) · Optional runtime download".into()),
+                        ("Zero-Copy Storage Model", "18 MB per device container via fuse-overlayfs".into()),
+                    ],
+                )
+            }
+        }
+        ActivePage::PreTranslate => {
+            if sim_bridge::is_macos_backend() {
+                info_card_page(
+                    "Native Apple Silicon / CoreSimulator Execution",
+                    "On macOS, iOS Simulator binaries run natively on your host CPU and Apple Metal — zero AOT binary translation needed.",
+                    vec![
+                        ("Active Device", s.selected_device.clone()),
+                        ("Execution Mode", "Native host execution (CoreSimulator + Apple Metal)".into()),
+                        ("AOT Translation Overhead", "0 MB · 0% (Native Mach-O execution)".into()),
+                        ("SwiftUI Compiler", "xcrun --sdk iphonesimulator swiftc".into()),
+                    ],
+                )
+            } else {
+                info_card_page(
+                    "ARM64 -> x86_64 AOT Pre-Translation",
+                    "Native instruction translation cache accelerating Apple iOS 27.2 Mach-O binaries on Linux.",
+                    vec![
+                        ("Active Device", s.selected_device.clone()),
+                        ("AOT Modules Current", format!("{} / {}", s.telemetry.aot_current, s.telemetry.aot_total)),
+                        ("Translated Code Cache", format!("{} MB", s.telemetry.aot_code_mb)),
+                        ("Hot Basic Blocks", format!("{}", s.telemetry.aot_hot_blocks)),
+                        ("Optimization Preset", "minimal + keyboard on (lowest boot latency)".into()),
+                    ],
+                )
+            }
+        }
+        ActivePage::Setup => {
+            if sim_bridge::is_macos_backend() {
+                info_card_page(
+                    "Environment & Native Metal GPU Diagnostics",
+                    "Zero-Electron, zero-WebView native Rust Rune Metal studio connected directly to Apple CoreSimulator.",
+                    vec![
+                        ("UI Framework", "anomalyco/rune + rune-kit (Rust 2024 · Apple Metal · #![forbid(unsafe_code)])".into()),
+                        ("Simulator Backend", "Native Apple CoreSimulator via xcrun simctl".into()),
+                        ("Framebuffer Path", "Uncompressed BMP stream (simctl io screenshot --type=bmp) -> rune::Pixels".into()),
+                        ("Touch / HID Path", "Optional idb companion (brew tap facebook/fb && brew install idb-companion)".into()),
+                        ("Discovered Simulators", format!("{} Apple CoreSimulator devices", s.devices.len())),
+                    ],
+                )
+            } else {
+                info_card_page(
+                    "Environment & Native GPU Diagnostics",
+                    "Zero-Electron, zero-WebView native Rust Rune GPU studio connected directly to Linux kernel/Unix sockets.",
+                    vec![
+                        ("UI Framework", "anomalyco/rune + rune-kit (Rust 2024 · #![forbid(unsafe_code)])".into()),
+                        ("Core Blood Engine", "BloodSim v1.1.0 (0 std.Unsafe · 0 extern \"C\" · 109 tests)".into()),
+                        ("Framebuffer Path", "Direct seqlock SFBR ring -> single-pass BGRA->RGBA -> rune::Pixels".into()),
+                        ("Input Path", "Direct UnixStream SIMHID IndigoHID (touch/drag/buttons/keys)".into()),
+                        ("Configured Real Devices", format!("{} real Apple iOS 27.2 devices", s.devices.len())),
+                    ],
+                )
+            }
+        }
         ActivePage::Settings => settings_page(s),
     };
 
