@@ -56,6 +56,14 @@ fn main() {
             ("iphone-13-mini", |s: &mut AppState| {
                 select_if_present(s, "iphone13mini");
             }),
+            ("iphone-duo", |s: &mut AppState| {
+                s.duo_unfolded = false;
+                select_if_present(s, "iphoneduo");
+            }),
+            ("iphone-duo-unfolded", |s: &mut AppState| {
+                s.duo_unfolded = true;
+                select_if_present(s, "iphoneduo");
+            }),
             ("ipad-pro", |s: &mut AppState| {
                 select_if_present(s, "ipadpro11");
             }),
@@ -93,8 +101,8 @@ mod tests {
     fn real_multi_phone_discovery_and_85_model_catalog() {
         let state = AppState::new(true);
         assert!(
-            state.devices.len() >= 7,
-            "Expected at least 7 real iOS 27.2 devices on disk, found {}",
+            state.devices.len() >= 8,
+            "Expected at least 8 real Apple devices on disk including iPhone Duo, found {}",
             state.devices.len()
         );
         assert!(
@@ -105,6 +113,10 @@ mod tests {
         assert!(
             state.devices.iter().any(|d| d.chassis == ChassisStyle::ClassicHomeButton),
             "iPhone SE 3rd gen Touch ID chassis present"
+        );
+        assert!(
+            state.devices.iter().any(|d| d.chassis == ChassisStyle::FoldableDuo),
+            "iPhone Duo foldable chassis present"
         );
         assert!(
             state.devices.iter().any(|d| d.chassis == ChassisStyle::TabletIPad),
@@ -143,7 +155,21 @@ mod tests {
         assert!(rt.find("chassis-se").is_some(), "iPhone SE Touch ID chassis visible");
         assert!(rt.find("btn-touchid-home").is_some(), "Clickable Touch ID Home button visible");
 
-        // 2. Switch to iPad Pro 11-inch M5 via left sidebar!
+        // 2. Switch to iPhone Duo via left sidebar, verify Folded Cover -> click Unfolded Inner!
+        let (dux, duy) = rt.find("side-dev-iphoneduo").expect("iphoneduo sidebar row");
+        rt.pointer_down(dux, duy);
+        rt.pointer_up(dux, duy);
+        rt.frame(0.15);
+        assert_eq!(rt.state.selected_device, "iphoneduo");
+        assert!(rt.find("chassis-duo-folded").is_some(), "iPhone Duo folded cover chassis visible");
+        let (ux, uy) = rt.find("duo-mode-unfolded").expect("Unfolded Inner toggle visible");
+        rt.pointer_down(ux, uy);
+        rt.pointer_up(ux, uy);
+        rt.frame(0.18);
+        assert!(rt.state.duo_unfolded);
+        assert!(rt.find("chassis-duo-unfolded").is_some(), "iPhone Duo unfolded inner chassis visible");
+
+        // 3. Switch to iPad Pro 11-inch M5 via left sidebar!
         let (px, py) = rt.find("side-dev-ipadpro11").expect("ipadpro11 sidebar row");
         rt.pointer_down(px, py);
         rt.pointer_up(px, py);
@@ -151,18 +177,19 @@ mod tests {
         assert_eq!(rt.state.selected_device, "ipadpro11");
         assert!(rt.find("chassis-ipad").is_some(), "iPad Pro tablet chassis visible");
 
-        // 3. Switch to Fleet Grid and confirm all configured real phones appear as cards
+        // 4. Switch to Fleet Grid and confirm all configured real phones appear as cards
         let (fx, fy) = rt.find("nav-fleet").expect("nav-fleet button");
         rt.pointer_down(fx, fy);
         rt.pointer_up(fx, fy);
         rt.frame(0.3);
         assert_eq!(rt.state.active_page, ActivePage::FleetGrid);
         assert!(rt.find("fleet-card-bloodapple").is_some(), "bloodapple fleet card visible");
+        assert!(rt.find("fleet-card-iphoneduo").is_some(), "iphoneduo fleet card visible");
         assert!(rt.find("fleet-card-iphone18max").is_some(), "iphone18max fleet card visible");
         assert!(rt.find("fleet-card-iphoneair").is_some(), "iphoneair fleet card visible");
         assert!(rt.find("fleet-card-ipadpro11").is_some(), "ipadpro11 fleet card visible");
 
-        // 4. Click "+ Add Phone / Device" button in Fleet Grid and filter catalog by iPad!
+        // 5. Click "+ Add Phone / Device" button in Fleet Grid and filter catalog by iPad!
         let (ax, ay) = rt.find("fleet-btn-add").expect("fleet-btn-add button visible");
         rt.pointer_down(ax, ay);
         rt.pointer_up(ax, ay);
@@ -197,7 +224,7 @@ mod tests {
         assert!(desktop::on_key(&mut rt.state, &esc, &mut rune::Tx::default()));
         assert!(!rt.state.add_modal_open);
 
-        // 5. Switch to Develop hot-reload page
+        // 6. Switch to Develop hot-reload page
         let (dx, dy) = rt.find("nav-develop").expect("nav-develop visible");
         rt.pointer_down(dx, dy);
         rt.pointer_up(dx, dy);

@@ -151,6 +151,12 @@ pub static IC_IPAD: Icon = Icon {
     body: r#"<rect x="2.6" y="1.8" width="10.8" height="12.4" rx="1.6" stroke="currentColor" stroke-width="1.3" fill="none"/><line x1="6.4" y1="12.2" x2="9.6" y2="12.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"#,
 };
 
+pub static IC_DUO: Icon = Icon {
+    name: "bs-duo",
+    view: 16.0,
+    body: r#"<rect x="2" y="2.2" width="12" height="11.6" rx="1.7" stroke="currentColor" stroke-width="1.25" fill="none"/><line x1="8" y1="2.4" x2="8" y2="13.6" stroke="currentColor" stroke-width="1.15" stroke-dasharray="1.6 1.2"/>"#,
+};
+
 pub static IC_GRID: Icon = Icon {
     name: "bs-grid",
     view: 16.0,

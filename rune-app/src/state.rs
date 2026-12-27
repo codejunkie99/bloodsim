@@ -93,6 +93,8 @@ pub struct AppState {
     // Stage controls
     pub rot: u32,
     pub stream_div: u32,
+    pub duo_unfolded: bool,
+    pub duo_runtime_installed: bool,
     pub ax_overlay_on: bool,
     pub kb_capture_on: bool,
     pub dark_appearance: bool,
@@ -197,6 +199,8 @@ impl AppState {
             catalog,
             rot: 0,
             stream_div: 2,
+            duo_unfolded: false,
+            duo_runtime_installed: sim_bridge::has_duo_runtime(),
             ax_overlay_on: false,
             kb_capture_on: false,
             dark_appearance: true,
@@ -784,6 +788,31 @@ impl AppState {
                         "Screenshot failed".into()
                     },
                     detail: Some(if ok { out_c } else { msg }),
+                });
+            }
+            Self::wake_ui(&waker);
+        });
+    }
+
+    pub fn fetch_duo_runtime(&mut self) {
+        self.push_toast(
+            "Fetching iOS 27.2 Duo Runtime (24B91016s)…",
+            Some("Running x86sim runtime fetch 24B91016s (8.3 GB)".into()),
+        );
+        let inbox = Arc::clone(&self.inbox);
+        let waker = Arc::clone(&self.waker_slot);
+        std::thread::spawn(move || {
+            let (ok, msg) = sim_bridge::fetch_duo_runtime();
+            let devs = sim_bridge::discover_devices();
+            if let Ok(mut q) = inbox.lock() {
+                q.push(BgUpdate::Devices(devs));
+                q.push(BgUpdate::Toast {
+                    title: if ok {
+                        "iPhone Duo runtime (24B91016s) ready".into()
+                    } else {
+                        "Duo runtime fetch notice".into()
+                    },
+                    detail: if msg.is_empty() { None } else { Some(truncate_str(&msg, 96)) },
                 });
             }
             Self::wake_ui(&waker);

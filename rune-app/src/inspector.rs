@@ -422,8 +422,16 @@ pub fn right_inspector(s: &AppState) -> El {
 
     let screen_str = dev_opt
         .map(|d| {
-            let (pw, ph) = d.pt_dims();
-            format!("{}×{} @{}x ({pw}×{ph}pt)", d.width, d.height, d.scale)
+            if d.chassis == crate::sim_bridge::ChassisStyle::FoldableDuo {
+                if s.duo_unfolded {
+                    "2853×2007 @3x (951×669pt) · Inner".to_string()
+                } else {
+                    "1398×2034 @3x (466×678pt) · Cover".to_string()
+                }
+            } else {
+                let (pw, ph) = d.pt_dims();
+                format!("{}×{} @{}x ({pw}×{ph}pt)", d.width, d.height, d.scale)
+            }
         })
         .unwrap_or_else(|| "—".to_string());
 

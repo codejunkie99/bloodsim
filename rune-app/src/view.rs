@@ -16,8 +16,8 @@ use crate::inspector::right_inspector;
 use crate::sim_bridge::ChassisStyle;
 use crate::state::{ActivePage, AppState, format_mem_mb};
 use crate::theme::{
-    IC_BOLT, IC_CHEV_LEFT, IC_CLOSE, IC_DOWNLOAD, IC_GRID, IC_IPAD, IC_MORE, IC_PHONE, IC_PLAY,
-    IC_PLUS, IC_ROT_R, IC_SHARE, IC_SLIDERS, IC_STOP, IC_WRENCH, PAL, TY_BRAND, TY_MONO,
+    IC_BOLT, IC_CHEV_LEFT, IC_CLOSE, IC_DOWNLOAD, IC_DUO, IC_GRID, IC_IPAD, IC_MORE, IC_PHONE,
+    IC_PLAY, IC_PLUS, IC_ROT_R, IC_SHARE, IC_SLIDERS, IC_STOP, IC_WRENCH, PAL, TY_BRAND, TY_MONO,
     TY_MONO_TINY, TY_PAGE_TITLE, TY_SMALL, TY_SMALL_SEMI, TY_TINY, TY_TITLE, TY_UI, TY_UI_SEMI,
     obsidian_modal, rgb, rgba, studio_kit,
 };
@@ -107,10 +107,10 @@ fn left_sidebar(s: &AppState, titlebar_inset: f32) -> El {
     for dev in &s.devices {
         let selected = s.active_page == ActivePage::Devices && s.selected_device == dev.name;
         let name = dev.name.clone();
-        let ic = if dev.chassis == ChassisStyle::TabletIPad {
-            &IC_IPAD
-        } else {
-            &IC_PHONE
+        let ic = match dev.chassis {
+            ChassisStyle::TabletIPad => &IC_IPAD,
+            ChassisStyle::FoldableDuo => &IC_DUO,
+            _ => &IC_PHONE,
         };
         let short_model = dev
             .model
@@ -796,8 +796,15 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             "Apple Simulator Runtimes",
             "Installed real Apple .simruntime images shared across all configured devices.",
             vec![
-                ("iOS 27.2 (24B8117 · arm64)", "Installed · Active on 7 devices (iPhone & iPad)".into()),
-                ("iOS 27.3+ (iPhone Duo foldable)", "Not installed · Fetch via x86sim runtime install".into()),
+                ("iOS 27.2 (24B8117 · arm64)", "Installed · Active on 7 devices (iPhone 13–18 & iPad Pro)".into()),
+                (
+                    "iOS 27.2 Duo (24B91016s · iPhone19,4 / V68)",
+                    if s.duo_runtime_installed {
+                        "Installed · Ready to boot iPhone Duo".into()
+                    } else {
+                        "Dedicated Apple iPhone Duo build · x86sim runtime fetch 24B91016s (8.3 GB)".into()
+                    },
+                ),
                 ("watchOS / tvOS / visionOS", "Catalog listed (85 models) · Optional runtime download".into()),
                 ("Zero-Copy Storage Model", "18 MB per device container via fuse-overlayfs".into()),
             ],

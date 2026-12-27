@@ -130,6 +130,7 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Command('5') => { s.select_device_by_index(4); true }
         Key::Command('6') => { s.select_device_by_index(5); true }
         Key::Command('7') => { s.select_device_by_index(6); true }
+        Key::Command('8') => { s.select_device_by_index(7); true }
         _ => false,
     }
 }

@@ -7,24 +7,35 @@ use rune_kit::{Kit, TextInput};
 use crate::sim_bridge::{AppleDeviceInfo, ChassisStyle, DeviceCategory};
 use crate::state::AppState;
 use crate::theme::{
-    IC_AX, IC_CAMERA, IC_CLOSE, IC_HOME, IC_IPAD, IC_KEYBOARD, IC_LAYERS, IC_LOCK, IC_PAUSE,
-    IC_PHONE, IC_PLAY, IC_PLUS, IC_ROT_L, IC_ROT_R, IC_STOP, IC_THEME, IC_TRASH, IC_VOL_DN,
-    IC_VOL_UP, PAL, TY_MONO_TINY, TY_PAGE_TITLE, TY_SMALL, TY_SMALL_SEMI, TY_TINY, TY_TITLE,
-    TY_UI_SEMI, obsidian_modal, rgb, rgba,
+    IC_AX, IC_CAMERA, IC_CLOSE, IC_DOWNLOAD, IC_DUO, IC_HOME, IC_IPAD, IC_KEYBOARD, IC_LAYERS,
+    IC_LOCK, IC_PAUSE, IC_PHONE, IC_PLAY, IC_PLUS, IC_ROT_L, IC_ROT_R, IC_STOP, IC_THEME,
+    IC_TRASH, IC_VOL_DN, IC_VOL_UP, PAL, TY_MONO_TINY, TY_PAGE_TITLE, TY_SMALL, TY_SMALL_SEMI,
+    TY_TINY, TY_TITLE, TY_UI_SEMI, obsidian_modal, rgb, rgba,
 };
 
 /// Computes the exact screen (width, height) in Rune points preserving real Apple pixel aspect
-/// ratio and authentic physical scale differences across iPhone mini / SE / Pro / Pro Max / iPad!
-fn compute_stage_screen_size(dev: &AppleDeviceInfo, rot: u32) -> (f32, f32) {
+/// ratio and authentic physical scale differences across iPhone mini / SE / Duo / Pro / Pro Max / iPad!
+fn compute_stage_screen_size(dev: &AppleDeviceInfo, rot: u32, duo_unfolded: bool) -> (f32, f32) {
     let landscape = rot % 180 == 90;
-    let (rw, rh) = if landscape {
-        (dev.height.max(1) as f32, dev.width.max(1) as f32)
+    let (base_w, base_h) = if dev.chassis == ChassisStyle::FoldableDuo && duo_unfolded {
+        // Apple devicetype-iphone19,4.json primary-1 inner display: 2007x2853 nativeRotation 270 -> 2853x2007 landscape book
+        (2853.0_f32, 2007.0_f32)
     } else {
         (dev.width.max(1) as f32, dev.height.max(1) as f32)
     };
+    let (rw, rh) = if landscape { (base_h, base_w) } else { (base_w, base_h) };
     let aspect = rw / rh;
 
     let (max_w, max_h) = match dev.chassis {
+        ChassisStyle::FoldableDuo => {
+            if duo_unfolded {
+                if landscape { (440.0, 624.0) } else { (612.0, 434.0) }
+            } else if landscape {
+                (556.0, 382.0)
+            } else {
+                (394.0, 574.0)
+            }
+        }
         ChassisStyle::TabletIPad => {
             if landscape {
                 (630.0, 440.0)
@@ -149,11 +160,88 @@ fn screen_surface(s: &AppState, dev: &AppleDeviceInfo, sw: f32, sh: f32, screen_
     } else {
         // Real stopped device standby canvas inside its authentic hardware shell
         let dev_name = dev.name.clone();
+        let is_duo = dev.chassis == ChassisStyle::FoldableDuo;
         let (pw, ph) = dev.pt_dims();
-        let dev_ic = if dev.chassis == ChassisStyle::TabletIPad {
-            &IC_IPAD
+        let dev_ic = match dev.chassis {
+            ChassisStyle::TabletIPad => &IC_IPAD,
+            ChassisStyle::FoldableDuo => &IC_DUO,
+            _ => &IC_PHONE,
+        };
+
+        let spec_line = if is_duo {
+            if s.duo_unfolded {
+                "Inner 2853 × 2007 @3x · 951 × 669 pt · A3447 / V68".to_string()
+            } else {
+                "Cover 1398 × 2034 @3x · 466 × 678 pt · A3447 / V68".to_string()
+            }
         } else {
-            &IC_PHONE
+            format!("{} × {} @{}x · {} × {} pt", dev.width, dev.height, dev.scale, pw, ph)
+        };
+
+        let rt_badge = if is_duo && !s.duo_runtime_installed {
+            row()
+                .px(8.0)
+                .py(3.0)
+                .radius(6.0)
+                .fill(PAL.amber_tint)
+                .border(1.0, rgba(245, 158, 11, 0.45))
+                .child(text("iOS 27.2 · 24B91016s").font(TY_TINY).color(PAL.amber))
+        } else {
+            row()
+                .px(8.0)
+                .py(3.0)
+                .radius(6.0)
+                .fill(PAL.bg_card)
+                .border(1.0, PAL.border)
+                .child(text("iOS 27.2 Ready").font(TY_TINY).color(PAL.green))
+        };
+
+        let hint_col = if is_duo && !s.duo_runtime_installed {
+            col()
+                .items_center()
+                .gap(2.0)
+                .child(text("Real Apple iPhone19,4 (V68) profile provisioned on disk.").font(TY_SMALL).color(PAL.ink_3))
+                .child(text("Apple ships iPhone Duo on iOS 27.2 build 24B91016s (8.3 GB).").font(TY_SMALL).color(PAL.ink_3))
+        } else {
+            col()
+                .items_center()
+                .gap(2.0)
+                .child(text("Real Apple iOS 27.2 container on disk.").font(TY_SMALL).color(PAL.ink_3))
+                .child(text("Click below to boot and stream live SFBR pixels.").font(TY_SMALL).color(PAL.ink_3))
+        };
+
+        let cta_btn = if is_duo && !s.duo_runtime_installed {
+            row()
+                .key("btn-fetch-duo-runtime")
+                .mt(6.0)
+                .h(34.0)
+                .px(16.0)
+                .radius(8.0)
+                .center()
+                .gap(7.0)
+                .fill(PAL.blue)
+                .hover(rgb(59, 130, 246))
+                .press_scale(0.97)
+                .hit()
+                .on_press(|st: &mut AppState| st.fetch_duo_runtime())
+                .child(icon(&IC_DOWNLOAD, 13.0).color(Color::WHITE))
+                .child(text("Fetch iOS 27.2 Duo Runtime (24B91016s)").font(TY_UI_SEMI).color(Color::WHITE))
+        } else {
+            row()
+                .key(format!("btn-boot-stage-{}", dev.name))
+                .mt(6.0)
+                .h(34.0)
+                .px(18.0)
+                .radius(8.0)
+                .center()
+                .gap(7.0)
+                .fill(PAL.blue)
+                .hover(rgb(59, 130, 246))
+                .press_scale(0.97)
+                .hit()
+                .on_press(move |st: &mut AppState| st.device_lifecycle(&dev_name, "start"))
+                .child(icon(&IC_PLAY, 13.0).color(Color::WHITE))
+                .child(text(format!("Boot {}", dev.model)).font(TY_UI_SEMI).color(Color::WHITE))
         };
 
         let standby = col()
@@ -161,7 +249,7 @@ fn screen_surface(s: &AppState, dev: &AppleDeviceInfo, sw: f32, sh: f32, screen_
             .size(sw, sh)
             .center()
             .px(24.0)
-            .gap(12.0)
+            .gap(11.0)
             .fill(rgb(13, 13, 16))
             .child(
                 row()
@@ -177,14 +265,7 @@ fn screen_surface(s: &AppState, dev: &AppleDeviceInfo, sw: f32, sh: f32, screen_
                     .items_center()
                     .gap(4.0)
                     .child(text(dev.model.clone()).font(TY_PAGE_TITLE).color(PAL.ink))
-                    .child(
-                        text(format!(
-                            "{} × {} @{}x · {} × {} pt",
-                            dev.width, dev.height, dev.scale, pw, ph
-                        ))
-                        .font(TY_MONO_TINY)
-                        .color(PAL.ink_2),
-                    ),
+                    .child(text(spec_line).font(TY_MONO_TINY).color(PAL.ink_2)),
             )
             .child(
                 row()
@@ -198,42 +279,14 @@ fn screen_surface(s: &AppState, dev: &AppleDeviceInfo, sw: f32, sh: f32, screen_
                             .border(1.0, PAL.border)
                             .child(text(dev.chassis.badge()).font(TY_TINY).color(PAL.ink_2)),
                     )
-                    .child(
-                        row()
-                            .px(8.0)
-                            .py(3.0)
-                            .radius(6.0)
-                            .fill(PAL.bg_card)
-                            .border(1.0, PAL.border)
-                            .child(text("iOS 27.2 Ready").font(TY_TINY).color(PAL.green)),
-                    ),
+                    .child(rt_badge),
             )
-            .child(
-                text("Real Apple iOS 27.2 container on disk.\nClick below to boot and stream live SFBR pixels.")
-                    .font(TY_SMALL)
-                    .color(PAL.ink_3),
-            )
-            .child(
-                row()
-                    .key(format!("btn-boot-stage-{}", dev.name))
-                    .mt(6.0)
-                    .h(34.0)
-                    .px(18.0)
-                    .radius(8.0)
-                    .center()
-                    .gap(7.0)
-                    .fill(PAL.blue)
-                    .hover(rgb(59, 130, 246))
-                    .press_scale(0.97)
-                    .hit()
-                    .on_press(move |st: &mut AppState| st.device_lifecycle(&dev_name, "start"))
-                    .child(icon(&IC_PLAY, 13.0).color(Color::WHITE))
-                    .child(text(format!("Boot {}", dev.model)).font(TY_UI_SEMI).color(Color::WHITE)),
-            );
+            .child(hint_col)
+            .child(cta_btn);
         screen = screen.child(standby);
     }
 
-    // Authentic sensor cutouts overlaid cleanly at top of screen for Dynamic Island / Notch models
+    // Authentic sensor cutouts & foldable center glass crease
     if s.rot % 180 == 0 {
         match dev.chassis {
             ChassisStyle::DynamicIsland | ChassisStyle::AirUltraThin => {
@@ -255,6 +308,49 @@ fn screen_surface(s: &AppState, dev: &AppleDeviceInfo, sw: f32, sh: f32, screen_
                                 .border(1.0, rgb(32, 42, 66)),
                         ),
                 );
+            }
+            ChassisStyle::FoldableDuo => {
+                if s.duo_unfolded {
+                    // Subtle vertical center book-fold crease & pinhole camera on right half
+                    screen = screen
+                        .child(
+                            el().absolute(sw * 0.5 - 1.5, 0.0)
+                                .size(3.0, sh)
+                                .fill(rgba(0, 0, 0, 0.42)),
+                        )
+                        .child(
+                            el().absolute(sw * 0.5 + 0.5, 0.0)
+                                .size(1.0, sh)
+                                .fill(rgba(255, 255, 255, 0.07)),
+                        )
+                        .child(
+                            el().absolute(sw * 0.75 - 4.0, 12.0)
+                                .size(8.0, 8.0)
+                                .radius(4.0)
+                                .fill(rgb(10, 14, 24))
+                                .border(1.0, rgb(36, 44, 68)),
+                        );
+                } else {
+                    // Cover display Dynamic Island pill
+                    let pill_w = 80.0;
+                    screen = screen.child(
+                        row()
+                            .absolute((sw - pill_w) * 0.5, 11.0)
+                            .size(pill_w, 22.0)
+                            .radius(11.0)
+                            .items_center()
+                            .justify_end()
+                            .pr(7.0)
+                            .fill(rgb(4, 4, 5))
+                            .border(0.5, rgba(255, 255, 255, 0.08))
+                            .child(
+                                el().size(7.0, 7.0)
+                                    .radius(3.5)
+                                    .fill(rgb(16, 22, 36))
+                                    .border(1.0, rgb(32, 42, 66)),
+                            ),
+                    );
+                }
             }
             ChassisStyle::ClassicNotch => {
                 let nw = 112.0;
@@ -279,7 +375,7 @@ fn screen_surface(s: &AppState, dev: &AppleDeviceInfo, sw: f32, sh: f32, screen_
 
 /// Renders the selected Apple device inside its authentic per-model hardware chassis
 /// (iPhone 18 Pro Max / 17 Pro Titanium, iPhone Air Ultra-Thin, iPhone 13 mini Notch,
-/// iPhone SE 3rd gen Touch ID Home Button, iPad Pro 11" M5 Aluminum Slate).
+/// iPhone SE 3rd gen Touch ID Home Button, iPhone Duo Foldable Cover & Inner Book, iPad Pro 11" M5).
 pub fn phone_stage_chassis(s: &AppState) -> El {
     let Some(dev) = s.current_device() else {
         return col()
@@ -289,13 +385,20 @@ pub fn phone_stage_chassis(s: &AppState) -> El {
             .child(text("Click + Add Phone to create an iOS 27.2 device.").font(TY_SMALL).color(PAL.ink_3));
     };
 
-    let (sw, sh) = compute_stage_screen_size(dev, s.rot);
+    let (sw, sh) = compute_stage_screen_size(dev, s.rot, s.duo_unfolded);
     let chassis = dev.chassis;
 
     let (outer_r, screen_r, bezel_x, rim_col, shell_col) = match chassis {
         ChassisStyle::AirUltraThin => (44.0, 38.0, 7.0, rgb(92, 92, 104), rgb(10, 10, 12)),
         ChassisStyle::ClassicHomeButton => (36.0, 4.0, 11.0, rgb(68, 68, 76), rgb(11, 11, 13)),
         ChassisStyle::ClassicNotch => (42.0, 34.0, 9.0, rgb(62, 62, 70), rgb(9, 9, 11)),
+        ChassisStyle::FoldableDuo => {
+            if s.duo_unfolded {
+                (28.0, 20.0, 11.0, rgb(94, 94, 108), rgb(10, 10, 12))
+            } else {
+                (34.0, 26.0, 9.0, rgb(94, 94, 108), rgb(10, 10, 12))
+            }
+        }
         ChassisStyle::TabletIPad => (24.0, 14.0, 14.0, rgb(86, 86, 98), rgb(12, 12, 14)),
         _ => (48.0, 39.0, 10.0, rgb(74, 74, 84), rgb(9, 9, 11)),
     };
@@ -345,6 +448,63 @@ pub fn phone_stage_chassis(s: &AppState) -> El {
                 .child(screen)
                 .child(chin)
         }
+        ChassisStyle::FoldableDuo => {
+            if s.duo_unfolded {
+                // Authentic unfolded iPhone Duo open-book dual-panel chassis with top/bottom titanium hinge bridges!
+                let hinge_cap = || {
+                    row()
+                        .size(44.0, 5.0)
+                        .radius(2.5)
+                        .fill(rgb(82, 82, 94))
+                        .border(1.0, rgb(120, 120, 134))
+                };
+                col()
+                    .key("chassis-duo-unfolded")
+                    .items_center()
+                    .child(hinge_cap())
+                    .child(
+                        col()
+                            .padding(bezel_x)
+                            .radius(outer_r)
+                            .fill(shell_col)
+                            .border(2.0, rim_col)
+                            .shadow(26.0, 72.0, rgba(0, 0, 0, 0.82))
+                            .items_center()
+                            .child(screen),
+                    )
+                    .child(hinge_cap())
+            } else {
+                // Authentic folded iPhone Duo cover display with brushed titanium left book-fold hinge spine!
+                let spine_h = sh + bezel_x * 2.0 - 16.0;
+                let hinge_spine = col()
+                    .size(11.0, spine_h)
+                    .mt(8.0)
+                    .radius(5.0)
+                    .fill(rgb(44, 44, 52))
+                    .border(1.0, rgb(96, 96, 110))
+                    .justify_between()
+                    .items_center()
+                    .py(18.0)
+                    .child(el().size(5.0, 38.0).radius(2.5).fill(rgb(74, 74, 86)))
+                    .child(el().size(2.0, 160.0).radius(1.0).fill(rgba(255, 255, 255, 0.14)))
+                    .child(el().size(5.0, 38.0).radius(2.5).fill(rgb(74, 74, 86)));
+
+                row()
+                    .key("chassis-duo-folded")
+                    .items_start()
+                    .child(hinge_spine)
+                    .child(
+                        col()
+                            .padding(bezel_x)
+                            .radius(outer_r)
+                            .fill(shell_col)
+                            .border(2.0, rim_col)
+                            .shadow(24.0, 68.0, rgba(0, 0, 0, 0.80))
+                            .items_center()
+                            .child(screen),
+                    )
+            }
+        }
         ChassisStyle::TabletIPad => {
             // Sleek uniform iPad Pro aluminum slate bezel with front camera dot
             col()
@@ -377,16 +537,29 @@ pub fn phone_stage_chassis(s: &AppState) -> El {
         }
     };
 
-    // Subtle side hardware buttons (Volume / Action on left, Power on right)
-    let left_buttons = col()
-        .gap(8.0)
-        .mt(if chassis == ChassisStyle::TabletIPad { 34.0 } else { 96.0 })
-        .child(el().size(3.0, 22.0).radius(1.5).fill(rgb(56, 56, 64)))
-        .child(el().size(3.0, 42.0).radius(1.5).fill(rgb(56, 56, 64)))
-        .child(el().size(3.0, 42.0).radius(1.5).fill(rgb(56, 56, 64)));
+    // Subtle side hardware buttons (Volume / Action on left, Power / Touch ID on right)
+    let left_buttons = if chassis == ChassisStyle::FoldableDuo && !s.duo_unfolded {
+        // Left side is the titanium book-fold hinge spine
+        el()
+    } else {
+        col()
+            .gap(8.0)
+            .mt(if chassis == ChassisStyle::TabletIPad || chassis == ChassisStyle::FoldableDuo {
+                44.0
+            } else {
+                96.0
+            })
+            .child(el().size(3.0, 22.0).radius(1.5).fill(rgb(56, 56, 64)))
+            .child(el().size(3.0, 42.0).radius(1.5).fill(rgb(56, 56, 64)))
+            .child(el().size(3.0, 42.0).radius(1.5).fill(rgb(56, 56, 64)))
+    };
 
     let right_button = col()
-        .mt(if chassis == ChassisStyle::TabletIPad { 44.0 } else { 132.0 })
+        .mt(if chassis == ChassisStyle::TabletIPad || chassis == ChassisStyle::FoldableDuo {
+            54.0
+        } else {
+            132.0
+        })
         .child(el().size(3.0, 58.0).radius(1.5).fill(rgb(56, 56, 64)));
 
     let chassis_with_buttons = row()
@@ -398,15 +571,56 @@ pub fn phone_stage_chassis(s: &AppState) -> El {
     let mut wrap = col()
         .key("stage-chassis-wrap")
         .items_center()
-        .gap(10.0)
-        .child(chassis_with_buttons);
+        .gap(12.0);
+
+    // Live Fold / Unfold hardware toggle right above iPhone Duo!
+    if chassis == ChassisStyle::FoldableDuo {
+        let mode_pill = |key: &str, label: &str, active: bool, unfold: bool| {
+            row()
+                .key(key.to_string())
+                .h(27.0)
+                .px(12.0)
+                .radius(7.0)
+                .center()
+                .fill(if active { PAL.blue_tint } else { Color::TRANSPARENT })
+                .border(1.0, if active { PAL.blue_border } else { Color::TRANSPARENT })
+                .hover(if active { PAL.blue_tint } else { PAL.bg_hover })
+                .press_scale(0.97)
+                .hit()
+                .on_press(move |st: &mut AppState| st.duo_unfolded = unfold)
+                .child(
+                    text(label.to_string())
+                        .font(if active { TY_SMALL_SEMI } else { TY_SMALL })
+                        .color(if active { PAL.blue_bright } else { PAL.ink_2 }),
+                )
+        };
+        wrap = wrap.child(
+            row()
+                .key("duo-fold-toggle")
+                .padding(3.0)
+                .gap(3.0)
+                .radius(10.0)
+                .fill(PAL.bg_pill)
+                .border(1.0, PAL.border_mid)
+                .child(mode_pill("duo-mode-folded", "Cover Display · 466×678pt", !s.duo_unfolded, false))
+                .child(mode_pill("duo-mode-unfolded", "Unfolded Inner · 951×669pt", s.duo_unfolded, true)),
+        );
+    }
+
+    wrap = wrap.child(chassis_with_buttons);
 
     if s.show_chassis_badges {
         let frame_info = s
             .frames
             .get(&dev.name)
             .map(|f| format!("SFBR seq #{} · {:.1} ms blit", f.seq, f.blit_ms))
-            .unwrap_or_else(|| "Stopped · iOS 27.2 container".to_string());
+            .unwrap_or_else(|| {
+                if chassis == ChassisStyle::FoldableDuo && !s.duo_runtime_installed {
+                    "Provisioned · iOS 27.2 Duo (24B91016s)".to_string()
+                } else {
+                    "Stopped · iOS 27.2 container".to_string()
+                }
+            });
         wrap = wrap.child(
             row()
                 .gap(8.0)
@@ -570,6 +784,7 @@ pub fn fleet_grid_view(s: &AppState) -> El {
         // Mini scaled silhouette preview matching each model's true proportions!
         let (mw, mh, mr) = match dev.chassis {
             ChassisStyle::TabletIPad => (98.0, 140.0, 8.0),
+            ChassisStyle::FoldableDuo => (86.0, 126.0, 10.0),
             ChassisStyle::ClassicHomeButton => (68.0, 126.0, 11.0),
             ChassisStyle::ClassicNotch => (64.0, 132.0, 13.0),
             ChassisStyle::AirUltraThin => (66.0, 140.0, 14.0),
@@ -592,6 +807,10 @@ pub fn fleet_grid_view(s: &AppState) -> El {
                 .gap(4.0);
             if dev.chassis == ChassisStyle::DynamicIsland || dev.chassis == ChassisStyle::AirUltraThin {
                 mini = mini.child(el().absolute((mw - 24.0) * 0.5, 5.0).size(24.0, 6.0).radius(3.0).fill(rgb(4, 4, 6)));
+            } else if dev.chassis == ChassisStyle::FoldableDuo {
+                mini = mini
+                    .child(el().absolute((mw - 22.0) * 0.5, 5.0).size(22.0, 5.0).radius(2.5).fill(rgb(4, 4, 6)))
+                    .child(el().absolute(0.0, 10.0).size(4.0, mh - 20.0).radius(2.0).fill(rgb(76, 76, 88)));
             } else if dev.chassis == ChassisStyle::ClassicHomeButton {
                 mini = mini.child(
                     el().absolute((mw - 14.0) * 0.5, mh - 18.0)
@@ -600,7 +819,11 @@ pub fn fleet_grid_view(s: &AppState) -> El {
                         .border(1.2, rgb(76, 76, 86)),
                 );
             }
-            let ic = if dev.chassis == ChassisStyle::TabletIPad { &IC_IPAD } else { &IC_PHONE };
+            let ic = match dev.chassis {
+                ChassisStyle::TabletIPad => &IC_IPAD,
+                ChassisStyle::FoldableDuo => &IC_DUO,
+                _ => &IC_PHONE,
+            };
             mini.child(icon(ic, 20.0).color(PAL.ink_3))
                 .child(text(dev.chassis.badge()).font(TextStyle::new(8.5, 600.0)).color(PAL.ink_3))
         };
@@ -861,7 +1084,12 @@ pub fn add_device_modal(s: &AppState, k: &Kit) -> Option<El> {
         for m in chunk {
             let selected = s.selected_catalog_model == m.name;
             let mname = m.name.clone();
-            let ic = if m.category == DeviceCategory::IPad { &IC_IPAD } else { &IC_PHONE };
+            let is_duo = m.chassis == ChassisStyle::FoldableDuo;
+            let ic = match m.chassis {
+                ChassisStyle::TabletIPad => &IC_IPAD,
+                ChassisStyle::FoldableDuo => &IC_DUO,
+                _ => &IC_PHONE,
+            };
             let card = row()
                 .key(format!("cat-model-{}", m.name))
                 .grow(1.0)
@@ -915,12 +1143,33 @@ pub fn add_device_modal(s: &AppState, k: &Kit) -> Option<El> {
                         .px(7.0)
                         .py(3.0)
                         .radius(5.0)
-                        .fill(if m.ios27_ready { PAL.green_tint } else { PAL.bg_card_hi })
-                        .border(1.0, if m.ios27_ready { PAL.green_border } else { PAL.border })
+                        .fill(if m.ios27_ready {
+                            PAL.green_tint
+                        } else if is_duo {
+                            PAL.amber_tint
+                        } else {
+                            PAL.bg_card_hi
+                        })
+                        .border(
+                            1.0,
+                            if m.ios27_ready {
+                                PAL.green_border
+                            } else if is_duo {
+                                rgba(245, 158, 11, 0.45)
+                            } else {
+                                PAL.border
+                            },
+                        )
                         .child(
                             text(m.runtime_note.clone())
                                 .font(TY_TINY)
-                                .color(if m.ios27_ready { PAL.green } else { PAL.ink_3 }),
+                                .color(if m.ios27_ready {
+                                    PAL.green
+                                } else if is_duo {
+                                    PAL.amber
+                                } else {
+                                    PAL.ink_3
+                                }),
                         ),
                 );
             r = r.child(card);

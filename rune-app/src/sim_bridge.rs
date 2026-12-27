@@ -570,6 +570,17 @@ pub fn discover_devices() -> Vec<AppleDeviceInfo> {
     out
 }
 
+pub fn has_duo_runtime() -> bool {
+    let rt_dir = data_home().join("x86sim/runtimes");
+    let Ok(rd) = fs::read_dir(rt_dir) else {
+        return false;
+    };
+    rd.flatten().any(|e| {
+        let n = e.file_name().to_string_lossy().to_string();
+        n.contains("24B91016") || n.contains("24C") || n.contains("27.3")
+    })
+}
+
 pub fn load_device_catalog() -> Vec<CatalogModel> {
     let p = data_home().join("x86sim/cli/lib/devicetypes-a64.json");
     let Ok(txt) = fs::read_to_string(&p) else {
@@ -578,6 +589,7 @@ pub fn load_device_catalog() -> Vec<CatalogModel> {
     let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&txt) else {
         return Vec::new();
     };
+    let duo_rt = has_duo_runtime();
     let mut out = Vec::with_capacity(map.len());
     for (name, val) in map {
         let identifier = val.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -597,13 +609,20 @@ pub fn load_device_catalog() -> Vec<CatalogModel> {
             DeviceCategory::IPhone
         };
         let chassis = ChassisStyle::from_model(&name, width, height);
-        let ios27_ready = matches!(category, DeviceCategory::IPhone | DeviceCategory::IPad)
-            && !lo.contains("duo")
-            && !lo.contains("retail");
-        let runtime_note = if ios27_ready {
+        let is_duo = lo.contains("duo");
+        let ios27_ready = if is_duo {
+            duo_rt
+        } else {
+            matches!(category, DeviceCategory::IPhone | DeviceCategory::IPad) && !lo.contains("retail")
+        };
+        let runtime_note = if is_duo {
+            if duo_rt {
+                "iOS 27.2 Duo Ready".to_string()
+            } else {
+                "Duo Build 24B91016s".to_string()
+            }
+        } else if ios27_ready {
             "iOS 27.2 Ready".to_string()
-        } else if lo.contains("duo") {
-            "Requires iOS 27.3+".to_string()
         } else {
             format!("Fetch {} runtime", category.label())
         };
@@ -620,8 +639,11 @@ pub fn load_device_catalog() -> Vec<CatalogModel> {
         });
     }
     out.sort_by(|a, b| {
-        b.ios27_ready
-            .cmp(&a.ios27_ready)
+        let a_duo = a.chassis == ChassisStyle::FoldableDuo;
+        let b_duo = b.chassis == ChassisStyle::FoldableDuo;
+        b_duo
+            .cmp(&a_duo)
+            .then_with(|| b.ios27_ready.cmp(&a.ios27_ready))
             .then_with(|| (a.category as u8).cmp(&(b.category as u8)))
             .then_with(|| b.name.cmp(&a.name))
     });
@@ -1109,4 +1131,8 @@ pub fn delete_device(name: &str) -> (bool, String) {
 pub fn pause_or_resume(name: &str, pause: bool) -> (bool, String) {
     let sub = if pause { "pause" } else { "resume" };
     run_bloodsim(&["apple", sub, name])
+}
+
+pub fn fetch_duo_runtime() -> (bool, String) {
+    run_x86sim(&["runtime", "fetch", "24B91016s"])
 }
